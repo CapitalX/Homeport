@@ -303,11 +303,24 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
     "my-phone":  { "address": "100.100.100.101", "scopes": ["read"] }
   },
   "readBlockedNoteFolders": ["Private"],
-  "allowedRecipients": ["+15555550100"]
+  "allowedRecipients": ["+15555550100"],
+  "allowedShortcuts": ["Good Night"]
 }
 ```
 
-Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. A missing or malformed policy **rejects everything** — it fails closed.
+Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no scopes it enrolls **read-only**. A missing or malformed policy **rejects everything** — it fails closed.
+
+| Scope | Lets a device |
+|---|---|
+| `read` | list and query |
+| `write` | create and update, and delete one item (a reminder, an event) |
+| `message` | send iMessages, only to `allowedRecipients` |
+| `run` | run shortcuts, only those named in `allowedShortcuts` |
+| `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
+
+`run` and `destroy` are separate from `write` because a client that reads text other people wrote (messages, invites, notes) can be talked into calling them, and neither can be undone. A `confirm` flag doesn't stop that: the model sets it. `allowedShortcuts` is the real limit on `shortcuts_run`, matched exactly (case counts). Only list shortcuts that are safe to run on a model's say-so: a shortcut that sends a message would get around `allowedRecipients`, and one that unlocks a door has no undo.
+
+**Upgrading from 1.10 or earlier:** `write` no longer covers `shortcuts_run`, contact delete/merge, whole calendar or list delete/merge, or bulk delete. Add `run` or `destroy` to the nodes that need them, and list shortcuts in `allowedShortcuts`, then restart the bridge.
 
 **Tagged devices carry no login.** `tailscale serve` sends no `Tailscale-User-*` headers for a tagged device, so the login is optional. `X-Forwarded-For` is still required — `serve` sets it on every proxied request, tagged callers included — so a request without it did not come through `serve` and is rejected. A user-owned device must still be in `allowedUsers`; a tagged device has no user, so enrollment by address in `policy.json` is its whole gate, and only a tailnet admin can apply tags.
 

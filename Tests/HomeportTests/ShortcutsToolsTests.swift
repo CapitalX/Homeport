@@ -143,7 +143,7 @@ final class ShortcutsToolsTests: XCTestCase {
     /// so neither may ever drift down to `.read`.
     func testScopesAreExplicitAndCorrect() {
         XCTAssertEqual(Auth.toolScopes["shortcuts_build"], .write)
-        XCTAssertEqual(Auth.toolScopes["shortcuts_run"], .write)
+        XCTAssertEqual(Auth.toolScopes["shortcuts_run"], .run)
         XCTAssertEqual(Auth.toolScopes["shortcuts_list"], .read)
         XCTAssertEqual(Auth.toolScopes["shortcuts_fetch"], .read)
     }
@@ -157,6 +157,9 @@ final class ShortcutsToolsTests: XCTestCase {
     // MARK: - Guards on the run path
 
     func testRunRefusesWithoutConfirmation() throws {
+        let saved = ShortcutsTools.allowedShortcuts
+        ShortcutsTools.allowedShortcuts = { ["Turn off lights"] }
+        defer { ShortcutsTools.allowedShortcuts = saved }
         let run = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
         XCTAssertThrowsError(try run.handler(["name": "Turn off lights"])) { error in
             let message = (error as? ToolError)?.message ?? ""
