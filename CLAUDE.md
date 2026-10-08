@@ -65,7 +65,7 @@ Three ordered steps, and the order is load-bearing: `--grant` bootstrap (must pr
 
 ### Transport selection
 
-`HOMEPORT_HTTP_PORT` decides: unset → `StdioTransport` (local MCP clients spawn it this way), set → `HTTPTransport` on **127.0.0.1 only**, fronted by `tailscale serve`. The loopback bind *is* the security boundary. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
+`HOMEPORT_HTTP_SOCKET` decides: unset → `StdioTransport` (local MCP clients spawn it this way), set → `HTTPTransport` on that **Unix socket**, fronted by `tailscale serve --https=443 unix:<path>`. The socket *is* the security boundary: it sits in a `0700` directory owned by this user (checked at start, symlinks refused), is itself `0600`, and every connection's kernel-reported peer must be an allowed uid (`HOMEPORT_PEER_UIDS`, default `0`: tailscaled runs as root), so no other process, same user included, can forge the identity headers. Loopback TCP (`HOMEPORT_HTTP_PORT`) only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, because 127.0.0.1 is open to every local user. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
 
 ### Request lifecycle — the chokepoint
 
@@ -77,6 +77,7 @@ Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay →
 
 | Layer | File | What it answers | Boundary? |
 |---|---|---|---|
+| `UnixSocketListener` | `UnixSocketListener.swift` | may this connection speak at all: socket `0600` in a `0700` dir, kernel peer uid must be allowed (root = tailscaled) | HTTP only; what makes the headers below trustworthy |
 | `TailnetIdentity` | `TailnetIdentity.swift` | who is calling (headers `tailscale serve` overwrites; no tokens, no secrets on disk). `X-Forwarded-For` is required; `Tailscale-User-Login` is optional because serve sends none for **tagged** devices, whose only gate is enrollment by address | HTTP only |
 | `Auth` | `Auth.swift` | what that node may do (`policy.json` scopes; **fails closed**) | HTTP only |
 | `NoteGuard` | `NoteGuard.swift` | may this Notes content be *returned* (`readBlockedNoteFolders`) | every transport; a guardrail, not a boundary |
@@ -193,7 +194,7 @@ the full account; the findings that will bite someone editing this file (measure
 | `~/Library/Logs/homeport.{out,err}.log`, `voicememo-watch.log` | daemon + watcher output |
 | `/Library/Keychains/System.keychain` | the code-signing identity, installed by `deploy/install-signing-identity.sh`. It lives in the **system** keychain on purpose: an SSH session's default keychain is the system one, it cannot unlock `login.keychain`, and a user search list set with `security list-keychains` is ignored — so an identity in a user keychain is invisible to `codesign` over SSH and it silently ad-hoc signs instead. |
 
-Environment: `HOMEPORT_HTTP_PORT`, `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
+Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
 
 ## Host-specific paths
 

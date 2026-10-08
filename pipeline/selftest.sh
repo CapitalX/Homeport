@@ -140,7 +140,7 @@ fi
 
 echo
 echo "=== transport and identity ==="
-# Loopback binding, the direct-loopback 401 and funnel are properties of the
+# The socket, its peer check (a non-root caller is refused) and funnel are properties of the
 # HOST, and this script runs on a peer. deploy/healthcheck.sh checks them there.
 
 n=$(call reminders_lists '{}' | q "len(o['lists'])")

@@ -69,7 +69,7 @@ Verify:
 ./deploy/healthcheck.sh
 ```
 
-> 💡 **Want it reachable from your other devices?** See [Remote access](#-remote-access-over-tailscale) below. The default install serves HTTP on 127.0.0.1 only; nothing is reachable off the Mac until you run `tailscale serve`.
+> 💡 **Want it reachable from your other devices?** See [Remote access](#-remote-access-over-tailscale) below. The default install serves HTTP on a private Unix socket only; nothing is reachable off the Mac except through `tailscale serve`.
 
 ---
 
@@ -274,11 +274,11 @@ Reminders also take a **location alarm**, which fires on the phone when you arri
 
 ## 🌐 Remote Access over Tailscale
 
-Run directly by an MCP client, Homeport speaks stdio. The LaunchAgent sets a port, which switches it to HTTP on loopback:
+Run directly by an MCP client, Homeport speaks stdio. The LaunchAgent sets a socket path, which switches it to HTTP on a Unix socket, and the install script points `tailscale serve` at it:
 
 ```bash
-HTTP_PORT=8765 ./deploy/install-bridge.sh
-tailscale serve --bg --https=443 http://127.0.0.1:8765
+./deploy/install-bridge.sh
+# = tailscale serve --bg --https=443 unix:$HOME/.homeport/bridge.sock
 ```
 
 Your other devices then use:
@@ -287,11 +287,11 @@ Your other devices then use:
 claude mcp add --scope user --transport http homeport https://<your-mac>.<your-tailnet>.ts.net/mcp
 ```
 
-**The listener binds `127.0.0.1` only.** That is the security boundary, not a default — binding `0.0.0.0` would put Calendar and Contacts write access on every untrusted network the host joins. `tailscale serve` fronts the loopback listener with a real TLS certificate, so the only route in is over WireGuard from an authenticated node.
+**The listener is a Unix socket that only tailscaled may use.** That is the security boundary, not a default. The socket is `0600` in a `0700` folder, so no other user on the Mac can connect, and the bridge serves a connection only when the kernel reports its peer as root (tailscaled; `HOMEPORT_PEER_UIDS` to change). So no local process, same user included, can talk to it directly and forge the identity headers below. `tailscale serve` fronts it with a real TLS certificate, so the only route in is over WireGuard from an authenticated node. (Loopback TCP, `HOMEPORT_HTTP_PORT`, is open to every local user; it only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, for a Tailscale that can't proxy to a socket. Needs tailscaled ≥ 1.66 for `unix:` targets.)
 
 ### Authentication without secrets
 
-There are **no bearer tokens and no secrets on disk**. `tailscale serve` overwrites the `Tailscale-User-*` and `X-Forwarded-For` headers on every proxied request, so a client cannot forge them. Identity is backed by WireGuard keys — stronger than a string you'd have to store, rotate and keep out of logs.
+There are **no bearer tokens and no secrets on disk**. `tailscale serve` overwrites the `Tailscale-User-*` and `X-Forwarded-For` headers on every proxied request, so a client cannot forge them, and nothing else can reach the socket to try. Identity is backed by WireGuard keys — stronger than a string you'd have to store, rotate and keep out of logs.
 
 Authorization lives in `policy.json`, which is **policy, not credentials** — reading it grants nobody anything:
 
@@ -421,7 +421,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity story. The one exception is `/usr/bin/shortcuts`, which has no in-process equivalent; it is spawned from a single call site, always with a hard deadline.
 
-**Environment:** `HOMEPORT_HTTP_PORT` (selects HTTP transport), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope, for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (route reminders as they land; off by default).
+**Environment:** `HOMEPORT_HTTP_SOCKET` (selects the HTTP transport on that Unix socket; `HOMEPORT_PEER_UIDS` lists the uids it serves, default `0` for tailscaled), `HOMEPORT_HTTP_PORT` + `HOMEPORT_ALLOW_INSECURE_TCP=1` (loopback TCP instead; any local user can forge identity there), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope, for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (route reminders as they land; off by default).
 
 **Tests:** `swift test` covers the classifier and categories, trust table, handle normalization, audit redaction, bulk and organizer logic, scheduler interval arithmetic and policy, Shortcuts path and host confinement, and tailnet identity resolution. No TCC grant needed; a few tests use temporary files.
 

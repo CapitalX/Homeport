@@ -3,10 +3,16 @@ import Network
 
 /// MCP over Streamable HTTP, for tailnet clients.
 ///
-/// Binds **127.0.0.1 only**. Binding 0.0.0.0 would put Calendar and Contacts
-/// write access on every untrusted network the Mac joins; `tailscale
-/// serve` fronts the loopback listener with a real TLS cert instead, so the only
-/// way in is over WireGuard from an authenticated tailnet node.
+/// Listens on a **Unix domain socket** (`HOMEPORT_HTTP_SOCKET`) that only this
+/// user can open, and serves only connections whose kernel-reported peer is an
+/// allowed uid (root: `tailscaled`). See `UnixSocketListener`. `tailscale serve`
+/// fronts it with a real TLS cert, so the only way in is over WireGuard from an
+/// authenticated tailnet node, and the identity headers can only come from serve.
+///
+/// Loopback TCP (`HOMEPORT_HTTP_PORT`) is still there for hosts whose Tailscale
+/// can't proxy to a socket, but only with `HOMEPORT_ALLOW_INSECURE_TCP=1`:
+/// `127.0.0.1` is open to every local user, and any of them could forge the
+/// identity headers (see `TailnetIdentity`).
 ///
 /// A deliberate subset of the spec — every response here is immediate and small,
 /// so there is no server-initiated stream to offer:
@@ -19,18 +25,30 @@ import Network
 final class HTTPTransport {
 
     private let server: MCPServer
-    private let port: NWEndpoint.Port
-    private let listener: NWListener
+    private let listener: Listener
+    private enum Listener {
+        case tcp(NWListener, NWEndpoint.Port)
+        case unix(UnixSocketListener)
+    }
     /// The invariant. Everything that touches EventKit/Contacts runs here.
     /// Shared with the background observer so both honour one invariant. See
     /// `BridgeQueue`.
     private let dispatchQueue = BridgeQueue.eventKit
     private let acceptQueue = DispatchQueue(label: "dev.homeport.bridge.accept")
 
+    /// The socket listener. Throws (with a reason to log) rather than serve from
+    /// a directory or path someone else could control.
+    init(socketPath: String, allowedUIDs: Set<uid_t>, server: MCPServer) throws {
+        self.server = server
+        let l = UnixSocketListener(path: socketPath, allowedUIDs: allowedUIDs)
+        try l.bind()
+        self.listener = .unix(l)
+    }
+
+    /// Loopback TCP. Insecure on a shared Mac: see the type's doc comment.
     init?(port rawPort: UInt16, server: MCPServer) {
         guard let p = NWEndpoint.Port(rawValue: rawPort) else { return nil }
         self.server = server
-        self.port = p
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -41,7 +59,7 @@ final class HTTPTransport {
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: p)
 
         do {
-            self.listener = try NWListener(using: params)
+            self.listener = .tcp(try NWListener(using: params), p)
         } catch {
             Log.warn("http: could not create listener on 127.0.0.1:\(rawPort): \(error)")
             return nil
@@ -49,16 +67,7 @@ final class HTTPTransport {
     }
 
     func run() -> Never {
-        listener.newConnectionHandler = { [weak self] conn in
-            self?.accept(conn)
-        }
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:  Log.info("http: listening on 127.0.0.1:\(self.port)")
-            case .failed(let e): Log.warn("http: listener failed: \(e)"); exit(1)
-            default: break
-            }
-        }
+        start()
         // Warm Notes.app before anyone asks for it.
         //
         // The first Apple Event after a daemon start has to LAUNCH Notes.app,
@@ -88,25 +97,43 @@ final class HTTPTransport {
             Log.info("http: warmed Notes in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
         }
 
-        listener.start(queue: acceptQueue)
         dispatchMain()
     }
 
-    private func accept(_ conn: NWConnection) {
-        conn.start(queue: acceptQueue)
-        receive(conn, buffer: Data())
+    /// Start accepting without parking the thread (tests drive this directly).
+    func start() {
+        switch listener {
+        case .tcp(let l, let port):
+            l.newConnectionHandler = { [weak self] conn in
+                guard let self else { return }
+                self.receive(NWConn(conn, queue: self.acceptQueue), buffer: Data())
+            }
+            l.stateUpdateHandler = { state in
+                switch state {
+                case .ready:  Log.warn("http: listening on 127.0.0.1:\(port) (INSECURE: any local user can forge identity)")
+                case .failed(let e): Log.warn("http: listener failed: \(e)"); exit(1)
+                default: break
+                }
+            }
+            l.start(queue: acceptQueue)
+        case .unix(let l):
+            Log.info("http: listening on \(l.path) (peers: uid \(l.allowedUIDs.sorted()))")
+            l.start { [weak self] fd, _ in
+                self?.receive(SocketConn(fd), buffer: Data())
+            }
+        }
     }
 
     /// Accumulate until headers plus the full Content-Length body have arrived.
-    private func receive(_ conn: NWConnection, buffer: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] chunk, _, done, error in
+    private func receive(_ conn: HTTPConn, buffer: Data) {
+        conn.receive { [weak self] chunk, done, error in
             guard let self else { return }
             var buf = buffer
             if let chunk { buf.append(chunk) }
 
             if let error {
                 Log.warn("http: receive error: \(error)")
-                conn.cancel(); return
+                conn.close(); return
             }
 
             if let request = HTTPRequest(buf) {
@@ -114,13 +141,13 @@ final class HTTPTransport {
                 return
             }
             if done {
-                conn.cancel(); return
+                conn.close(); return
             }
             self.receive(conn, buffer: buf) // incomplete; keep reading
         }
     }
 
-    private func handle(_ req: HTTPRequest, on conn: NWConnection) {
+    private func handle(_ req: HTTPRequest, on conn: HTTPConn) {
         // Guard against DNS rebinding, which the MCP spec calls out explicitly:
         // a browser on some page must not be able to drive this.
         if let origin = req.header("origin"), !Self.originAllowed(origin) {
@@ -201,7 +228,7 @@ final class HTTPTransport {
             || host.hasSuffix(".ts.net")
     }
 
-    private func respond(_ conn: NWConnection, status: Int, json: JSONObject?) {
+    private func respond(_ conn: HTTPConn, status: Int, json: JSONObject?) {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
         var bodyData = Data()
         if let json {
@@ -213,7 +240,7 @@ final class HTTPTransport {
 
         var out = Data(head.utf8)
         out.append(bodyData)
-        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+        conn.send(out)
     }
 
     private static func reason(_ status: Int) -> String {
@@ -228,6 +255,80 @@ final class HTTPTransport {
         case 405: return "Method Not Allowed"
         default:  return "Error"
         }
+    }
+}
+
+/// One accepted client, from either listener: read chunks, then one reply and close.
+protocol HTTPConn: AnyObject {
+    func receive(_ handler: @escaping (Data?, Bool, Error?) -> Void)
+    /// Send the whole reply, then close.
+    func send(_ data: Data)
+    func close()
+}
+
+final class NWConn: HTTPConn {
+    private let conn: NWConnection
+    init(_ conn: NWConnection, queue: DispatchQueue) {
+        self.conn = conn
+        conn.start(queue: queue)
+    }
+    func receive(_ handler: @escaping (Data?, Bool, Error?) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { chunk, _, done, error in handler(chunk, done, error) }
+    }
+    func send(_ data: Data) {
+        conn.send(content: data, completion: .contentProcessed { [conn] _ in conn.cancel() })
+    }
+    func close() { conn.cancel() }
+}
+
+/// A connection accepted on the Unix socket. Blocking reads and writes on its own
+/// serial queue, bounded by a per-read/write timeout so a silent peer can't hold
+/// it forever.
+final class SocketConn: HTTPConn {
+    static let timeoutSeconds = 30
+    private let fd: Int32
+    private let queue = DispatchQueue(label: "dev.homeport.bridge.conn")
+    private var closed = false
+
+    init(_ fd: Int32) {
+        self.fd = fd
+        var tv = timeval(tv_sec: Self.timeoutSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    func receive(_ handler: @escaping (Data?, Bool, Error?) -> Void) {
+        queue.async { [self] in
+            guard !closed else { return }
+            var buf = [UInt8](repeating: 0, count: 1 << 16)
+            let n = read(fd, &buf, buf.count)
+            if n > 0 { handler(Data(buf[0..<n]), false, nil) }
+            else if n == 0 { handler(nil, true, nil) }
+            else { handler(nil, false, POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)) }
+        }
+    }
+
+    func send(_ data: Data) {
+        queue.async { [self] in
+            guard !closed else { return }
+            data.withUnsafeBytes { raw in
+                var off = 0
+                while off < raw.count {
+                    let n = write(fd, raw.baseAddress! + off, raw.count - off)
+                    if n <= 0 { break }
+                    off += n
+                }
+            }
+            shut()
+        }
+    }
+
+    func close() { queue.async { [self] in shut() } }
+
+    private func shut() {
+        guard !closed else { return }
+        closed = true
+        Darwin.close(fd)
     }
 }
 

@@ -23,6 +23,7 @@ WATCHER="dev.homeport.voicememo-watch"
 PLIST="$HOME/Library/LaunchAgents/$AGENT.plist"
 POLICY="$HOME/Library/Application Support/homeport/policy.json"
 PORT="${HTTP_PORT:-8765}"
+SOCK="$(plutil -extract EnvironmentVariables.HOMEPORT_HTTP_SOCKET raw -o - "$PLIST" 2>/dev/null || true)"
 VERBOSE=0
 [[ "${1:-}" == "-v" ]] && VERBOSE=1
 
@@ -116,21 +117,42 @@ else
     bad "$AGENT is not running — launchctl bootstrap gui/\$(id -u) $PLIST"
 fi
 
-LISTEN="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
-note "listeners: ${LISTEN:-<none>}"
-if printf '%s' "$LISTEN" | grep -q '\*:'"$PORT"; then
-    bad "bound to ALL interfaces — this must be loopback only"
-elif printf '%s' "$LISTEN" | grep -q "127.0.0.1:$PORT"; then
-    ok "listening on 127.0.0.1:$PORT only"
+# The listener. A Unix socket only this user can open, serving only root
+# (tailscaled): no other local process can forge the identity headers. Loopback
+# TCP lets any local user do exactly that.
+if [[ -n "$SOCK" ]]; then
+    note "socket: $SOCK"
+    if [[ -S "$SOCK" ]]; then ok "listening on the socket $SOCK"; else bad "no socket at $SOCK — is the agent running?"; fi
+    SMODE="$(stat -f '%Lp %Su' "$SOCK" 2>/dev/null || true)"
+    DMODE="$(stat -f '%Lp %Su %HT' "$(dirname "$SOCK")" 2>/dev/null || true)"
+    if [[ "$SMODE" == "600 $(id -un)" && "$DMODE" == "700 $(id -un) Directory" ]]; then
+        ok "socket 0600 in a 0700 directory, both yours (no other user can connect)"
+    else
+        bad "socket '$SMODE', directory '$DMODE' — expected '600 $(id -un)' in '700 $(id -un) Directory'"
+    fi
+    # This shell is not root, so the bridge must hang up on it unread: proof that
+    # a same-user process can't get in by forging headers.
+    CODE="$(curl -s -m 15 -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" -X POST http://x/mcp \
+            -H 'Content-Type: application/json' -H 'X-Forwarded-For: 100.64.0.10' -d '{}' 2>/dev/null || true)"
+    if [[ "$CODE" == "000" ]]; then
+        ok "a non-root local caller is refused before it is read (forged headers get nowhere)"
+    else
+        bad "a non-root caller on the socket got HTTP $CODE — the peer check is not working"
+    fi
+    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | grep -q Homeport; then
+        bad "the bridge ALSO listens on TCP $PORT — remove HOMEPORT_HTTP_PORT from the plist"
+    fi
 else
-    bad "nothing listening on $PORT"
-fi
-
-CODE="$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" -d '{}' 2>/dev/null || true)"
-if [[ "$CODE" == "401" ]]; then
-    ok "loopback request without identity is rejected (fails closed)"
-else
-    bad "loopback returned $CODE, expected 401"
+    bad "the bridge listens on loopback TCP: any local user can forge a device's identity — re-run ./deploy/install-bridge.sh"
+    LISTEN="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+    note "listeners: ${LISTEN:-<none>}"
+    if printf '%s' "$LISTEN" | grep -q '\*:'"$PORT"; then
+        bad "bound to ALL interfaces — this must be loopback only"
+    elif printf '%s' "$LISTEN" | grep -q "127.0.0.1:$PORT"; then
+        ok "listening on 127.0.0.1:$PORT only"
+    else
+        bad "nothing listening on $PORT"
+    fi
 fi
 
 echo
@@ -152,10 +174,11 @@ else
     ok "tailscale CLI: $TS"
     SERVE="$("$TS" serve status 2>/dev/null || true)"
     note "serve: ${SERVE:-<none>}"
-    if printf '%s' "$SERVE" | grep -q "127.0.0.1:$PORT"; then
-        ok "tailscale serve proxies to 127.0.0.1:$PORT"
+    TARGET="http://127.0.0.1:$PORT"; [[ -n "$SOCK" ]] && TARGET="unix:$SOCK"
+    if printf '%s' "$SERVE" | grep -qF "${TARGET#http://}"; then
+        ok "tailscale serve proxies to $TARGET"
     else
-        bad "serve is not proxying to $PORT — tailscale serve --bg --https=443 http://127.0.0.1:$PORT"
+        bad "serve is not proxying to $TARGET — tailscale serve --bg --https=443 $TARGET"
     fi
     if printf '%s' "$SERVE" | grep -qi funnel; then
         bad "FUNNEL is on — this publishes your data to the public internet"
@@ -172,6 +195,50 @@ elif pgrep -qx tailscaled; then
 else
     bad "tailscaled is not running"
 fi
+
+echo
+echo "=== nobody else can read or swap it ==="
+# Another local user (the agents sandbox, say) must not be able to read the
+# policy or the logs, or swap the binary, the LaunchAgent or a folder above them
+# (a writable parent folder lets them replace the file itself). Symlinks are
+# refused outright: they could point anywhere.
+ME="$(id -un)"
+private() {   # private <path> <what> <max mode, octal>: owned by me, no symlink, no bits beyond <max>
+    local p="$1" what="$2" max="$3" m o
+    [[ -e "$p" || -L "$p" ]] || { note "$what: not there ($p)"; return 0; }
+    if [[ -L "$p" ]]; then bad "$what is a symlink ($p)"; return; fi
+    m="$(stat -f '%Lp' "$p")"; o="$(stat -f '%Su' "$p")"
+    if [[ "$o" != "$ME" ]]; then bad "$what is owned by $o, not $ME ($p)"; return; fi
+    if (( (8#$m & ~8#$max) != 0 )); then bad "$what has mode $m; at most $max ($p)"; return; fi
+    note "$what: $m $o"
+}
+no_other_writers() {   # every folder from <path> up to / is writable only by its owner (root or me)
+    local d="$1" m o
+    while [[ "$d" != "/" && -n "$d" ]]; do
+        m="$(stat -f '%Lp' "$d" 2>/dev/null)" || return 0; o="$(stat -f '%Su' "$d")"
+        if [[ "$o" != "$ME" && "$o" != root ]] || (( (8#$m & 8#022) != 0 )); then
+            bad "$d ($m, owner $o) can be changed by someone else: they could swap what's inside"; return
+        fi
+        d="$(dirname "$d")"
+    done
+    ok "no folder above $1 is writable by anyone else"
+}
+BEFORE=$FAIL
+HM="$(stat -f '%Lp' "$HOME")"
+(( (8#$HM & 8#007) == 0 )) && ok "home folder closed to other users ($HM)" || warn "home folder is $HM: other users can look inside"
+private "$POLICY" "policy.json" 600
+private "$(dirname "$POLICY")" "the policy folder" 700
+private "$PLIST" "the LaunchAgent plist" 644
+private "$BIN" "the bridge binary" 755
+no_other_writers "$(dirname "$BIN")"
+no_other_writers "$(dirname "$PLIST")"
+for f in "$HOME/Library/Logs/homeport.out.log" "$HOME/Library/Logs/homeport.err.log" \
+         "$HOME/Library/Logs/homeport-audit.log" "$HOME/Library/Logs/homeport-grant.log"; do
+    private "$f" "$(basename "$f")" 600
+done
+# chat.db and Voice Memos copies go to this user's own temp folder, which macOS makes 0700.
+private "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null | sed 's:/*$::')" "the temp folder (chat.db copies)" 700
+(( FAIL == BEFORE )) && ok "policy, binary, LaunchAgent, logs and temp copies are private to $ME"
 
 echo
 echo "=== policy and grants ==="

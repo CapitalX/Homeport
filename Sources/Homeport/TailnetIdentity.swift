@@ -6,8 +6,8 @@ import Foundation
 /// headers on every proxied request — a client that sends its own forged values
 /// has them stripped and replaced (verified: a request carrying
 /// `Tailscale-User-Login: attacker@evil.com` and `X-Forwarded-For: 100.99.99.99`
-/// arrived with the real identity in both). Combined with the loopback-only bind,
-/// which makes `serve` the only route in, that makes these headers trustworthy.
+/// arrived with the real identity in both). Combined with the listener, which
+/// makes `serve` the only route in, that makes these headers trustworthy.
 ///
 /// This is why there are no bearer tokens: identity here is backed by WireGuard
 /// keys, which is stronger than a string that must be stored, distributed,
@@ -26,11 +26,15 @@ import Foundation
 /// recorded in `policy.json`. The daemon then spawns no subprocess at all:
 /// faster, and with no dependency on a GUI being alive.
 ///
-/// **Known and accepted gap:** any process running locally on this Mac as the
-/// same user could reach 127.0.0.1:8765 directly and forge these headers, since
-/// only `serve` strips them. That grants nothing — such a process can already
-/// read Calendar, Notes and chat.db straight off disk, far more easily. Browsers
-/// are handled separately by the Origin check in `HTTPTransport`.
+/// **Only `serve` may send them.** Anything that can open the listener can forge
+/// these headers, so the listener decides who can: a Unix socket in a `0700`
+/// directory (no other user can connect) that serves only peers the kernel reports
+/// as root, i.e. `tailscaled` (`UnixSocketListener`). This used to be loopback TCP
+/// with the gap "accepted" because a same-user process "can already read chat.db
+/// off disk". That was wrong twice: TCC stops a same-user process without the
+/// grants from reading chat.db, Contacts or Calendar, and 127.0.0.1 is open to
+/// every local user, not just this one. Browsers are handled separately by the
+/// Origin check in `HTTPTransport`.
 enum TailnetIdentity {
 
     struct Caller {
