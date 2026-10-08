@@ -225,7 +225,7 @@ no_other_writers() {   # every folder from <path> up to / is writable only by it
 }
 BEFORE=$FAIL
 HM="$(stat -f '%Lp' "$HOME")"
-(( (8#$HM & 8#007) == 0 )) && ok "home folder closed to other users ($HM)" || warn "home folder is $HM: other users can look inside"
+if (( (8#$HM & 8#007) == 0 )); then ok "home folder closed to other users ($HM)"; else warn "home folder is $HM: other users can look inside"; fi
 private "$POLICY" "policy.json" 600
 private "$(dirname "$POLICY")" "the policy folder" 700
 private "$PLIST" "the LaunchAgent plist" 644
