@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Replay protection for writes.
@@ -21,7 +22,20 @@ import Foundation
 ///   its own lie. Bounded memory is the honest version.
 /// - A result is only cached when the handler SUCCEEDED. Caching a failure would
 ///   make a legitimate retry-after-fix return the stale error forever.
+/// - Keys belong to the caller that used them. Another node sending the same
+///   key gets its own cache slot, never the first caller's result (which could
+///   hold data its scopes or NoteGuard would not have shown it).
+/// - A key also pins the exact call. The same key with a different tool or
+///   different arguments is an error, not a silent no-op that looks like the
+///   write happened.
 enum Idempotency {
+
+    enum Lookup {
+        case miss
+        case hit(Any)
+        /// The key was used for a different call (tool or arguments).
+        case conflict(previousTool: String)
+    }
 
     /// Long enough to cover a client's retry/backoff window, short enough that a
     /// key reused days later for a genuinely new write is not silently swallowed.
@@ -32,30 +46,47 @@ enum Idempotency {
         let result: Any
         let at: Date
         let tool: String
+        let fingerprint: String
+    }
+
+    /// One cache slot per caller. `caller` is the enrolled node name over HTTP
+    /// and nil over stdio; the prefixes keep a node named "stdio" apart from it.
+    private static func slot(_ key: String, caller: String?) -> String {
+        (caller.map { "http:\($0)" } ?? "stdio") + "\u{0}" + key
+    }
+
+    /// SHA-256 of the arguments as canonical JSON (sorted keys), so two calls
+    /// match only when they asked for exactly the same thing.
+    static func fingerprint(_ args: JSONObject) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]))
+            ?? Data(String(describing: args).utf8)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private static var store: [String: Entry] = [:]
     private static let lock = NSLock()
 
-    /// A cached result for this key, if the same tool produced one recently.
+    /// The cached result for this caller's key, if it made exactly this call
+    /// recently.
     ///
-    /// Reusing one key across two different tools is a client bug; returning the
-    /// other tool's result would compound it, so that is treated as a miss and
-    /// logged.
-    static func replay(key: String, tool: String) -> Any? {
+    /// Reusing one key for a different call is a client bug. Returning the old
+    /// result would hide it, and running the new call would make the key mean
+    /// two things, so it is reported as a conflict.
+    static func replay(key: String, tool: String, caller: String?, args: JSONObject) -> Lookup {
         lock.lock(); defer { lock.unlock() }
-        guard let entry = store[key] else { return nil }
+        let slot = slot(key, caller: caller)
+        guard let entry = store[slot] else { return .miss }
         guard Date().timeIntervalSince(entry.at) < ttl else {
-            store.removeValue(forKey: key); return nil
+            store.removeValue(forKey: slot); return .miss
         }
-        guard entry.tool == tool else {
-            Log.warn("idempotency: key reused across tools (\(entry.tool) then \(tool)); ignoring cache")
-            return nil
+        guard entry.tool == tool, entry.fingerprint == fingerprint(args) else {
+            Log.warn("idempotency: key reused for a different call (\(entry.tool) then \(tool))")
+            return .conflict(previousTool: entry.tool)
         }
-        return entry.result
+        return .hit(entry.result)
     }
 
-    static func record(key: String, tool: String, result: Any) {
+    static func record(key: String, tool: String, caller: String?, args: JSONObject, result: Any) {
         lock.lock(); defer { lock.unlock() }
         if store.count >= maxEntries {
             // Drop the oldest rather than refusing to record: a full cache must
@@ -63,7 +94,8 @@ enum Idempotency {
             let cutoff = store.min { $0.value.at < $1.value.at }
             if let cutoff { store.removeValue(forKey: cutoff.key) }
         }
-        store[key] = Entry(result: result, at: Date(), tool: tool)
+        store[slot(key, caller: caller)] = Entry(result: result, at: Date(), tool: tool,
+                                                 fingerprint: fingerprint(args))
     }
 
     static var count: Int {

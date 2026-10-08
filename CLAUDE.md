@@ -71,7 +71,7 @@ Three ordered steps, and the order is load-bearing: `--grant` bootstrap (must pr
 
 Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That single exit is where every guard is applied: callers pass the *raw* outcome (a result, an idempotency replay, or an error message), and `respondTool` runs `NoteGuard.filter` on results and replays, `NoteGuard.scrubError` on errors, then the audit record and the `Untrusted` envelope on everything. Earlier versions built responses at five exits and the error paths bypassed `NoteGuard` — a real leak, since an untargeted `notes_query` error listed every folder name. **Add a new exit and it inherits the guards by construction — do not build a `content` block anywhere else.**
 
-Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay → unknown-argument rejection → handler → `respondTool`. Inside `respondTool`: `NoteGuard.filter` (results, replays) or `NoteGuard.scrubError` (errors) → record idempotency (fresh successes only) → audit → envelope.
+Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay (cache slot per caller; same key with another tool or other arguments is an error) → unknown-argument rejection → handler → `respondTool`. Inside `respondTool`: `NoteGuard.filter` (results, replays) or `NoteGuard.scrubError` (errors) → record idempotency (fresh successes only) → audit → envelope.
 
 ### The security layers, and what each one actually is
 

@@ -163,12 +163,23 @@ final class MCPServer {
         args.removeValue(forKey: "idempotencyKey")
         let mutating = Auth.requiredScope(forTool: name) != .read
 
-        if let idempotencyKey, mutating,
-           let cached = Idempotency.replay(key: idempotencyKey, tool: name) {
-            Log.info("idempotency: replaying \(name) for key \(idempotencyKey.prefix(12))…")
-            respondTool(id, tool: name, args: args, caller: caller, started: started,
-                        outcome: .replayed(cached), send)
-            return
+        if let idempotencyKey, mutating {
+            switch Idempotency.replay(key: idempotencyKey, tool: name, caller: caller, args: args) {
+            case .miss:
+                break
+            case .hit(let cached):
+                Log.info("idempotency: replaying \(name) for key \(idempotencyKey.prefix(12))…")
+                respondTool(id, tool: name, args: args, caller: caller, started: started,
+                            outcome: .replayed(cached), send)
+                return
+            case .conflict(let previousTool):
+                respondTool(id, tool: name, args: args, caller: caller, started: started,
+                            outcome: .failure(
+                                "idempotencyKey was already used for a different call ("
+                                + (previousTool == name ? "\(name) with other arguments" : previousTool)
+                                + "), so nothing was done. Use a new key for a new write."), send)
+                return
+            }
         }
         // Reject unknown arguments instead of ignoring them.
         //
@@ -269,7 +280,8 @@ final class MCPServer {
         case .result(let raw):
             let value = NoteGuard.filter(tool: tool, args: args, value: raw)
             if let idempotencyKey {
-                Idempotency.record(key: idempotencyKey, tool: tool, result: value)
+                Idempotency.record(key: idempotencyKey, tool: tool, caller: caller, args: args,
+                                   result: value)
             }
             text = JSON.pretty(value)
             isError = false
