@@ -27,10 +27,13 @@ import Foundation
 /// Neither alone is sufficient; together they fail safe in both directions.
 enum NoteGuard {
 
-    /// Rebuilt lazily. Short enough that an externally-added note is picked up
-    /// quickly, long enough that a burst of queries does not re-enumerate Notes
-    /// on every call — that enumeration is an AppleScript round trip.
-    private static let ttl: TimeInterval = 60
+    /// Rebuilt lazily. The id set is only half the rule: a note written into a
+    /// blocked folder since the last rebuild is still caught by the folder on
+    /// the result, and `notes_create` registers its note at once. So this can
+    /// be long, sparing an AppleScript round trip (taken under the Notes lock,
+    /// ahead of whatever Notes call triggered it) on most Notes calls. It was
+    /// 60 s.
+    private static let ttl: TimeInterval = 600
 
     private static var protectedIds = Set<String>()
     private static var builtAt: Date?
