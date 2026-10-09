@@ -274,10 +274,10 @@ Reminders also take a **location alarm**, which fires on the phone when you arri
 
 ## 🌐 Remote Access over Tailscale
 
-Run directly by an MCP client, Homeport speaks stdio. The LaunchAgent sets a socket path, which switches it to HTTP on a Unix socket, and the install script points `tailscale serve` at it:
+Run directly by an MCP client, Homeport speaks stdio. The LaunchAgent sets a socket path, which switches it to HTTP on a Unix socket. Exposing it on your tailnet is opt-in: with `SERVE=1` the install script points `tailscale serve` at the socket, and it refuses to replace an https:443 handler that already points somewhere else:
 
 ```bash
-./deploy/install-bridge.sh
+SERVE=1 ./deploy/install-bridge.sh
 # = tailscale serve --bg --https=443 unix:$HOME/.homeport/bridge.sock
 ```
 

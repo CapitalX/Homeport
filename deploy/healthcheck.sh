@@ -198,7 +198,7 @@ fi
 
 echo
 echo "=== nobody else can read or swap it ==="
-# Another local user (the agents sandbox, say) must not be able to read the
+# Another local user must not be able to read the
 # policy or the logs, or swap the binary, the LaunchAgent or a folder above them
 # (a writable parent folder lets them replace the file itself). Symlinks are
 # refused outright: they could point anywhere.

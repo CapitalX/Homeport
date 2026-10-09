@@ -8,11 +8,13 @@
 # Usage:
 #   ./deploy/install-bridge.sh                       # model runs on this Mac
 #   LLM_URL=http://other-host:1234/v1/chat/completions ./deploy/install-bridge.sh
-#   SKIP_SERVE=1 ./deploy/install-bridge.sh          # don't touch `tailscale serve`
+#   SERVE=1 ./deploy/install-bridge.sh               # also expose it on the tailnet via `tailscale serve`
 #
 # The bridge listens on a Unix socket only this user can open, and serves only
 # connections from root (tailscaled), so no other local process can forge the
-# identity headers `tailscale serve` adds. This script points serve at it.
+# identity headers `tailscale serve` adds. Exposing it is opt-in: with SERVE=1
+# this script points serve's https:443 at the socket, but never replaces a 443
+# handler that already points somewhere else (it prints the commands instead).
 # Loopback TCP is only for a host whose Tailscale can't proxy to a socket:
 #   INSECURE_TCP=1 HTTP_PORT=8765 ./deploy/install-bridge.sh
 #
@@ -137,9 +139,34 @@ TS=""
 for c in "${TAILSCALE:-}" /opt/homebrew/bin/tailscale /usr/local/bin/tailscale "$(command -v tailscale 2>/dev/null || true)"; do
     [[ -n "$c" && -x "$c" ]] && { TS="$c"; break; }
 done
-if [[ -z "${SKIP_SERVE:-}" && -n "$TS" ]] && "$TS" serve --bg --https=443 "$TARGET" >/dev/null 2>&1; then
-    echo "==> tailscale serve now proxies https:443 to $TARGET"
+# What serve's https:443 points at today, one target per line ("" when nothing).
+serve_443() {
+    "$TS" serve status --json 2>/dev/null | python3 -c '
+import json, sys
+try: doc = json.load(sys.stdin) or {}
+except Exception: sys.exit(0)
+for host, web in (doc.get("Web") or {}).items():
+    if host.endswith(":443"):
+        for h in (web.get("Handlers") or {}).values():
+            print(h.get("Proxy") or h.get("Path") or h.get("Text") or "?")'
+}
+if [[ -z "${SERVE:-}" ]]; then
+    echo "Not exposed on the tailnet (opt-in). To expose it:"
+    echo "  SERVE=1 ./deploy/install-bridge.sh     # or: tailscale serve --bg --https=443 $TARGET"
+elif [[ -z "$TS" ]]; then
+    echo "!! SERVE=1 but no tailscale CLI found (set TAILSCALE=/path/to/tailscale)." >&2
 else
-    echo "Expose it on the tailnet with:"
-    echo "  tailscale serve --bg --https=443 $TARGET"
+    CURRENT="$(serve_443)"
+    if [[ -n "$CURRENT" && "$CURRENT" != "$TARGET" ]]; then
+        echo "!! tailscale serve's https:443 already points at:" >&2
+        printf '     %s\n' $CURRENT >&2
+        echo "   Not replacing it. If that is an older Homeport, re-point it yourself:" >&2
+        echo "     $TS serve --https=443 off && $TS serve --bg --https=443 $TARGET" >&2
+    elif [[ "$CURRENT" == "$TARGET" ]]; then
+        echo "==> tailscale serve already proxies https:443 to $TARGET"
+    elif "$TS" serve --bg --https=443 "$TARGET" >/dev/null 2>&1; then
+        echo "==> tailscale serve now proxies https:443 to $TARGET"
+    else
+        echo "!! tailscale serve failed. Run: $TS serve --bg --https=443 $TARGET" >&2
+    fi
 fi
