@@ -159,7 +159,7 @@ else
     CURRENT="$(serve_443)"
     if [[ -n "$CURRENT" && "$CURRENT" != "$TARGET" ]]; then
         echo "!! tailscale serve's https:443 already points at:" >&2
-        printf '     %s\n' $CURRENT >&2
+        printf '%s\n' "$CURRENT" | sed 's/^/     /' >&2
         echo "   Not replacing it. If that is an older Homeport, re-point it yourself:" >&2
         echo "     $TS serve --https=443 off && $TS serve --bg --https=443 $TARGET" >&2
     elif [[ "$CURRENT" == "$TARGET" ]]; then
