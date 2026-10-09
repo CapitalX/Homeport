@@ -149,11 +149,12 @@ enum NotesStore {
     ///
     /// Two things keep this from timing out on a large library:
     ///
-    /// - Title search uses AppleScript's `whose` clause, which Notes evaluates
-    ///   internally. Reading `plaintext of n` for every note to match in Swift
-    ///   meant the cost scaled with the whole library and blew the 45s timeout.
-    ///   Body search still requires that full scan, so it is opt-in via
-    ///   `searchBody` rather than the silent default it used to be.
+    /// - Matching uses AppleScript's `whose` clause, which Notes evaluates
+    ///   internally, for title search AND body search. Reading `plaintext of n`
+    ///   for every note to match it here meant one Apple Event per note across
+    ///   the whole library, which blew the 45s timeout. Now `plaintext` is read
+    ///   only for notes that matched, to build their snippet. Body search stays
+    ///   opt-in via `searchBody`: Notes still has to look through every body.
     /// - Both loops `exit repeat` once `limit` is reached. Previously the guard
     ///   only stopped *collecting*, so iteration continued over every remaining
     ///   note and a small `limit` was no cheaper than a large one.
@@ -167,18 +168,7 @@ enum NotesStore {
         let folderFilter = folder.map { "(folders of acct) whose name is \(quote($0))" }
             ?? "(folders of acct)"
         // Let Notes do the filtering when we can.
-        let noteSelector: String
-        if let query, !query.isEmpty, !searchBody {
-            noteSelector = "notes of f whose name contains \(quote(query))"
-        } else {
-            noteSelector = "notes of f"
-        }
-        let bodyGuard: String
-        if let query, !query.isEmpty, searchBody {
-            bodyGuard = "if (t & \" \" & b) contains \(quote(query)) then"
-        } else {
-            bodyGuard = "if true then"
-        }
+        let noteSelector = noteSelector(query: query, searchBody: searchBody)
 
         let source = """
         tell application "Notes"
@@ -190,12 +180,10 @@ enum NotesStore {
                         if matched >= \(limit) then exit repeat
                         set t to name of n
                         set b to plaintext of n
-                        \(bodyGuard)
-                            set snip to b
-                            if (count of snip) > 160 then set snip to (text 1 thru 160 of snip)
-                            set out to out & (id of n) & \(quote(separator)) & t & \(quote(separator)) & (name of f) & \(quote(separator)) & (name of acct) & \(quote(separator)) & ((modification date of n) as string) & \(quote(separator)) & (count of b) & \(quote(separator)) & snip & \(quote(recordSeparator))
-                            set matched to matched + 1
-                        end if
+                        set snip to b
+                        if (count of snip) > 160 then set snip to (text 1 thru 160 of snip)
+                        set out to out & (id of n) & \(quote(separator)) & t & \(quote(separator)) & (name of f) & \(quote(separator)) & (name of acct) & \(quote(separator)) & ((modification date of n) as string) & \(quote(separator)) & (count of b) & \(quote(separator)) & snip & \(quote(recordSeparator))
+                        set matched to matched + 1
                     end repeat
                     if matched >= \(limit) then exit repeat
                 end repeat
@@ -219,6 +207,17 @@ enum NotesStore {
         }
     }
 
+    /// Which notes of folder `f` the search visits. Title and body matching both
+    /// happen inside Notes (`whose`); a body search matches the title too, as
+    /// the old in-script check (`title & " " & body contains`) did.
+    static func noteSelector(query: String?, searchBody: Bool) -> String {
+        guard let query, !query.isEmpty else { return "notes of f" }
+        let q = quote(query)
+        return searchBody
+            ? "notes of f whose (name contains \(q)) or (plaintext contains \(q))"
+            : "notes of f whose name contains \(q)"
+    }
+
     /// Just the note ids in a folder — no titles, no bodies.
     ///
     /// `search()` reads `plaintext of n` for every note to build its snippet,
@@ -231,8 +230,10 @@ enum NotesStore {
             set out to ""
             repeat with acct in accounts
                 repeat with f in ((folders of acct) whose name is \(quote(folder)))
-                    repeat with n in notes of f
-                        set out to out & (id of n) & \(quote(recordSeparator))
+                    -- One Apple Event for every id in the folder, not one per note.
+                    set ids to id of notes of f
+                    repeat with i in ids
+                        set out to out & (contents of i) & \(quote(recordSeparator))
                     end repeat
                 end repeat
             end repeat
