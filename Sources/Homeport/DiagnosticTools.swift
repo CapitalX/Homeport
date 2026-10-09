@@ -69,13 +69,19 @@ enum DiagnosticTools {
                 "version": Version.current,
                 "payloadVersion": Version.payload,
                 "toolCount": Version.toolCount,
-                "transport": ProcessInfo.processInfo.environment["HOMEPORT_HTTP_PORT"] != nil ? "http" : "stdio",
+                "transport": Self.transportName(ProcessInfo.processInfo.environment),
                 "time": ISO8601DateFormatter().string(from: Date()),
                 "capabilities": capabilities,
                 "idempotencyKeysCached": Idempotency.count
             ]
         }
     )
+
+    /// Which listener main.swift picks: "http-socket", "http-tcp" (loopback, insecure) or "stdio".
+    static func transportName(_ env: [String: String]) -> String {
+        if let p = env["HOMEPORT_HTTP_SOCKET"], !p.isEmpty { return "http-socket" }
+        return env["HOMEPORT_HTTP_PORT"] != nil ? "http-tcp" : "stdio"
+    }
 
     private static func describe(_ s: EKAuthorizationStatus) -> String {
         switch s {
@@ -102,7 +108,7 @@ enum DiagnosticTools {
 /// Version surface, so a client can detect a server change rather than
 /// discovering it by diffing response shapes.
 enum Version {
-    static let current = "1.11.0"
+    static let current = "1.12.0"
     /// Bump whenever a response SHAPE changes in a way a client could notice:
     /// a new field, a renamed key, a different truncation contract.
     static let payload = 4
