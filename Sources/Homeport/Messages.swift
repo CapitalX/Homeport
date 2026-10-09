@@ -60,12 +60,15 @@ enum Tapback {
 
 /// Read-only access to the Messages library.
 ///
-/// `chat.db` can run to hundreds of MB, actively written by Messages.app and synced by CloudKit.
-/// This never opens the live file: it copies the db plus its `-wal`/`-shm`
-/// sidecars to a temp directory and reads the copy, exactly as
-/// `VoiceMemoStore` does for `CloudRecordings.db`. That avoids both corrupting a
-/// synced library and fighting SQLite's WAL locking against an app that has the
-/// database open.
+/// `chat.db` can run to hundreds of MB, actively written by Messages.app and
+/// synced by CloudKit. It is opened in place with a read-only SQLite URI
+/// (`mode=ro`): this connection can never write, and in WAL mode a reader
+/// neither blocks Messages.app's writes nor is blocked by them, while still
+/// seeing the latest committed rows. Each call opens ONE connection and runs
+/// every statement on it. (It used to copy the db and sidecars for every
+/// statement: twice per query, up to 15 times per delivery check.)
+///
+/// If the in-place open fails, it falls back to one copy per call.
 ///
 /// Requires Full Disk Access.
 enum MessagesStore {
@@ -79,6 +82,65 @@ enum MessagesStore {
     static var dbURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Messages/chat.db")
+    }
+
+    /// Run `body` against one read-only connection to chat.db.
+    static func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try ensureReadable()
+        if let db = openReadOnly(dbURL) {
+            defer { sqlite3_close(db) }
+            return try body(db)
+        }
+        return try withCopy(body)
+    }
+
+    static func openReadOnly(_ url: URL) -> OpaquePointer? {
+        var db: OpaquePointer?
+        let uri = "file:" + (url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path)
+            + "?mode=ro"
+        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
+              let db else {
+            sqlite3_close(db)
+            return nil
+        }
+        // Messages.app may hold a write lock for a moment; wait instead of failing.
+        sqlite3_busy_timeout(db, 2000)
+        // Opening is lazy: make sure the schema is actually readable here.
+        guard sqlite3_exec(db, "SELECT 1 FROM message LIMIT 1", nil, nil, nil) == SQLITE_OK else {
+            Log.warn("messages: in-place read-only open failed (\(String(cString: sqlite3_errmsg(db)))); copying")
+            sqlite3_close(db)
+            return nil
+        }
+        return db
+    }
+
+    /// The old way, kept as a fallback: copy the db with its `-wal`/`-shm`
+    /// sidecars (which hold recent writes) and read the copy.
+    private static func withCopy<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        let temp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("homeport-msg-\(getpid())-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        for suffix in ["", "-wal", "-shm"] {
+            let src = URL(fileURLWithPath: dbURL.path + suffix)
+            guard FileManager.default.fileExists(atPath: src.path) else { continue }
+            do {
+                try FileManager.default.copyItem(
+                    at: src, to: temp.appendingPathComponent(dbURL.lastPathComponent + suffix))
+            } catch {
+                throw ToolError(
+                    "Could not copy the Messages database (\(error.localizedDescription)). " +
+                    "This usually means Full Disk Access is not granted to Homeport.app.")
+            }
+        }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(temp.appendingPathComponent(dbURL.lastPathComponent).path,
+                              &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            throw ToolError("Could not open a copy of chat.db.")
+        }
+        defer { sqlite3_close(db) }
+        return try body(db)
     }
 
     static func ensureReadable() throws {
@@ -99,80 +161,78 @@ enum MessagesStore {
         return Date(timeIntervalSince1970: seconds + appleEpoch)
     }
 
-    /// Query recent messages, optionally filtered to one counterparty.
+    /// Query recent messages, optionally filtered to one counterparty, plus the
+    /// total number of rows matching the same filters ignoring `limit`. The
+    /// total is reported so a caller can tell "these are all of them" from
+    /// "these are the first N" -- silently returning a capped page is how a
+    /// model concludes nobody mentioned something when the evidence was simply
+    /// cut off.
     ///
     /// - Parameters:
     ///   - handle: phone number or email to filter on (substring match).
     ///   - sinceDays: only messages newer than this many days.
-    ///   - limit: max rows, newest first.
-    /// Total rows matching the same filters, ignoring `limit`. Reported so a
-    /// caller can tell "these are all of them" from "these are the first N" --
-    /// silently returning a capped page is how a model concludes nobody
-    /// mentioned something when the evidence was simply cut off.
-    static func matchCount(handle: String?, sinceDays: Int?) throws -> Int {
-        try query(handle: handle, sinceDays: sinceDays, limit: 0, countOnly: true).count
+    ///   - limit: max rows, newest first (1...500).
+    static func query(handle: String?, sinceDays: Int?, limit: Int) throws -> (messages: [ChatMessage], total: Int) {
+        try withDatabase { db in
+            let messages = try query(db, handle: handle, sinceDays: sinceDays, limit: limit)
+            let total = (try? count(db, handle: handle, sinceDays: sinceDays)) ?? messages.count
+            return (messages, total)
+        }
     }
 
-    static func query(handle: String?, sinceDays: Int?, limit: Int, countOnly: Bool = false) throws -> [ChatMessage] {
-        try ensureReadable()
+    private static let joins = """
+        FROM message m
+        LEFT JOIN handle h ON m.handle_id = h.ROWID
+        LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+        """
 
-        let temp = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("homeport-msg-\(getpid())", isDirectory: true)
-        try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temp) }
-
-        // The -wal sidecar holds recent writes; copying it too means we see the
-        // same state Messages.app does.
-        for suffix in ["", "-wal", "-shm"] {
-            let src = URL(fileURLWithPath: dbURL.path + suffix)
-            guard FileManager.default.fileExists(atPath: src.path) else { continue }
-            let dst = temp.appendingPathComponent(dbURL.lastPathComponent + suffix)
-            try? FileManager.default.removeItem(at: dst)
-            do { try FileManager.default.copyItem(at: src, to: dst) }
-            catch {
-                throw ToolError(
-                    "Could not copy the Messages database (\(error.localizedDescription)). " +
-                    "This usually means Full Disk Access is not granted to Homeport.app.")
-            }
-        }
-
-        let copy = temp.appendingPathComponent(dbURL.lastPathComponent)
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(copy.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-            throw ToolError("Could not open a copy of chat.db.")
-        }
-        defer { sqlite3_close(db) }
-
+    private static func whereClause(handle: String?, sinceDays: Int?) -> String {
         var conditions: [String] = ["m.item_type = 0"]  // plain messages, not joins/renames
         if handle != nil { conditions.append("(h.id LIKE ?1)") }
         if let sinceDays {
             let cutoff = Int64((Date().timeIntervalSince1970 - Double(sinceDays) * 86_400 - appleEpoch) * 1_000_000_000)
             conditions.append("m.date >= \(cutoff)")
         }
+        return "WHERE " + conditions.joined(separator: " AND ")
+    }
 
+    private static func prepare(_ db: OpaquePointer, _ sql: String, handle: String?) throws -> OpaquePointer {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw ToolError("Could not query chat.db: \(String(cString: sqlite3_errmsg(db)))")
+        }
+        if let handle {
+            sqlite3_bind_text(stmt, 1, "%\(handle)%", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        return stmt
+    }
+
+    /// Same rows as `query` would return without a limit, counted in SQLite
+    /// instead of decoded one by one.
+    static func count(_ db: OpaquePointer, handle: String?, sinceDays: Int?) throws -> Int {
+        let stmt = try prepare(db, "SELECT COUNT(*) \(joins) \(whereClause(handle: handle, sinceDays: sinceDays))",
+                               handle: handle)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw ToolError("Could not count messages: \(String(cString: sqlite3_errmsg(db)))")
+        }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    static func query(_ db: OpaquePointer, handle: String?, sinceDays: Int?, limit: Int) throws -> [ChatMessage] {
         let sql = """
         SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.is_from_me,
                h.id, c.display_name, c.chat_identifier, m.service,
                m.associated_message_type, m.associated_message_guid,
                m.associated_message_emoji, m.cache_has_attachments, c.ROWID
-        FROM message m
-        LEFT JOIN handle h ON m.handle_id = h.ROWID
-        LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-        LEFT JOIN chat c ON c.ROWID = cmj.chat_id
-        WHERE \(conditions.joined(separator: " AND "))
+        \(joins)
+        \(whereClause(handle: handle, sinceDays: sinceDays))
         ORDER BY m.date DESC
-        \(countOnly ? "" : "LIMIT \(max(1, min(limit, 500)))")
+        LIMIT \(max(1, min(limit, 500)))
         """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw ToolError("Could not query chat.db: \(String(cString: sqlite3_errmsg(db)))")
-        }
+        let stmt = try prepare(db, sql, handle: handle)
         defer { sqlite3_finalize(stmt) }
-
-        if let handle {
-            sqlite3_bind_text(stmt, 1, "%\(handle)%", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }
 
         // A group chat surfaces only as an opaque identifier like
         // "chat000000000000000000", which tells a caller nothing about who is in
@@ -249,8 +309,9 @@ enum MessagesStore {
     /// that follows. Returns nil when the shape is not recognised, so the caller
     /// can fall back rather than emit garbage.
     static func decodeAttributedBody(_ data: Data) -> String? {
+        guard let marker = data.firstRange(of: Data("NSString".utf8)) else { return nil }
         let bytes = [UInt8](data)
-        guard let markerStart = find(bytes, Array("NSString".utf8)) else { return nil }
+        let markerStart = marker.lowerBound - data.startIndex
 
         // Typedstream writes: ... "NSString" ... 0x2B ('+') <length> <utf8 bytes>
         var i = markerStart + "NSString".count
@@ -281,60 +342,38 @@ enum MessagesStore {
     /// Returns nil if no row appeared in time — genuinely unknown, and the caller
     /// says so rather than guessing.
     static func confirmDelivery(to recipient: String, within seconds: Double) -> (isSent: Bool, error: Int)? {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.4)
-            guard let row = latestOutgoing(to: recipient) else { continue }
-            // error stays 0 while in flight; wait for a verdict either way.
-            if row.isSent || row.error != 0 { return row }
-        }
-        return latestOutgoing(to: recipient)
-    }
-
-    private static func latestOutgoing(to recipient: String) -> (isSent: Bool, error: Int)? {
-        guard let msgs = try? queryRaw(handleExact: recipient) else { return nil }
-        return msgs
+        // One connection for the whole wait: each SELECT starts a fresh read
+        // transaction, so it sees rows Messages.app committed since the last one.
+        (try? withDatabase { db -> (isSent: Bool, error: Int)? in
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.4)
+                guard let row = latestOutgoing(db, to: recipient) else { continue }
+                // error stays 0 while in flight; wait for a verdict either way.
+                if row.isSent || row.error != 0 { return row }
+            }
+            return latestOutgoing(db, to: recipient)
+        }) ?? nil
     }
 
     /// Minimal single-row read used only by delivery confirmation.
-    private static func queryRaw(handleExact: String) throws -> (isSent: Bool, error: Int)? {
-        let temp = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("homeport-msgchk-\(getpid())", isDirectory: true)
-        try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temp) }
-        for suffix in ["", "-wal", "-shm"] {
-            let src = URL(fileURLWithPath: dbURL.path + suffix)
-            guard FileManager.default.fileExists(atPath: src.path) else { continue }
-            try? FileManager.default.copyItem(
-                at: src, to: temp.appendingPathComponent(dbURL.lastPathComponent + suffix))
-        }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(temp.appendingPathComponent(dbURL.lastPathComponent).path,
-                              &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else { return nil }
-        defer { sqlite3_close(db) }
-
+    static func latestOutgoing(_ db: OpaquePointer, to handleExact: String) -> (isSent: Bool, error: Int)? {
         let sql = """
-        SELECT m.is_sent, m.error FROM message m
-        JOIN chat_message_join j ON j.message_id = m.ROWID
-        JOIN chat c ON c.ROWID = j.chat_id
-        WHERE c.chat_identifier = ?1 AND m.is_from_me = 1
+        SELECT m.is_sent, m.error FROM chat_message_join j
+        JOIN message m ON m.ROWID = j.message_id
+        WHERE j.chat_id IN (SELECT ROWID FROM chat WHERE chat_identifier = ?1)
+          AND m.is_from_me = 1
         ORDER BY m.date DESC LIMIT 1
         """
+        // Chat first, then its messages through the join table's
+        // (chat_id, message_id) key. Joining from `message` instead made SQLite
+        // scan the whole join table on every poll (~70 ms at 400k messages).
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, handleExact, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return (sqlite3_column_int(stmt, 0) == 1, Int(sqlite3_column_int(stmt, 1)))
-    }
-
-    private static func find(_ haystack: [UInt8], _ needle: [UInt8]) -> Int? {
-        guard !needle.isEmpty, haystack.count >= needle.count else { return nil }
-        for start in 0...(haystack.count - needle.count)
-        where Array(haystack[start..<(start + needle.count)]) == needle {
-            return start
-        }
-        return nil
     }
 
     // MARK: - Sending

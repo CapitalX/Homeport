@@ -14,8 +14,8 @@ enum MessageTools {
     private static let queryTool = Tool(
         name: "messages_query",
         description: """
-        Read recent iMessage/SMS history from this Mac, newest first. Read-only — it copies the \
-        Messages database and reads the copy, never touching the live file. Filter by `handle` \
+        Read recent iMessage/SMS history from this Mac, newest first. Read-only — it opens the \
+        Messages database with a read-only connection and never writes to it. Filter by `handle` \
         (phone number or email, substring match), `sinceDays`, and `limit`. Use this to check \
         whether someone replied, or to quote earlier context before sending.
 
@@ -39,14 +39,13 @@ enum MessageTools {
             let sinceDays = args["sinceDays"] as? Int
             let limit = (args["limit"] as? Int) ?? 50
 
-            let messages = try MessagesStore.query(handle: handle, sinceDays: sinceDays, limit: limit)
+            let (messages, total) = try MessagesStore.query(handle: handle, sinceDays: sinceDays, limit: limit)
 
             // Let a caller resolve `reactionTo` to a message in this same
             // result without a second round trip.
             let idByGUID = Dictionary(messages.map { ($0.guid, $0.rowId) },
                                       uniquingKeysWith: { a, _ in a })
 
-            let total = (try? MessagesStore.matchCount(handle: handle, sinceDays: sinceDays)) ?? messages.count
             var result: JSONObject = [
                 "count": messages.count,
                 "total": total,
