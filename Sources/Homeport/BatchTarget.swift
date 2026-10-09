@@ -62,13 +62,14 @@ enum BatchTarget {
             calendars = nil
         }
 
-        var reminders = ek.fetchReminders(ek.store.predicateForReminders(in: calendars))
+        let status = filter.string("status") ?? "all"
+        var reminders = try ek.fetchReminders(ek.reminderPredicate(in: calendars, status: status))
 
         // `status` defaults to "incomplete" in reminders_query. Here it has no
         // default: a bulk action is not the place to guess which half of the
         // library was meant, so an absent status means "both" and the caller has
         // to have said so via expectedCount anyway.
-        switch filter.string("status") ?? "all" {
+        switch status {
         case "incomplete": reminders = reminders.filter { !$0.isCompleted }
         case "completed":  reminders = reminders.filter { $0.isCompleted }
         case "all":        break
