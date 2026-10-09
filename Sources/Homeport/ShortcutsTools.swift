@@ -440,8 +440,10 @@ enum ShortcutsTools {
         Run a shortcut in this Mac's library. REQUIRES `confirm:true` — a shortcut is arbitrary \
         code the owner wrote, and the library routinely holds shortcuts that act on the physical \
         world (unlock a door, turn off the lights), so the name alone is not enough to judge what running \
-        it does. Get the user's approval, then pass confirm:true. A shortcut that waits for input \
-        or shows a dialog will block until the timeout, because nothing here can answer it.
+        it does. Only shortcuts the owner listed in `allowedShortcuts` (policy.json) can run; any \
+        other name is refused. Get the user's approval, then pass confirm:true. A shortcut that \
+        waits for input or shows a dialog will block until the timeout, because nothing here can \
+        answer it.
         """,
         inputSchema: Schema.object([
             "name": Schema.string("Shortcut name or identifier, as shown by shortcuts_list."),
@@ -451,6 +453,11 @@ enum ShortcutsTools {
         ], required: ["name", "confirm"]),
         handler: { args in
             let name = try requireString(args, "name", "the shortcut to run")
+            // The actual boundary on this tool, for the same reason as
+            // messages_send's recipient check: `confirm` is set by the caller,
+            // so an injected model sets it too. The list lives in a file no
+            // tool can write. Fails closed: an absent or empty list runs nothing.
+            try checkAllowed(name, against: allowedShortcuts())
             guard args.bool("confirm") == true else {
                 throw ToolError("Refusing to run '\(name)' without confirm:true. Ask the user "
                     + "what this shortcut does and get their approval first — running one can have "
@@ -494,6 +501,23 @@ enum ShortcutsTools {
     )
 
     // MARK: - Helpers
+
+    /// The policy's list. A var only so tests can reach the handler's later
+    /// guards without a policy.json on the test machine.
+    static var allowedShortcuts: () -> Set<String> = { Auth.policy().allowedShortcuts }
+
+    static func checkAllowed(_ name: String, against allowed: Set<String>) throws {
+        guard allowed.contains(Auth.normalizeShortcut(name)) else {
+            throw ToolError(
+                "'\(name)' is not on the list of shortcuts this bridge may run, so nothing ran. "
+                + (allowed.isEmpty
+                    ? "No allowedShortcuts are configured."
+                    : "\(allowed.count) shortcut(s) are allowed.")
+                + " The owner adds the exact name to \"allowedShortcuts\" in "
+                + "~/Library/Application Support/homeport/policy.json and restarts the bridge. "
+                + "This list is edited by hand on purpose.")
+        }
+    }
 
     private struct CLIResult {
         let status: Int32

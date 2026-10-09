@@ -19,9 +19,17 @@ enum Auth {
 
     enum Scope: String, CaseIterable {
         case read     // list/query only
-        case write    // create/update/delete
+        case write    // create/update, and deleting one item
         case message  // send an iMessage (outward-facing, so it stands alone)
+        case run      // run a shortcut: arbitrary code, may act on the physical world
+        case destroy  // delete or merge a whole calendar, list or contact; bulk deletes
     }
+
+    /// What `add-device.sh` grants when no scopes are given. Read-only: every
+    /// write-capable scope is a deliberate choice at enrollment, because any
+    /// client that reads other people's text (messages, invites, notes) can be
+    /// steered by it.
+    static let defaultScopes: Set<Scope> = [.read]
 
     struct Denial: Error {
         let status: Int
@@ -39,7 +47,7 @@ enum Auth {
         "reminders_lists": .read,      "reminders_query": .read,
         "reminders_create": .write,    "reminders_bulk_create": .write,
         "reminders_update": .write,    "reminders_complete": .write,
-        "reminders_delete": .write,    "reminders_bulk_delete": .write,
+        "reminders_delete": .write,    "reminders_bulk_delete": .destroy,
         "reminders_bulk_update": .write,
         "reminders_route": .write,
         "reminders_schedule": .write,
@@ -49,9 +57,9 @@ enum Auth {
         "calendar_delete_event": .write,
 
         "contacts_query": .read,       "contacts_groups": .read,
-        "contacts_duplicates": .read,  "contacts_merge": .write,
+        "contacts_duplicates": .read,  "contacts_merge": .destroy,
         "contacts_create": .write,     "contacts_update": .write,
-        "contacts_delete": .write,
+        "contacts_delete": .destroy,
 
         "notes_folders": .read,        "notes_query": .read,
         "notes_read": .read,           "notes_create": .write,
@@ -64,19 +72,35 @@ enum Auth {
 
         // shortcuts_fetch is .read despite being able to write files: with
         // save:true it only ever writes into the bridge's own outbox, which is a
-        // cache and not the user's data. Building and running are both .write --
-        // signing produces a distributable artifact, and running a shortcut is
-        // running arbitrary code the owner wrote.
+        // cache and not the user's data. Building is .write: signing produces a
+        // distributable artifact. Running has its own scope: it is arbitrary code
+        // the owner wrote, which can send messages or unlock doors, so `write`
+        // must not imply it. The handler also checks `allowedShortcuts`.
         "shortcuts_list": .read,        "shortcuts_fetch": .read,
-        "shortcuts_build": .write,      "shortcuts_run": .write,
+        "shortcuts_build": .write,      "shortcuts_run": .run,
 
         "bridge_ping": .read,
     ]
 
+    /// Tools whose `action` argument decides what they do. Listing is a read,
+    /// but deleting or merging a whole calendar or list is not, so the tool-level
+    /// entry above can't be the whole answer. An action missing here needs
+    /// `destroy`: the handlers reject unknown actions anyway, and this keeps a
+    /// new one from being reachable by a read-only node.
+    static let actionScopes: [String: [String: Scope]] = [
+        "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
+        "reminders_lists": ["list": .read, "create": .write, "rename": .write,
+                            "merge": .destroy, "delete": .destroy],
+    ]
+
     /// Unknown tool names require `write`, so a tool added later without a table
     /// entry fails closed rather than being reachable by a read-only node.
-    static func requiredScope(forTool name: String) -> Scope {
-        toolScopes[name] ?? .write
+    static func requiredScope(forTool name: String, arguments: JSONObject = [:]) -> Scope {
+        if let actions = actionScopes[name] {
+            // Same default as the handlers: no action means list.
+            return actions[arguments.string("action") ?? "list"] ?? .destroy
+        }
+        return toolScopes[name] ?? .write
     }
 
     // MARK: - Policy
@@ -97,6 +121,20 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
+        /// Shortcut names (or identifiers) `shortcuts_run` may run, exactly as
+        /// written. Enforced in the tool handler, like `allowedRecipients`, so
+        /// stdio obeys it too. Edited by hand: a shortcut that sends a message
+        /// would otherwise route around `allowedRecipients`, and one that unlocks
+        /// a door has no undo, so only list shortcuts that are safe to run on a
+        /// model's say-so.
+        let allowedShortcuts: Set<String>
+    }
+
+    /// Canonical form for comparing shortcut names: surrounding whitespace only.
+    /// Case is kept, because Shortcuts treats "Lights" and "lights" as two
+    /// different shortcuts.
+    static func normalizeShortcut(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Canonical form for comparing message handles.
@@ -130,9 +168,12 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy at \(policyURL.path); rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
-                          allowedRecipients: [])
+                          allowedRecipients: [], allowedShortcuts: [])
         }
+        return parsePolicy(root)
+    }
 
+    static func parsePolicy(_ root: JSONObject) -> Policy {
         let users = Set(root["allowedUsers"] as? [String] ?? [])
         var byAddress: [String: (node: String, scopes: Set<Scope>)] = [:]
         for (node, raw) in (root.object("nodes") ?? [:]) {
@@ -143,11 +184,14 @@ enum Auth {
         }
         let blocked = root["readBlockedNoteFolders"] as? [String] ?? []
         let recipients = Set((root["allowedRecipients"] as? [String] ?? []).map(normalizeHandle))
+        let shortcuts = Set((root["allowedShortcuts"] as? [String] ?? [])
+            .map(normalizeShortcut).filter { !$0.isEmpty })
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
             + (blocked.isEmpty ? "" : ", read-blocked notes folders: \(blocked.joined(separator: ", "))")
-            + ", \(recipients.count) allowed message recipient(s)")
+            + ", \(recipients.count) allowed message recipient(s)"
+            + ", \(shortcuts.count) allowed shortcut(s)")
         return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,
-                      allowedRecipients: recipients)
+                      allowedRecipients: recipients, allowedShortcuts: shortcuts)
     }
 
     // MARK: - Checking
@@ -158,8 +202,8 @@ enum Auth {
     }
 
     /// Authorize one JSON-RPC message for a resolved tailnet caller.
-    static func authorize(_ msg: JSONObject, as caller: TailnetIdentity.Caller) throws {
-        let p = policy()
+    static func authorize(_ msg: JSONObject, as caller: TailnetIdentity.Caller,
+                          policy p: Policy = policy()) throws {
 
         // A user-owned device must belong to an allowed user. A tagged device
         // has no user (serve sends no identity headers for it), so for it the
@@ -194,8 +238,9 @@ enum Auth {
         }
         guard method == "tools/call" else { return }
 
-        let name = (msg.object("params") ?? [:]).string("name") ?? ""
-        let needed = requiredScope(forTool: name)
+        let params = msg.object("params") ?? [:]
+        let name = params.string("name") ?? ""
+        let needed = requiredScope(forTool: name, arguments: params.object("arguments") ?? [:])
         guard scopes.contains(needed) else {
             let held = scopes.isEmpty ? "none" : scopes.map(\.rawValue).sorted().joined(separator: ", ")
             throw Denial(status: 403, message:

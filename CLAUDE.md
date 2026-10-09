@@ -17,7 +17,7 @@ swift test --filter UntrustedTests/testEveryRegisteredToolIsClassified   # one t
 BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./pipeline/selftest.sh   # end-to-end — RUN FROM ANOTHER TAILNET NODE (prints its own totals)
 BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/update/delete
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
-./pipeline/add-device.sh <node> [read,write,message]   # enroll a tailnet device in policy.json
+./pipeline/add-device.sh <node> [read,write,message,run,destroy]   # enroll a tailnet device (default: read)
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
 ```
 
@@ -81,7 +81,8 @@ Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay →
 | `Auth` | `Auth.swift` | what that node may do (`policy.json` scopes; **fails closed**) | HTTP only |
 | `NoteGuard` | `NoteGuard.swift` | may this Notes content be *returned* (`readBlockedNoteFolders`) | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
-| recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for the one irreversible tool |
+| recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
+| shortcut allowlist | `Auth.Policy.allowedShortcuts` | may `shortcuts_run` run this one | the real boundary for running; `run` scope gates it on HTTP |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
 
 `Auth` and `NoteGuard`/recipient-allowlist live at different places on purpose: `Auth` only runs for HTTP, so any rule that must also hold for stdio is enforced at the shared chokepoint or in the tool handler instead.
@@ -91,7 +92,7 @@ Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay →
 Three tables must stay in sync, and two of them fail closed (so forgetting is a security *default*, not a hole — but the tests still fail):
 
 1. Register it in the `MCPServer.init` concatenation of `<Family>Tools.all` arrays.
-2. `Auth.toolScopes` — unlisted ⇒ requires `write`. Read-only tools **must** be listed or they are unreachable to read-only nodes. This also drives whether `idempotencyKey` is injected into the schema.
+2. `Auth.toolScopes` — unlisted ⇒ requires `write`. Read-only tools **must** be listed or they are unreachable to read-only nodes. This also drives whether `idempotencyKey` is injected into the schema. A tool with an `action` argument that changes what it does (list vs delete) also needs an `Auth.actionScopes` row per action; `AuthScopeTests` checks it matches the schema's enum.
 3. `Untrusted.toolTrust` — unlisted ⇒ `.untrusted`. `UntrustedTests` asserts the table is exhaustive *and* has no stale entries, so both directions break the build.
 
 Schemas use the `Schema.*` helpers and set `additionalProperties: false`; unknown arguments are actively rejected with the accepted list rather than ignored, because a silently dropped filter looks like success to a model.
@@ -183,7 +184,7 @@ the full account; the findings that will bite someone editing this file (measure
 
 | Path | What |
 |---|---|
-| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`. Policy, not credentials. Missing/malformed ⇒ reject everything. |
+| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`, `allowedShortcuts`. Policy, not credentials. Missing/malformed ⇒ reject everything. |
 | `~/Library/Application Support/homeport/places.json` | optional saved places for location alarms: name → `{title?, latitude, longitude, radius?}`. Personal; never commit one. Missing ⇒ every place goes to the map search; malformed ⇒ place lookups error |
 | `~/Library/Application Support/homeport/voicememo-watch.py` | the *installed* copy of the watcher (`pipeline/install.sh` copies it; launchd cannot read the repo copy under some TCC-protected paths) |
 | `~/Library/Application Support/homeport/schedule.json` | `reminders_schedule` policy: hours, work-flag/protected/day-off calendars, list sets. Absent ⇒ neutral stock defaults. Never tracked; `deploy/schedule.example.json` shows every key |

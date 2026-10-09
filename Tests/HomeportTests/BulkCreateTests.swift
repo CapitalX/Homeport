@@ -105,7 +105,7 @@ final class BulkDeleteTests: XCTestCase {
 
     func testRegisteredClassifiedAndScoped() throws {
         XCTAssertNotNil(tool("reminders_bulk_delete"))
-        XCTAssertEqual(Auth.toolScopes["reminders_bulk_delete"], .write)
+        XCTAssertEqual(Auth.toolScopes["reminders_bulk_delete"], .destroy)
         // Explicitly present, not inherited from the fail-closed default.
         XCTAssertNotNil(Untrusted.toolTrust["reminders_bulk_delete"])
     }
