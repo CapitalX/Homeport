@@ -124,62 +124,118 @@ final class HTTPTransport {
         }
     }
 
+    /// The whole request (headers and body) must arrive within this, or the
+    /// connection gets a 408. It bounds receiving only: a slow tool call after
+    /// that (a Notes launch takes about a minute) is not cut off. (A var for tests.)
+    static var receiveDeadline: TimeInterval = 30
+
     /// Accumulate until headers plus the full Content-Length body have arrived.
-    private func receive(_ conn: HTTPConn, buffer: Data) {
+    ///
+    /// Everything that needs only the headers (size limits, Origin, method,
+    /// Content-Type, the caller's identity) is decided as soon as they are in,
+    /// before a byte of body is waited for: an unenrolled or forged caller can't
+    /// make the bridge buffer anything (audit F4).
+    private func receive(_ conn: HTTPConn, buffer: Data, state: ReceiveState? = nil) {
+        let state = state ?? startDeadline(conn)
         conn.receive { [weak self] chunk, done, error in
-            guard let self else { return }
+            guard let self, state.isReading else { return }   // the deadline already answered
             var buf = buffer
             if let chunk { buf.append(chunk) }
 
             if let error {
                 Log.warn("http: receive error: \(error)")
-                conn.close(); return
-            }
-
-            if let request = HTTPRequest(buf) {
-                self.handle(request, on: conn)
+                if state.stop() { conn.close() }
                 return
             }
-            if done {
-                conn.close(); return
+
+            switch HTTPRequest.parse(buf) {
+            case .bad(let status, let message):
+                if state.stop() { self.respond(conn, status: status, json: ["error": message]) }
+            case .complete(let request):
+                if state.stop() { self.handle(request, on: conn) }
+            case .incomplete(let head):
+                if let head, state.checkHeadOnce(), case .reply(let status, let json) = self.screen(head) {
+                    if state.stop() { self.respond(conn, status: status, json: json) }
+                    return
+                }
+                if done {
+                    if state.stop() { conn.close() }
+                    return
+                }
+                self.receive(conn, buffer: buf, state: state) // incomplete; keep reading
             }
-            self.receive(conn, buffer: buf) // incomplete; keep reading
         }
     }
 
-    private func handle(_ req: HTTPRequest, on conn: HTTPConn) {
-        // Guard against DNS rebinding, which the MCP spec calls out explicitly:
-        // a browser on some page must not be able to drive this.
-        if let origin = req.header("origin"), !Self.originAllowed(origin) {
-            return respond(conn, status: 403, json: ["error": "Origin not allowed: \(origin)"])
+    private func startDeadline(_ conn: HTTPConn) -> ReceiveState {
+        let state = ReceiveState()
+        acceptQueue.asyncAfter(deadline: .now() + Self.receiveDeadline) { [weak self] in
+            guard state.stop() else { return }
+            conn.stopReading()   // a blocked read would hold the reply back
+            self?.respond(conn, status: 408, json: ["error": "The request did not arrive within \(Int(Self.receiveDeadline)) s."])
+        }
+        return state
+    }
+
+    /// What the headers alone decide: answer now, or a POST from this caller
+    /// that may go on to its body.
+    enum Screening {
+        case reply(Int, JSONObject?)
+        case post(TailnetIdentity.Caller)
+    }
+
+    func screen(_ head: HTTPRequest.Head) -> Screening {
+        // Guard against DNS rebinding and cross-site POSTs, which the MCP spec
+        // calls out explicitly: a browser on some page must not be able to
+        // drive this (audit F2).
+        if let origin = head.header("origin"), !Self.originAllowed(origin, host: head.header("host")) {
+            return .reply(403, ["error": "Origin not allowed: \(origin)"])
         }
 
-        guard req.path.hasPrefix("/mcp") else {
-            return respond(conn, status: 404, json: ["error": "Not found. The MCP endpoint is /mcp."])
+        guard head.path.hasPrefix("/mcp") else {
+            return .reply(404, ["error": "Not found. The MCP endpoint is /mcp."])
         }
 
-        switch req.method {
+        switch head.method {
         case "GET":
             // No SSE stream on offer; the spec allows saying so.
-            return respond(conn, status: 405, json: ["error": "This server does not offer an SSE stream. POST JSON-RPC to /mcp."])
+            return .reply(405, ["error": "This server does not offer an SSE stream. POST JSON-RPC to /mcp."])
         case "DELETE":
-            return respond(conn, status: 204, json: nil)
+            return .reply(204, nil)
         case "POST":
             break
         default:
-            return respond(conn, status: 405, json: ["error": "Method not allowed: \(req.method)"])
+            return .reply(405, ["error": "Method not allowed: \(head.method)"])
         }
 
         // Identity comes from headers `tailscale serve` overwrites, not from a
         // shared secret. Their absence means the request did not arrive through
         // serve, which is the only supported route in.
         guard let caller = TailnetIdentity.resolve(
-                userLogin: req.header("tailscale-user-login"),
-                forwardedFor: req.header("x-forwarded-for")) else {
-            return respond(conn, status: 401, json: ["error":
+                userLogin: head.header("tailscale-user-login"),
+                forwardedFor: head.header("x-forwarded-for")) else {
+            return .reply(401, ["error":
                 "No Tailscale identity on this request. Reach this service through its "
                 + "`tailscale serve` HTTPS endpoint from a tailnet device, not by "
                 + "connecting to this port directly."])
+        }
+
+        // A browser may send text/plain, form or multipart bodies cross-site
+        // without asking first (a CORS "simple request"); application/json makes
+        // it ask, and that OPTIONS preflight gets a 405. MCP clients send JSON.
+        let mediaType = (head.header("content-type") ?? "").split(separator: ";").first
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+        guard mediaType == "application/json" else {
+            return .reply(415, ["error": "POST a JSON-RPC body with Content-Type: application/json."])
+        }
+        return .post(caller)
+    }
+
+    private func handle(_ req: HTTPRequest, on conn: HTTPConn) {
+        let caller: TailnetIdentity.Caller
+        switch screen(req.head) {
+        case .reply(let status, let json): return respond(conn, status: status, json: json)
+        case .post(let c): caller = c
         }
 
         guard let body = String(data: req.body, encoding: .utf8),
@@ -219,13 +275,16 @@ final class HTTPTransport {
         }
     }
 
-    /// Tailscale Serve proxies from loopback, so requests legitimately arrive
-    /// with no Origin at all. Only reject an Origin that is present and foreign.
-    private static func originAllowed(_ origin: String) -> Bool {
-        guard let host = URL(string: origin)?.host else { return false }
-        return host == "localhost"
-            || host == "127.0.0.1"
-            || host.hasSuffix(".ts.net")
+    /// MCP clients send no Origin at all, so a request without one is fine. One
+    /// that has an Origin came from a browser page, and only a page on this very
+    /// host may call it. Any `*.ts.net` used to pass, which included Tailscale
+    /// Funnel sites on other people's tailnets: public pages (audit F2).
+    static func originAllowed(_ origin: String, host: String?) -> Bool {
+        guard let url = URL(string: origin), url.scheme?.lowercased() == "https",
+              let originHost = url.host?.lowercased(), originHost.hasSuffix(".ts.net"),
+              let host = host?.lowercased() else { return false }
+        let bareHost = host.split(separator: ":").first.map(String.init) ?? host
+        return originHost == bareHost
     }
 
     private func respond(_ conn: HTTPConn, status: Int, json: JSONObject?) {
@@ -253,8 +312,38 @@ final class HTTPTransport {
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
+        case 408: return "Request Timeout"
+        case 413: return "Content Too Large"
+        case 415: return "Unsupported Media Type"
+        case 431: return "Request Header Fields Too Large"
         default:  return "Error"
         }
+    }
+}
+
+/// Who answers a connection still being read: the request, or the deadline.
+/// Exactly one `stop()` wins; the loser does nothing.
+final class ReceiveState {
+    private let lock = NSLock()
+    private var reading = true
+    private var headChecked = false
+
+    var isReading: Bool { lock.lock(); defer { lock.unlock() }; return reading }
+
+    /// True for the first caller only.
+    func stop() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard reading else { return false }
+        reading = false
+        return true
+    }
+
+    /// True the first time only: the headers are screened once, not per chunk.
+    func checkHeadOnce() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !headChecked else { return false }
+        headChecked = true
+        return true
     }
 }
 
@@ -264,6 +353,8 @@ protocol HTTPConn: AnyObject {
     /// Send the whole reply, then close.
     func send(_ data: Data)
     func close()
+    /// Wake a read that is waiting on the peer, so a reply can go out now.
+    func stopReading()
 }
 
 final class NWConn: HTTPConn {
@@ -279,6 +370,7 @@ final class NWConn: HTTPConn {
         conn.send(content: data, completion: .contentProcessed { [conn] _ in conn.cancel() })
     }
     func close() { conn.cancel() }
+    func stopReading() {}   // reads are callbacks here; nothing is blocked
 }
 
 /// A connection accepted on the Unix socket. Blocking reads and writes on its own
@@ -288,6 +380,7 @@ final class SocketConn: HTTPConn {
     static let timeoutSeconds = 30
     private let fd: Int32
     private let queue = DispatchQueue(label: "dev.homeport.bridge.conn")
+    private let lock = NSLock()   // `closed` and the fd: stopReading comes from another queue
     private var closed = false
 
     init(_ fd: Int32) {
@@ -325,47 +418,114 @@ final class SocketConn: HTTPConn {
 
     func close() { queue.async { [self] in shut() } }
 
+    /// Ends the read side only: the blocked read() returns 0 at once and the
+    /// queued reply can still be written. Never after close, when the fd number
+    /// may already belong to another connection.
+    func stopReading() {
+        lock.lock(); defer { lock.unlock() }
+        if !closed { shutdown(fd, SHUT_RD) }
+    }
+
     private func shut() {
+        lock.lock(); defer { lock.unlock() }
         guard !closed else { return }
         closed = true
         Darwin.close(fd)
     }
 }
 
-/// Just enough HTTP/1.1 to serve one JSON-RPC endpoint. Returns nil until the
-/// buffer holds a complete request, so the caller knows to keep reading.
+/// Just enough HTTP/1.1 to serve one JSON-RPC endpoint, with hard limits: it
+/// never buffers more than `maxHeaderBytes` of headers or `maxBodyBytes` of body
+/// (audit F4).
 struct HTTPRequest {
-    let method: String
-    let path: String
-    let headers: [String: String]   // lowercased names
+    static let maxHeaderBytes = 16 * 1024
+    static let maxBodyBytes = 4 * 1024 * 1024
+
+    /// The request line and headers, available before the body has arrived.
+    struct Head {
+        let method: String
+        let path: String
+        let headers: [String: String]   // lowercased names
+        let contentLength: Int
+
+        func header(_ name: String) -> String? { headers[name.lowercased()] }
+    }
+
+    enum Parse {
+        /// Keep reading; `head` is set once the headers are complete.
+        case incomplete(head: Head?)
+        case complete(HTTPRequest)
+        /// Answer with this status and close.
+        case bad(Int, String)
+    }
+
+    let head: Head
     let body: Data
 
-    init?(_ buffer: Data) {
-        guard let sep = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-        guard let head = String(data: buffer[..<sep.lowerBound], encoding: .utf8) else { return nil }
+    var method: String { head.method }
+    var path: String { head.path }
+    var headers: [String: String] { head.headers }
+    func header(_ name: String) -> String? { head.header(name) }
 
-        var lines = head.components(separatedBy: "\r\n")
-        guard !lines.isEmpty else { return nil }
+    static func parse(_ buffer: Data) -> Parse {
+        guard let sep = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            return buffer.count > maxHeaderBytes
+                ? .bad(431, "Request headers are over \(maxHeaderBytes / 1024) KB.") : .incomplete(head: nil)
+        }
+        guard sep.lowerBound - buffer.startIndex <= maxHeaderBytes else {
+            return .bad(431, "Request headers are over \(maxHeaderBytes / 1024) KB.")
+        }
+        guard let text = String(data: buffer[..<sep.lowerBound], encoding: .utf8) else {
+            return .bad(400, "Request headers are not UTF-8.")
+        }
+
+        var lines = text.components(separatedBy: "\r\n")
         let requestLine = lines.removeFirst().split(separator: " ")
-        guard requestLine.count >= 2 else { return nil }
-        self.method = String(requestLine[0]).uppercased()
-        self.path = String(requestLine[1])
+        guard requestLine.count >= 2 else { return .bad(400, "Malformed request line.") }
 
         var h: [String: String] = [:]
         for line in lines {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // Two different lengths is how request smuggling starts: refuse.
+            if name == "content-length", let seen = h[name], seen != value {
+                return .bad(400, "Conflicting Content-Length headers.")
+            }
             h[name] = value
         }
-        self.headers = h
 
-        let expected = Int(h["content-length"] ?? "0") ?? 0
+        if h["transfer-encoding"] != nil {
+            return .bad(400, "Chunked or encoded bodies aren't supported; send a Content-Length.")
+        }
+        var length = 0
+        if let raw = h["content-length"] {
+            // Digits only: Int() would take "+5", and "-5" used to crash the parser.
+            guard !raw.isEmpty, raw.count <= 10, raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let n = Int(raw) else {
+                return .bad(400, "Content-Length must be a plain number.")
+            }
+            guard n <= maxBodyBytes else {
+                return .bad(413, "Request bodies are limited to \(maxBodyBytes / (1024 * 1024)) MB.")
+            }
+            length = n
+        }
+
+        let head = Head(method: String(requestLine[0]).uppercased(), path: String(requestLine[1]),
+                        headers: h, contentLength: length)
         let bodyStart = sep.upperBound
-        let available = buffer.count - bodyStart
-        guard available >= expected else { return nil } // keep reading
-        self.body = buffer.subdata(in: bodyStart..<(bodyStart + expected))
+        guard buffer.endIndex - bodyStart >= length else { return .incomplete(head: head) }
+        return .complete(HTTPRequest(head: head, body: buffer.subdata(in: bodyStart..<(bodyStart + length))))
     }
 
-    func header(_ name: String) -> String? { headers[name.lowercased()] }
+    /// The complete request in `buffer`, or nil when it isn't complete or valid.
+    init?(_ buffer: Data) {
+        guard case .complete(let r) = Self.parse(buffer) else { return nil }
+        self = r
+    }
+
+    private init(head: Head, body: Data) {
+        self.head = head
+        self.body = body
+    }
 }

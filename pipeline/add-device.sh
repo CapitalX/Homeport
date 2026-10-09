@@ -164,7 +164,7 @@ Run this ON $DEVICE -- note there is no token, nothing secret to copy:
 
 Verify from $DEVICE:
 
-  curl -s -X POST https://$HOSTNAME_TS/mcp \\
+  curl -s -X POST https://$HOSTNAME_TS/mcp -H 'Content-Type: application/json' \\
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 120
 
 Being on the tailnet authenticates it; this enrollment is what authorizes it.
