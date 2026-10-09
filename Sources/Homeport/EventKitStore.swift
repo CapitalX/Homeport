@@ -126,14 +126,47 @@ final class EventKitStore {
     }
 
     /// Synchronous wrapper over the async reminder fetch.
-    func fetchReminders(_ predicate: NSPredicate) -> [EKReminder] {
+    ///
+    /// Throws when EventKit doesn't answer in time. It used to return `[]`,
+    /// which every caller read as "there are none": a list merge then moved
+    /// nothing, saw no failures, and deleted the source list with everything
+    /// still in it.
+    func fetchReminders(_ predicate: NSPredicate, timeout: TimeInterval = 30) throws -> [EKReminder] {
         let semaphore = DispatchSemaphore(value: 0)
-        var result: [EKReminder] = []
-        store.fetchReminders(matching: predicate) { reminders in
-            result = reminders ?? []
+        // The callback may still fire after a timeout; it writes into this box,
+        // never into a variable this function is reading.
+        let box = FetchBox()
+        let request = store.fetchReminders(matching: predicate) { reminders in
+            box.set(reminders ?? [])
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + 30)
-        return result
+        guard semaphore.wait(timeout: .now() + timeout) == .success else {
+            store.cancelFetchRequest(request)
+            throw ToolError("Reminders didn't answer within \(Int(timeout)) s, so nothing was read or "
+                + "changed. Try again in a moment.")
+        }
+        return box.get()
     }
+
+    /// The fetch to use for a status filter: EventKit returns only that half
+    /// of the library instead of every completed reminder ever made.
+    func reminderPredicate(in calendars: [EKCalendar]?, status: String) -> NSPredicate {
+        switch status {
+        case "incomplete":
+            return store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil,
+                                                         calendars: calendars)
+        case "completed":
+            return store.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil,
+                                                        calendars: calendars)
+        default:
+            return store.predicateForReminders(in: calendars)
+        }
+    }
+}
+
+private final class FetchBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [EKReminder] = []
+    func set(_ v: [EKReminder]) { lock.lock(); value = v; lock.unlock() }
+    func get() -> [EKReminder] { lock.lock(); defer { lock.unlock() }; return value }
 }

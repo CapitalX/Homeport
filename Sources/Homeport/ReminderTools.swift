@@ -92,7 +92,7 @@ enum ReminderTools {
                 guard source.calendarIdentifier != target.calendarIdentifier else {
                     throw ToolError("`from` and `into` are the same list.")
                 }
-                let moving = ek.fetchReminders(ek.store.predicateForReminders(in: [source]))
+                let moving = try ek.fetchReminders(ek.store.predicateForReminders(in: [source]))
 
                 guard args.bool("confirmMerge") == true else {
                     return [
@@ -149,7 +149,7 @@ enum ReminderTools {
                 // Deleting a list deletes every reminder in it. Same gate as
                 // deleting a single reminder, and a preview that says how many.
                 guard args.bool("confirmDelete") == true else {
-                    let inside = ek.fetchReminders(ek.store.predicateForReminders(in: [cal]))
+                    let inside = try ek.fetchReminders(ek.store.predicateForReminders(in: [cal]))
                     let open = inside.filter { !$0.isCompleted }.count
                     return [
                         "deleted": false,
@@ -199,10 +199,12 @@ enum ReminderTools {
                 calendars = nil
             }
 
-            let predicate = ek.store.predicateForReminders(in: calendars)
-            var reminders = ek.fetchReminders(predicate)
+            let status = args.string("status") ?? "incomplete"
+            var reminders = try ek.fetchReminders(ek.reminderPredicate(in: calendars, status: status))
 
-            switch args.string("status") ?? "incomplete" {
+            // Kept after the narrower fetch: cheap, and it holds even if
+            // EventKit's predicate ever disagrees with `isCompleted`.
+            switch status {
             case "incomplete": reminders = reminders.filter { !$0.isCompleted }
             case "completed": reminders = reminders.filter { $0.isCompleted }
             default: break
@@ -861,7 +863,7 @@ enum ReminderTools {
             let excluded = Set((args.array("excludeLists")?.compactMap { $0 as? String })
                                ?? [])
 
-            let all = ek.fetchReminders(ek.store.predicateForReminders(in: nil))
+            let all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil))
 
             // Reconcile FIRST. Routing before reconciling would re-decide a
             // reminder the user corrected five minutes ago.
@@ -1024,7 +1026,7 @@ enum ReminderTools {
             let limit = args.int("limit") ?? 40
 
             var state = OrganizerState.load()
-            let all = ek.fetchReminders(ek.store.predicateForReminders(in: nil))
+            let all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil))
             let divergences = state.reconcile(against: all)
 
             func due(_ r: EKReminder) -> Date? {

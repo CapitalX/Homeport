@@ -55,6 +55,10 @@ final class ReminderObserver {
     /// re-run after it, not discarded.
     private var rerunRequested = false
     private var pollTimer: DispatchSourceTimer?
+    /// What the capture list held (open reminders, id + title) at the end of
+    /// the last full pass. The poll compares against it and skips the full
+    /// pass when nothing there changed.
+    private var lastCaptureSignature: String?
 
     init(captureList: String = "Inbox",
          margin: Double = Router.defaultMargin,
@@ -95,12 +99,13 @@ final class ReminderObserver {
 
         // Safety net. A feature whose only trigger is a notification is a
         // feature that silently stops working the day the notification does not
-        // arrive -- which is exactly what just happened. The poll is cheap
-        // (one EventKit fetch, no model call unless something is waiting) and
-        // bounds the worst case regardless of what EventKit decides to post.
+        // arrive -- which is exactly what just happened. The poll bounds the
+        // worst case regardless of what EventKit decides to post, and it is
+        // cheap: it reads only the capture list's open reminders, and runs the
+        // full pass (every reminder, the state file) only when those changed.
         let poll = DispatchSource.makeTimerSource(queue: BridgeQueue.background)
         poll.schedule(deadline: .now() + 15, repeating: 20)
-        poll.setEventHandler { [weak self] in self?.runPass() }
+        poll.setEventHandler { [weak self] in self?.pollPass() }
         poll.resume()
         pollTimer = poll
         Log.info("auto-route: watching \(captureList) "
@@ -122,6 +127,29 @@ final class ReminderObserver {
         let work = DispatchWorkItem { [weak self] in self?.runPass() }
         pending = work
         BridgeQueue.background.asyncAfter(deadline: .now() + debounceSeconds, execute: work)
+    }
+
+    /// Open reminders in the capture list, as one comparable string.
+    static func captureSignature(_ reminders: [EKReminder]) -> String {
+        reminders.filter { !$0.isCompleted }
+            .map { "\($0.calendarItemIdentifier)\u{1f}\($0.title ?? "")" }
+            .sorted().joined(separator: "\u{1e}")
+    }
+
+    private func pollPass() {
+        var signature: String?
+        BridgeQueue.eventKit.sync {
+            let ek = EventKitStore.shared
+            guard (try? ek.ensureAccess(.reminder)) != nil,
+                  let source = ek.reminderList(id: nil, name: captureList),
+                  let open = try? ek.fetchReminders(ek.reminderPredicate(in: [source], status: "incomplete"))
+            else { return }
+            signature = Self.captureSignature(open)
+        }
+        lock.lock()
+        let unchanged = signature != nil && signature == lastCaptureSignature
+        lock.unlock()
+        if !unchanged { runPass() }
     }
 
     private func runPass() {
@@ -156,7 +184,12 @@ final class ReminderObserver {
             let ek = EventKitStore.shared
             guard (try? ek.ensureAccess(.reminder)) != nil else { return }
             guard let source = ek.reminderList(id: nil, name: captureList) else { return }
-            let all = ek.fetchReminders(ek.store.predicateForReminders(in: nil))
+            let all: [EKReminder]
+            do { all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil)) } catch {
+                Log.warn("auto-route: \(error)"); return
+            }
+            let inCapture = all.filter { $0.calendar?.calendarIdentifier == source.calendarIdentifier }
+            lock.lock(); lastCaptureSignature = Self.captureSignature(inCapture); lock.unlock()
             state = OrganizerState.load()
             let divergences = state.reconcile(against: all)
             // The marker's job ends when the question is answered. Clear it only
@@ -199,6 +232,8 @@ final class ReminderObserver {
                 examples: examples + Router.correctionExamples(state, for: candidate.title))
             else {
                 Log.warn("auto-route: could not classify \"\(candidate.title.prefix(40))\"")
+                // Let the next poll try again even though the list is unchanged.
+                lock.lock(); lastCaptureSignature = nil; lock.unlock()
                 continue
             }
             guard vote.unanimous else {
