@@ -1,0 +1,7 @@
+{
+  "versions": [
+    {"file": "server.json", "json": "version"},
+    {"file": "Sources/Homeport/DiagnosticTools.swift", "regex": "static let current = \"([^\"]+)\""}
+  ],
+  "changelog": {"path": "CHANGELOG.md", "format": "md"}
+}
