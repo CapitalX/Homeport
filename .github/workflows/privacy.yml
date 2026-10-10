@@ -27,3 +27,8 @@ jobs:
         env:
           SWEEP_DENYLIST: ${{ secrets.SWEEP_DENYLIST }}
         run: ./scripts/privacy-sweep.sh
+      - name: Change note
+        # A pull request adds a change note (changes/<topic>.md) instead of editing the version or CHANGELOG.md;
+        # main's release step writes those. Needs the merge base, hence fetch-depth: 0 above.
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/change-notes check

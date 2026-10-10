@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""change-notes: PRs carry a change note instead of a version bump; main's release step folds the notes in.
+
+  change-notes add <topic> --fix|--feature "<user-facing line>" [--breaking] [--title "<headline>"]
+                                     writes changes/<topic>.md (refuses to overwrite one)
+  change-notes check [--base <ref>] [--label <name>]...
+                                     CI, on a PR: fails if the PR edits a version field or the changelog, or adds no
+                                     change note. Passes docs-only and CI-only PRs, a `no-release-note` label, and the
+                                     release step's own PR (a securio/release-* branch opened by Securio's app; GitHub's
+                                     event says who). Labels and the author come from $GITHUB_EVENT_PATH on GitHub.
+  change-notes release [--allow-major] [--dry-run] [--no-commit] [--date YYYY-MM-DD]
+                                     on main: folds every note into the changelog, bumps the version everywhere it
+                                     lives, deletes the notes, commits "release X.Y.Z". No notes = nothing to do (exit 0).
+                                     The entry's date: today in UTC (or --date), never earlier than the newest entry.
+  change-notes version               prints the current version
+  change-notes needs-note [--base <ref>]
+                                     exit 0 if this branch, counting uncommitted work, needs a note and has none
+                                     (team-ship asks for one then); 1 if it has one or needs none
+
+Bump: any feature -> minor, else patch. A breaking note -> major only with --allow-major (else minor, with a warning).
+
+A note is Markdown with front matter:
+    ---
+    kind: feature            # or fix
+    breaking: false          # optional
+    title: Clearer panels    # optional: headline for a JSON changelog entry
+    ---
+    One plain line (or a few) on what changed for the user.
+
+Per-repo config, `.change-notes.json` at the repo root (no config = package.json "version" + CHANGELOG.md):
+    {"versions": [{"file": "package.json", "json": "version"},
+                  {"file": "package-lock.json", "json": "version"},
+                  {"file": "package-lock.json", "json": "packages..version"},     # "" key: two dots
+                  {"file": "app.json", "json": "expo.version"},
+                  {"file": "ios/project.yml", "regex": "MARKETING_VERSION: \\"([^\\"]+)\\""}],
+     "changelog": {"path": "changelog.json", "format": "json"},                   # or "md" (CHANGELOG.md)
+     "docs": ["*.md", "docs/**"], "ci": [".github/**"]}                          # paths that need no note
+  An empty "versions" list means the version is the changelog's top entry (Jarvis).
+Exit codes: 0 ok; 1 check failed / bad note; 2 usage or config error.
+"""
+
+import argparse
+import datetime
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+NOTES = "changes"
+CONFIG = ".change-notes.json"
+LABEL = "no-release-note"
+RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
+RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app: a branch name alone is anyone's to pick
+DEFAULT_DOCS = ["*.md", "docs/**", "**/*.md"]
+DEFAULT_CI = [".github/**"]
+TOPIC = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+class Fail(Exception):
+    pass
+
+
+def git(*a, cwd=None):
+    r = subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail(f"git {' '.join(a)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def root():
+    try:
+        return Path(git("rev-parse", "--show-toplevel").strip())
+    except Fail:
+        raise Fail("not in a git checkout")
+
+
+# ---------- config and files ----------
+
+def load_config(top, text=None):
+    if text is None:
+        p = top / CONFIG
+        text = p.read_text() if p.exists() else None
+    try:
+        cfg = json.loads(text) if text else {}
+    except ValueError as e:
+        raise Fail(f"{CONFIG}: {e}")
+    cfg.setdefault("versions", [{"file": "package.json", "json": "version"}] if text is None else [])
+    cfg.setdefault("changelog", {"path": "CHANGELOG.md", "format": "md"})
+    cfg.setdefault("docs", DEFAULT_DOCS)
+    cfg.setdefault("ci", DEFAULT_CI)
+    if cfg["changelog"].get("format") not in ("json", "md"):
+        raise Fail(f"{CONFIG}: changelog format must be json or md")
+    return cfg
+
+
+def json_path(spec):
+    return spec.split(".")          # "packages..version" -> ["packages", "", "version"]
+
+
+def read_version(text, spec, where):
+    """The version string one config entry points at, from that file's text."""
+    if "json" in spec:
+        node = json.loads(text)
+        for k in json_path(spec["json"]):
+            if not isinstance(node, dict) or k not in node:
+                raise Fail(f"{where}: no {spec['json']!r}")
+            node = node[k]
+        return str(node)
+    m = re.search(spec["regex"], text, re.M)
+    if not m:
+        raise Fail(f"{where}: pattern {spec['regex']!r} matches nothing")
+    return m.group(1)
+
+
+def write_version(text, spec, version):
+    if "json" in spec:
+        keys = json_path(spec["json"])
+        read_version(text, spec, spec["file"])
+        data = json.loads(text)
+        node = data
+        for k in keys[:-1]:
+            node = node[k]
+        node[keys[-1]] = version
+        return dump_like(text, data, spec["file"])
+    m = re.search(spec["regex"], text, re.M)
+    return text[:m.start(1)] + version + text[m.end(1):]
+
+
+def detect_indent(text):
+    m = re.search(r"\n([ \t]+)\S", text)
+    return m.group(1) if m else 2
+
+
+def dump_like(text, data, where):
+    """Re-serialize in the file's own style. A file that wouldn't survive a load+dump unchanged is refused, so the
+    release never reformats someone's file (npm/Expo/our changelogs all round-trip)."""
+    end = "\n" if text.endswith("\n") else ""
+    indent = detect_indent(text)
+    if json.dumps(json.loads(text), indent=indent, ensure_ascii=False) + end != text:
+        raise Fail(f"{where}: its JSON formatting wouldn't survive a rewrite; use a \"regex\" entry for it")
+    return json.dumps(data, indent=indent, ensure_ascii=False) + end
+
+
+def changelog_entries(text, fmt):
+    if fmt == "json":
+        return json.loads(text) if text.strip() else []
+    return text
+
+
+def top_changelog_version(text, fmt):
+    if fmt == "json":
+        entries = changelog_entries(text, fmt)
+        return entries[0]["version"] if entries else "0.0.0"
+    m = re.search(r"^##\s+\[?v?(\d+\.\d+\.\d+)", text, re.M)
+    return m.group(1) if m else "0.0.0"
+
+
+def newest_changelog_date(text, fmt):
+    """The latest YYYY-MM-DD among the changelog's entries (JSON "date" fields, or Markdown ## headings), or None."""
+    if fmt == "json":
+        dates = [e.get("date") for e in changelog_entries(text, fmt) if isinstance(e, dict)]
+    else:
+        dates = re.findall(r"^##\s.*?(\d{4}-\d{2}-\d{2})", text, re.M)
+    dates = [d for d in dates if isinstance(d, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)]
+    return max(dates) if dates else None
+
+
+def release_date(asked, cl_text, fmt):
+    """Today in UTC (or --date), never earlier than the newest entry: dates in a changelog must not go backwards.
+    A local date runs a day behind UTC every evening in the Americas, and builders write their entries in UTC."""
+    day = asked or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    newest = newest_changelog_date(cl_text, fmt)
+    return max(day, newest) if newest else day
+
+
+def current_version(top, cfg, reader=None):
+    """All configured version fields must agree; that's the version. Empty list: the changelog's top entry."""
+    reader = reader or (lambda f: (top / f).read_text() if (top / f).exists() else None)
+    if not cfg["versions"]:
+        text = reader(cfg["changelog"]["path"]) or ""
+        return top_changelog_version(text, cfg["changelog"]["format"])
+    seen = {}
+    for spec in cfg["versions"]:
+        text = reader(spec["file"])
+        if text is None:
+            raise Fail(f"{spec['file']}: missing (listed in {CONFIG})")
+        seen[f"{spec['file']}:{spec.get('json') or spec.get('regex')}"] = read_version(text, spec, spec["file"])
+    if len(set(seen.values())) > 1:
+        raise Fail("version fields disagree: " + ", ".join(f"{k}={v}" for k, v in seen.items()))
+    return next(iter(seen.values()))
+
+
+# ---------- notes ----------
+
+def parse_note(text, name):
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if not m:
+        raise Fail(f"{name}: needs front matter (--- kind: fix|feature ---)")
+    meta = {}
+    for line in m.group(1).splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            k, _, v = line.partition(":")
+            meta[k.strip()] = v.strip().strip('"\'')
+    kind = meta.get("kind")
+    if kind not in ("fix", "feature"):
+        raise Fail(f"{name}: kind must be fix or feature, not {kind!r}")
+    body = " ".join(m.group(2).split())
+    if not body:
+        raise Fail(f"{name}: says nothing; add one plain line on what changed for the user")
+    return {"name": name, "kind": kind, "breaking": meta.get("breaking", "").lower() in ("true", "yes", "1"),
+            "title": meta.get("title") or "", "line": body}
+
+
+def read_notes(top):
+    d = top / NOTES
+    if not d.is_dir():
+        return []
+    notes = [parse_note(p.read_text(), f"{NOTES}/{p.name}") for p in sorted(d.glob("*.md")) if p.name != "README.md"]
+    return notes
+
+
+def bump(version, notes, allow_major):
+    m = SEMVER.match(version)
+    if not m:
+        raise Fail(f"current version {version!r} isn't X.Y.Z")
+    major, minor, patch = map(int, m.groups())
+    if any(n["breaking"] for n in notes):
+        if allow_major:
+            return f"{major + 1}.0.0"
+        print("change-notes: a note is marked breaking; bumping minor (pass --allow-major for a major)", file=sys.stderr)
+        return f"{major}.{minor + 1}.0"
+    if any(n["kind"] == "feature" for n in notes):
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def ordered(notes):
+    return [n for n in notes if n["kind"] == "feature"] + [n for n in notes if n["kind"] == "fix"]
+
+
+def entry_title(notes):
+    for n in ordered(notes):
+        if n["title"]:
+            return n["title"]
+    return "New features" if any(n["kind"] == "feature" for n in notes) else "Fixes"
+
+
+def fold_json(text, version, date, notes):
+    entries = changelog_entries(text, "json")
+    entries.insert(0, {"version": version, "date": date, "title": entry_title(notes),
+                       "items": [n["line"] for n in ordered(notes)]})
+    if not text.strip():
+        return json.dumps(entries, indent=2, ensure_ascii=False) + "\n"
+    return dump_like(text, entries, "changelog")
+
+
+def fold_md(text, version, date, notes):
+    parts = [f"## {version} ({date})", ""]
+    for kind, head in (("feature", "Features"), ("fix", "Fixes")):
+        lines = [n["line"] for n in notes if n["kind"] == kind]
+        if lines:
+            parts += [f"### {head}", ""] + [f"- {l}" for l in lines] + [""]
+    block = "\n".join(parts) + "\n"
+    if not text.strip():
+        return "# Changelog\n\n" + block
+    m = re.match(r"^# .*\n+", text)           # keep a top "# Changelog" heading (and anything before the first ##)
+    first = re.search(r"^## ", text, re.M)
+    at = first.start() if first else (m.end() if m else 0)
+    return text[:at] + block + text[at:]
+
+
+# ---------- commands ----------
+
+def cmd_add(a):
+    top = root()
+    if not TOPIC.match(a.topic):
+        raise Fail("topic: lowercase letters, digits and dashes (e.g. quiet-hours-fix)")
+    p = top / NOTES / f"{a.topic}.md"
+    if p.exists():
+        raise Fail(f"{p.relative_to(top)} already exists")
+    line = " ".join(a.line.split())
+    if not line:
+        raise Fail("say what changed for the user")
+    meta = ["---", f"kind: {'feature' if a.feature else 'fix'}"]
+    if a.breaking:
+        meta.append("breaking: true")
+    if a.title:
+        meta.append(f"title: {a.title}")
+    p.parent.mkdir(exist_ok=True)
+    p.write_text("\n".join(meta + ["---", line, ""]))
+    print(p.relative_to(top))
+
+
+def event_pr():
+    p = os.environ.get("GITHUB_EVENT_PATH")
+    try:
+        ev = json.load(open(p)) if p else {}
+    except (OSError, ValueError):
+        return {}
+    return ev.get("pull_request") or {} if isinstance(ev, dict) else {}
+
+
+def event_labels():
+    return [l.get("name") for l in event_pr().get("labels") or []]
+
+
+def release_pr():
+    """The release step's own PR: a securio/release-* branch AND opened by Securio's app (GitHub's event says who; no
+    person can be a Bot account with that name). Without a pull_request event (run locally) it never is."""
+    user = event_pr().get("user") or {}
+    return head_branch().startswith(RELEASE_BRANCH) and user.get("login") == RELEASE_APP and user.get("type") == "Bot"
+
+
+def head_branch():
+    b = os.environ.get("GITHUB_HEAD_REF")
+    if b:
+        return b
+    try:
+        return git("symbolic-ref", "-q", "--short", "HEAD").strip()
+    except Fail:
+        return ""
+
+
+def matches(path, globs):
+    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def branch_changes(top, base, worktree=False):
+    """(merge-base, [(status, path)]) of this branch against base; with worktree, uncommitted and new files too."""
+    mb = git("merge-base", base, "HEAD", cwd=top).strip()
+    rng = [mb] if worktree else [mb, "HEAD"]
+    changed = [tuple(l.split("\t")) for l in git("diff", "--name-status", "--no-renames", *rng, cwd=top).splitlines()]
+    if worktree:
+        changed += [("A", f) for f in git("ls-files", "--others", "--exclude-standard", cwd=top).splitlines()]
+    return mb, changed
+
+
+def note_paths(changed):
+    return [c for c in changed if c[-1].startswith(f"{NOTES}/") and c[-1].endswith(".md") and c[0] != "D"]
+
+
+def exempt(cfg, paths, labels):
+    """Docs-only and CI-only changes, and the opt-out label, need no note."""
+    return (LABEL in labels or not paths
+            or all(matches(p, cfg["docs"]) or matches(p, cfg["ci"]) for p in paths if not p.startswith(f"{NOTES}/")))
+
+
+def default_base():
+    return f"origin/{os.environ['GITHUB_BASE_REF']}" if os.environ.get("GITHUB_BASE_REF") else "origin/main"
+
+
+def cmd_needs_note(a):
+    """For team-ship: exit 0 = this branch (with uncommitted work) needs a note and has none; 1 = it doesn't."""
+    top = root()
+    _, changed = branch_changes(top, a.base or default_base(), worktree=True)
+    return 1 if note_paths(changed) or exempt(load_config(top), [c[-1] for c in changed], set()) else 0
+
+
+def cmd_check(a):
+    top = root()
+    mb, changed = branch_changes(top, a.base or default_base())
+    paths = [c[-1] for c in changed]
+    labels = set(a.label or []) | set(event_labels())
+
+    def at_base(f):
+        try:
+            return git("show", f"{mb}:{f}", cwd=top)
+        except Fail:
+            return None
+    cfg = load_config(top)
+    if release_pr():
+        print("change-notes: the release step's own PR; ok")
+        return 0
+    problems = []
+    if cfg["changelog"]["path"] in paths:
+        problems.append(f"edits {cfg['changelog']['path']}: the release step writes the changelog on main")
+    try:
+        after = current_version(top, cfg)
+    except Fail as e:
+        problems.append(str(e))
+        after = None
+    try:
+        before = current_version(top, cfg, at_base)   # the PR's own config read against the base's files
+    except Fail:
+        before = None                                  # a version file the base doesn't have yet: nothing to compare
+    if before and after and before != after:
+        problems.append(f"changes the version ({before} -> {after}): the release step bumps it on main")
+    notes = note_paths(changed)
+    for c in notes:
+        try:
+            parse_note((top / c[-1]).read_text(), c[-1])
+        except Fail as e:
+            problems.append(str(e))
+    deleted = [c[-1] for c in changed if c[-1].startswith(f"{NOTES}/") and c[0] == "D"]
+    if deleted:
+        problems.append(f"deletes change notes ({', '.join(deleted)}): only the release step does that")
+    if not notes and not exempt(cfg, paths, labels):
+        problems.append(f"no change note: run `change-notes add <topic> --fix|--feature \"<what changed for the user>\"`"
+                        f" (or label the PR {LABEL} if users won't notice it)")
+    for p in problems:
+        print(f"change-notes: {p}", file=sys.stderr)
+    if problems:
+        return 1
+    print(f"change-notes: ok ({len(notes)} note{'s' if len(notes) != 1 else ''})")
+    return 0
+
+
+def cmd_release(a):
+    top = root()
+    cfg = load_config(top)
+    notes = read_notes(top)
+    if not notes:
+        print("change-notes: no notes, nothing to release")
+        return 0
+    old = current_version(top, cfg)
+    new = bump(old, notes, a.allow_major)
+    cl = cfg["changelog"]
+    cl_path = top / cl["path"]
+    cl_text = cl_path.read_text() if cl_path.exists() else ""
+    date = release_date(a.date, cl_text, cl["format"])
+    fold = fold_json if cl["format"] == "json" else fold_md
+    writes = {cl["path"]: fold(cl_text, new, date, notes)}
+    for spec in cfg["versions"]:
+        f = spec["file"]
+        writes[f] = write_version(writes.get(f) or (top / f).read_text(), spec, new)
+    if a.dry_run:
+        print(f"change-notes: {old} -> {new} from {len(notes)} note(s); would write {', '.join(sorted(writes))}")
+        return 0
+    for f, text in writes.items():
+        (top / f).parent.mkdir(parents=True, exist_ok=True)
+        (top / f).write_text(text)
+    gone = [n["name"] for n in notes]
+    for n in gone:
+        (top / n).unlink()
+    if not a.no_commit:
+        git("add", "--", *writes, cwd=top)
+        git("rm", "-q", "--cached", "--ignore-unmatch", "--", *gone, cwd=top)
+        git("commit", "-q", "-m", f"release {new}\n\n" + "\n".join(f"- {n['line']}" for n in ordered(notes)), cwd=top)
+    print(new)
+    return 0
+
+
+def cmd_version(a):
+    top = root()
+    print(current_version(top, load_config(top)))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="change-notes", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("add")
+    p.add_argument("topic")
+    k = p.add_mutually_exclusive_group(required=True)
+    k.add_argument("--fix", dest="line_fix")
+    k.add_argument("--feature", dest="line_feature")
+    p.add_argument("--breaking", action="store_true")
+    p.add_argument("--title")
+    p = sub.add_parser("check")
+    p.add_argument("--base")
+    p.add_argument("--label", action="append")
+    p = sub.add_parser("release")
+    p.add_argument("--allow-major", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-commit", action="store_true")
+    p.add_argument("--date")
+    sub.add_parser("version")
+    p = sub.add_parser("needs-note")
+    p.add_argument("--base")
+    a = ap.parse_args(argv)
+    if not a.cmd:
+        print(__doc__)
+        return 2
+    if a.cmd == "add":
+        a.feature = a.line_feature is not None
+        a.line = a.line_feature if a.feature else a.line_fix
+    try:
+        return {"add": cmd_add, "check": cmd_check, "release": cmd_release, "version": cmd_version,
+                "needs-note": cmd_needs_note}[a.cmd](a)
+    except Fail as e:
+        print(f"change-notes: {e}", file=sys.stderr)
+        return 2 if a.cmd != "check" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

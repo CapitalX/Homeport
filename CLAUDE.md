@@ -19,6 +19,7 @@ BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/upd
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
 ./pipeline/add-device.sh <node> [read,write,message,run,destroy]   # enroll a tailnet device (default: read)
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
+./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"   # every PR's change note
 ```
 
 `selftest.sh` cannot test the host it runs on. `tailscale serve` stamps
@@ -112,6 +113,7 @@ the other turns into a red build rather than a field the bulk path rejects as un
 - **stdout is the JSON-RPC stream.** All diagnostics go to stderr via `Log` (prefix `[homeport]`).
 - **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story. Nothing shells out to a JSON tool either; parsing is `JSONSerialization` throughout. **The one exception is `/usr/bin/shortcuts`**, which has no in-process equivalent: it is spawned only from `ShortcutsTools.runCLI`, always with a hard deadline. Do not add a second call site, and do not use that one as precedent for anything touching a TCC-guarded domain.
 - **One request at a time.** HTTP accepts concurrently but every dispatch hops onto one serial queue. Handlers may assume no concurrency.
+- **No version bumps; add a change note.** A pull request never edits `server.json`'s `version`, `Version.current` or `CHANGELOG.md`: it adds `changes/<topic>.md` with `./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"`, and main's release step writes the version and the changelog (a feature makes a minor release, fixes a patch). CI checks this on every pull request (`scripts/change-notes check`); a change users won't notice gets the `no-release-note` label instead. `Version.payload` is not the release version: raise it in the pull request that changes a response shape. `scripts/change-notes` is a copy of a shared tool: don't edit it here.
 - **Read-only against Voice Memos.** `CloudRecordings.db` is copied (with `-wal`/`-shm`) to a temp dir and read there; never opened in place.
 - **Summaries in a confidential category never return to the caller.** They are written straight into Notes. `confirmMayLeaveMachine: true` is the deliberate escape hatch. This rule is enforced in code — do not "helpfully" return the text.
 - Destructive tools require an explicit flag: `confirmDelete` for event, reminder and contact deletion, `confirm` for merges and `shortcuts_run`, `confirmReplace` for replacing or adding to a contact's phones/emails/URLs (refused with an error, not previewed, without it). Deleting a whole calendar (`calendar_calendars`) or reminder list (`reminders_lists`) with `action: delete` also needs `confirmDelete: true`, and previews how many events or reminders would go with it otherwise.

@@ -53,6 +53,7 @@ Schemas use the `Schema.*` helpers with `additionalProperties: false`. Unknown a
 ## Pull requests
 
 - Keep the diff focused; unrelated cleanups in their own PR.
+- Don't change the version number or `CHANGELOG.md`. Add a change note instead: `./scripts/change-notes add <topic> --fix "<what changed for users>"` (or `--feature`). The release step writes the version and the changelog from the notes. A change users won't notice needs no note; a maintainer labels it.
 - Say which macOS version you tested on, and which capabilities you actually exercised.
 - If you changed anything touching permissions, signing, or the response path, say how you verified it — `bridge_ping` output or a `healthcheck.sh` run is ideal.
 - CI runs `swift build` and `swift test` on macOS. Both must pass.
