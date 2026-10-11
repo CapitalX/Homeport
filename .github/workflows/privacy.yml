@@ -11,6 +11,9 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    # labeled/unlabeled too: a no-release-note label lands after the PR opens, and the change-notes step reads the
+    # labels from the event, so the run that opened the PR never sees it
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
