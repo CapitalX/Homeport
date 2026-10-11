@@ -374,8 +374,10 @@ def release_only(top, mb, changed, at_base):
     problems = [f"{f}: not part of the release {new}" for f in sorted(got - want)]
     problems += [f"{f}: the release {new} changes it, this PR doesn't" for f in sorted(want - got)]
     for status, path in changed:
-        if path in writes and path in want and (top / path).exists() and (top / path).read_text() != writes[path]:
-            problems.append(f"{path}: differs from the release {new} rebuilt from the base")
+        if path in writes and path in want:
+            head = (top / path).read_text() if status != "D" and (top / path).is_file() else None
+            if head != writes[path]:            # a deleted changelog or version file is a mismatch too
+                problems.append(f"{path}: differs from the release {new} rebuilt from the base")
         elif path.startswith(f"{NOTES}/") and path in want and status != "D":
             problems.append(f"{path}: a release deletes the notes it folds")
     return problems
