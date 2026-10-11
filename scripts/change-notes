@@ -327,29 +327,57 @@ def release_pr():
     return "owner" if owner_is_person and who == (owner["login"], "User") else ""
 
 
-def release_only(top, cfg, changed, at_base):
-    """Problems if this diff is more than a release: only the changelog, the configured version fields (each version
-    file must equal the base's once its version fields are set back) and deleted notes may change."""
-    specs = {}
-    for spec in cfg["versions"]:
-        specs.setdefault(spec["file"], []).append(spec)
-    problems = []
+def release_only(top, mb, changed, at_base):
+    """Problems if this diff isn't exactly the release `change-notes release` makes on the base: rebuilt here from the
+    BASE's config, version and notes (the PR's own .change-notes.json is never trusted), with the date the PR's new
+    entry carries (YYYY-MM-DD, never before the newest entry). Same files, byte for byte; the base's notes deleted."""
+    base_cfg = at_base(CONFIG)
+    if base_cfg is None:
+        return [f"the base has no {CONFIG}: nothing to release"]
+    try:
+        cfg = load_config(top, base_cfg)
+    except Fail as e:
+        return [str(e)]
+    try:
+        names = [n for n in git("ls-tree", "--name-only", f"{mb}:{NOTES}", cwd=top).split()
+                 if n.endswith(".md") and n != "README.md"]
+    except Fail:
+        names = []
+    try:
+        notes = [parse_note(at_base(f"{NOTES}/{n}") or "", f"{NOTES}/{n}") for n in sorted(names)]
+        if not notes:
+            return ["the base has no change notes: nothing to release"]
+        new = bump(current_version(top, cfg, at_base), notes, False)
+        cl = cfg["changelog"]
+        cl_base = at_base(cl["path"]) or ""
+        head_cl = (top / cl["path"]).read_text() if (top / cl["path"]).exists() else ""
+        if cl["format"] == "json":
+            entries = changelog_entries(head_cl, "json")
+            date = str(entries[0].get("date") or "") if entries and isinstance(entries[0], dict) else ""
+        else:
+            m = re.search(rf"^## {re.escape(new)} \((\d{{4}}-\d{{2}}-\d{{2}})\)$", head_cl, re.M)
+            date = m.group(1) if m else ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or release_date(date, cl_base, cl["format"]) != date:
+            return [f"{cl['path']}: the new entry needs a YYYY-MM-DD date, not before the newest entry"]
+        fold = fold_json if cl["format"] == "json" else fold_md
+        writes = {cl["path"]: fold(cl_base, new, date, notes)}
+        for spec in cfg["versions"]:
+            f = spec["file"]
+            base_text = writes.get(f) if f in writes else at_base(f)
+            if base_text is None:
+                return [f"{f}: missing on the base (listed in {CONFIG})"]
+            writes[f] = write_version(base_text, spec, new)
+    except (Fail, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        return [f"can't rebuild the release from the base ({e})"]
+    want = {f for f, t in writes.items() if t != at_base(f)} | {n["name"] for n in notes}
+    got = {path for _, path in changed}
+    problems = [f"{f}: not part of the release {new}" for f in sorted(got - want)]
+    problems += [f"{f}: the release {new} changes it, this PR doesn't" for f in sorted(want - got)]
     for status, path in changed:
-        if path == cfg["changelog"]["path"] or (path.startswith(f"{NOTES}/") and path.endswith(".md") and status == "D"):
-            continue
-        if path not in specs or status != "M":
-            problems.append(f"{path}: a release PR changes only the changelog, version fields and the folded notes")
-            continue
-        base, head = at_base(path), (top / path).read_text()
-        try:
-            restored = head
-            for spec in specs[path]:
-                restored = write_version(restored, spec, read_version(base, spec, path))
-        except (Fail, ValueError, KeyError, TypeError) as e:
-            problems.append(f"{path}: can't compare with the base ({e})")
-            continue
-        if restored != base:
-            problems.append(f"{path}: changes more than its version field(s)")
+        if path in writes and path in want and (top / path).exists() and (top / path).read_text() != writes[path]:
+            problems.append(f"{path}: differs from the release {new} rebuilt from the base")
+        elif path.startswith(f"{NOTES}/") and path in want and status != "D":
+            problems.append(f"{path}: a release deletes the notes it folds")
     return problems
 
 
@@ -412,7 +440,7 @@ def cmd_check(a):
     cfg = load_config(top)
     who = release_pr()
     if who == "owner":
-        bad = release_only(top, cfg, changed, at_base)
+        bad = release_only(top, mb, changed, at_base)
         for p in bad:
             print(f"change-notes: {p}", file=sys.stderr)
         if bad:
