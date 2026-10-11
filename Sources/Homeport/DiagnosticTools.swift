@@ -111,7 +111,7 @@ enum Version {
     /// The release version. Written only by main's release step (with
     /// server.json's version and CHANGELOG.md); a pull request never edits it,
     /// it adds a change note instead (`scripts/change-notes add`).
-    static let current = "1.13.0"
+    static let current = "1.13.1"
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
