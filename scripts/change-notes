@@ -331,6 +331,15 @@ def release_only(top, mb, changed, at_base):
     """Problems if this diff isn't exactly the release `change-notes release` makes on the base: rebuilt here from the
     BASE's config, version and notes (the PR's own .change-notes.json is never trusted), with the date the PR's new
     entry carries (YYYY-MM-DD, never before the newest entry). Same files, byte for byte; the base's notes deleted."""
+
+    def at_head(f):
+        # the committed file, never the working tree (a symlink there would be followed): a plain file or None
+        try:
+            mode = git("ls-tree", "HEAD", "--", f, cwd=top).split(" ", 1)[0]
+            return git("show", f"HEAD:{f}", cwd=top) if mode in ("100644", "100755") else None
+        except Fail:
+            return None
+
     base_cfg = at_base(CONFIG)
     if base_cfg is None:
         return [f"the base has no {CONFIG}: nothing to release"]
@@ -350,7 +359,7 @@ def release_only(top, mb, changed, at_base):
         new = bump(current_version(top, cfg, at_base), notes, False)
         cl = cfg["changelog"]
         cl_base = at_base(cl["path"]) or ""
-        head_cl = (top / cl["path"]).read_text() if (top / cl["path"]).exists() else ""
+        head_cl = at_head(cl["path"]) or ""
         if cl["format"] == "json":
             entries = changelog_entries(head_cl, "json")
             date = str(entries[0].get("date") or "") if entries and isinstance(entries[0], dict) else ""
@@ -375,8 +384,8 @@ def release_only(top, mb, changed, at_base):
     problems += [f"{f}: the release {new} changes it, this PR doesn't" for f in sorted(want - got)]
     for status, path in changed:
         if path in writes and path in want:
-            head = (top / path).read_text() if status != "D" and (top / path).is_file() else None
-            if head != writes[path]:            # a deleted changelog or version file is a mismatch too
+            head = at_head(path) if status in ("M", "A") else None
+            if head != writes[path]:            # deleted or turned into a symlink (T): a mismatch too
                 problems.append(f"{path}: differs from the release {new} rebuilt from the base")
         elif path.startswith(f"{NOTES}/") and path in want and status != "D":
             problems.append(f"{path}: a release deletes the notes it folds")
