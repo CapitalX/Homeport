@@ -6,8 +6,8 @@
   change-notes check [--base <ref>] [--label <name>]...
                                      CI, on a PR: fails if the PR edits a version field or the changelog, or adds no
                                      change note. Passes docs-only and CI-only PRs, a `no-release-note` label, and the
-                                     release step's own PR (a securio/release-* branch opened by Securio's app; GitHub's
-                                     event says who). Labels and the author come from $GITHUB_EVENT_PATH on GitHub.
+                                     release step's own PR (a securio/release-* branch opened by Securio's app or the
+                                     repo owner's account; GitHub's event says who). Labels and the author come from $GITHUB_EVENT_PATH on GitHub.
   change-notes release [--allow-major] [--dry-run] [--no-commit] [--date YYYY-MM-DD]
                                      on main: folds every note into the changelog, bumps the version everywhere it
                                      lives, deletes the notes, commits "release X.Y.Z". No notes = nothing to do (exit 0).
@@ -53,7 +53,8 @@ NOTES = "changes"
 CONFIG = ".change-notes.json"
 LABEL = "no-release-note"
 RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
-RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app: a branch name alone is anyone's to pick
+RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app or the repo owner's account (Forge opens it as the
+                                       # owner so the app can approve it): a branch name alone is anyone's to pick
 DEFAULT_DOCS = ["*.md", "docs/**", "**/*.md"]
 DEFAULT_CI = [".github/**"]
 TOPIC = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
@@ -310,10 +311,76 @@ def event_labels():
 
 
 def release_pr():
-    """The release step's own PR: a securio/release-* branch AND opened by Securio's app (GitHub's event says who; no
-    person can be a Bot account with that name). Without a pull_request event (run locally) it never is."""
+    """The release step's own PR: a securio/release-* branch AND opened by Securio's app ("app") or by the repo owner's
+    own account ("owner"); else "". GitHub's event says who; no person can be a Bot account with the app's name. Forge
+    opens it as the owner because GitHub never lets a PR's author approve it, and the app must approve it to merge. An
+    owner-opened one must also be a release and nothing else (release_only). Without a pull_request event (run
+    locally) it never is."""
     user = event_pr().get("user") or {}
-    return head_branch().startswith(RELEASE_BRANCH) and user.get("login") == RELEASE_APP and user.get("type") == "Bot"
+    owner = ((event_pr().get("base") or {}).get("repo") or {}).get("owner") or {}
+    who = (user.get("login"), user.get("type"))
+    owner_is_person = bool(owner.get("login")) and owner.get("type") == "User"
+    if not head_branch().startswith(RELEASE_BRANCH):
+        return ""
+    if who == (RELEASE_APP, "Bot"):
+        return "app"
+    return "owner" if owner_is_person and who == (owner["login"], "User") else ""
+
+
+def release_only(top, mb, changed, at_base):
+    """Problems if this diff isn't exactly the release `change-notes release` makes on the base: rebuilt here from the
+    BASE's config, version and notes (the PR's own .change-notes.json is never trusted), with the date the PR's new
+    entry carries (YYYY-MM-DD, never before the newest entry). Same files, byte for byte; the base's notes deleted."""
+    base_cfg = at_base(CONFIG)
+    if base_cfg is None:
+        return [f"the base has no {CONFIG}: nothing to release"]
+    try:
+        cfg = load_config(top, base_cfg)
+    except Fail as e:
+        return [str(e)]
+    try:
+        names = [n for n in git("ls-tree", "--name-only", f"{mb}:{NOTES}", cwd=top).split()
+                 if n.endswith(".md") and n != "README.md"]
+    except Fail:
+        names = []
+    try:
+        notes = [parse_note(at_base(f"{NOTES}/{n}") or "", f"{NOTES}/{n}") for n in sorted(names)]
+        if not notes:
+            return ["the base has no change notes: nothing to release"]
+        new = bump(current_version(top, cfg, at_base), notes, False)
+        cl = cfg["changelog"]
+        cl_base = at_base(cl["path"]) or ""
+        head_cl = (top / cl["path"]).read_text() if (top / cl["path"]).exists() else ""
+        if cl["format"] == "json":
+            entries = changelog_entries(head_cl, "json")
+            date = str(entries[0].get("date") or "") if entries and isinstance(entries[0], dict) else ""
+        else:
+            m = re.search(rf"^## {re.escape(new)} \((\d{{4}}-\d{{2}}-\d{{2}})\)$", head_cl, re.M)
+            date = m.group(1) if m else ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or release_date(date, cl_base, cl["format"]) != date:
+            return [f"{cl['path']}: the new entry needs a YYYY-MM-DD date, not before the newest entry"]
+        fold = fold_json if cl["format"] == "json" else fold_md
+        writes = {cl["path"]: fold(cl_base, new, date, notes)}
+        for spec in cfg["versions"]:
+            f = spec["file"]
+            base_text = writes.get(f) if f in writes else at_base(f)
+            if base_text is None:
+                return [f"{f}: missing on the base (listed in {CONFIG})"]
+            writes[f] = write_version(base_text, spec, new)
+    except (Fail, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        return [f"can't rebuild the release from the base ({e})"]
+    want = {f for f, t in writes.items() if t != at_base(f)} | {n["name"] for n in notes}
+    got = {path for _, path in changed}
+    problems = [f"{f}: not part of the release {new}" for f in sorted(got - want)]
+    problems += [f"{f}: the release {new} changes it, this PR doesn't" for f in sorted(want - got)]
+    for status, path in changed:
+        if path in writes and path in want:
+            head = (top / path).read_text() if status != "D" and (top / path).is_file() else None
+            if head != writes[path]:            # a deleted changelog or version file is a mismatch too
+                problems.append(f"{path}: differs from the release {new} rebuilt from the base")
+        elif path.startswith(f"{NOTES}/") and path in want and status != "D":
+            problems.append(f"{path}: a release deletes the notes it folds")
+    return problems
 
 
 def head_branch():
@@ -373,7 +440,14 @@ def cmd_check(a):
         except Fail:
             return None
     cfg = load_config(top)
-    if release_pr():
+    who = release_pr()
+    if who == "owner":
+        bad = release_only(top, mb, changed, at_base)
+        for p in bad:
+            print(f"change-notes: {p}", file=sys.stderr)
+        if bad:
+            return 1
+    if who:
         print("change-notes: the release step's own PR; ok")
         return 0
     problems = []
