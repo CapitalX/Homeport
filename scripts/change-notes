@@ -6,8 +6,8 @@
   change-notes check [--base <ref>] [--label <name>]...
                                      CI, on a PR: fails if the PR edits a version field or the changelog, or adds no
                                      change note. Passes docs-only and CI-only PRs, a `no-release-note` label, and the
-                                     release step's own PR (a securio/release-* branch opened by Securio's app; GitHub's
-                                     event says who). Labels and the author come from $GITHUB_EVENT_PATH on GitHub.
+                                     release step's own PR (a securio/release-* branch opened by Securio's app or the
+                                     repo owner's account; GitHub's event says who). Labels and the author come from $GITHUB_EVENT_PATH on GitHub.
   change-notes release [--allow-major] [--dry-run] [--no-commit] [--date YYYY-MM-DD]
                                      on main: folds every note into the changelog, bumps the version everywhere it
                                      lives, deletes the notes, commits "release X.Y.Z". No notes = nothing to do (exit 0).
@@ -53,7 +53,8 @@ NOTES = "changes"
 CONFIG = ".change-notes.json"
 LABEL = "no-release-note"
 RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
-RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app: a branch name alone is anyone's to pick
+RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app or the repo owner's account (Forge opens it as the
+                                       # owner so the app can approve it): a branch name alone is anyone's to pick
 DEFAULT_DOCS = ["*.md", "docs/**", "**/*.md"]
 DEFAULT_CI = [".github/**"]
 TOPIC = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
@@ -310,10 +311,46 @@ def event_labels():
 
 
 def release_pr():
-    """The release step's own PR: a securio/release-* branch AND opened by Securio's app (GitHub's event says who; no
-    person can be a Bot account with that name). Without a pull_request event (run locally) it never is."""
+    """The release step's own PR: a securio/release-* branch AND opened by Securio's app ("app") or by the repo owner's
+    own account ("owner"); else "". GitHub's event says who; no person can be a Bot account with the app's name. Forge
+    opens it as the owner because GitHub never lets a PR's author approve it, and the app must approve it to merge. An
+    owner-opened one must also be a release and nothing else (release_only). Without a pull_request event (run
+    locally) it never is."""
     user = event_pr().get("user") or {}
-    return head_branch().startswith(RELEASE_BRANCH) and user.get("login") == RELEASE_APP and user.get("type") == "Bot"
+    owner = ((event_pr().get("base") or {}).get("repo") or {}).get("owner") or {}
+    who = (user.get("login"), user.get("type"))
+    owner_is_person = bool(owner.get("login")) and owner.get("type") == "User"
+    if not head_branch().startswith(RELEASE_BRANCH):
+        return ""
+    if who == (RELEASE_APP, "Bot"):
+        return "app"
+    return "owner" if owner_is_person and who == (owner["login"], "User") else ""
+
+
+def release_only(top, cfg, changed, at_base):
+    """Problems if this diff is more than a release: only the changelog, the configured version fields (each version
+    file must equal the base's once its version fields are set back) and deleted notes may change."""
+    specs = {}
+    for spec in cfg["versions"]:
+        specs.setdefault(spec["file"], []).append(spec)
+    problems = []
+    for status, path in changed:
+        if path == cfg["changelog"]["path"] or (path.startswith(f"{NOTES}/") and path.endswith(".md") and status == "D"):
+            continue
+        if path not in specs or status != "M":
+            problems.append(f"{path}: a release PR changes only the changelog, version fields and the folded notes")
+            continue
+        base, head = at_base(path), (top / path).read_text()
+        try:
+            restored = head
+            for spec in specs[path]:
+                restored = write_version(restored, spec, read_version(base, spec, path))
+        except (Fail, ValueError, KeyError, TypeError) as e:
+            problems.append(f"{path}: can't compare with the base ({e})")
+            continue
+        if restored != base:
+            problems.append(f"{path}: changes more than its version field(s)")
+    return problems
 
 
 def head_branch():
@@ -373,7 +410,14 @@ def cmd_check(a):
         except Fail:
             return None
     cfg = load_config(top)
-    if release_pr():
+    who = release_pr()
+    if who == "owner":
+        bad = release_only(top, cfg, changed, at_base)
+        for p in bad:
+            print(f"change-notes: {p}", file=sys.stderr)
+        if bad:
+            return 1
+    if who:
         print("change-notes: the release step's own PR; ok")
         return 0
     problems = []
