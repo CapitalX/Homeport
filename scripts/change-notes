@@ -513,7 +513,7 @@ def cmd_check(a):
         after = None
     # each version field against the same field in the base's file, one by one. A field is skipped only when its file
     # isn't at the base at all (git lists no such path: a repo switching over, Dot's first package.json); a file the PR
-    # adds never exempts the fields of files that were already there (Codex on Lume#24). Any other error reading the
+    # adds never exempts the fields of files that were already there. Any other error reading the
     # base's version (invalid file, git error) fails the check instead of skipping it.
     specs = cfg["versions"]
     files = [spec["file"] for spec in specs] or [cfg["changelog"]["path"]]
