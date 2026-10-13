@@ -52,6 +52,7 @@ from pathlib import Path
 NOTES = "changes"
 CONFIG = ".change-notes.json"
 LABEL = "no-release-note"
+CONFIG_LABEL = "change-notes-config"   # a PR that changes an existing .change-notes.json says so on purpose
 RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
 RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app or the repo owner's account (Forge opens it as the
                                        # owner so the app can approve it): a branch name alone is anyone's to pick
@@ -448,7 +449,16 @@ def cmd_check(a):
             return git("show", f"{mb}:{f}", cwd=top)
         except Fail:
             return None
-    cfg = load_config(top)
+    # the base's config, never the PR's: a PR can't switch its own gate off (empty versions, another changelog,
+    # docs: ["**"]). Only the switch-over PR, whose base has none yet, is checked against the config it adds. "None
+    # yet" means git lists no such path at the base; any other git error fails the check (never the PR's config).
+    try:
+        has_cfg = bool(git("ls-tree", "--name-only", mb, "--", CONFIG, cwd=top).strip())
+        base_cfg = git("show", f"{mb}:{CONFIG}", cwd=top) if has_cfg else None
+    except Fail as e:
+        print(f"change-notes: can't read the base's {CONFIG} ({e}); not falling back to the PR's", file=sys.stderr)
+        return 1
+    cfg = load_config(top, base_cfg) if base_cfg is not None else load_config(top)
     who = release_pr()
     if who == "owner":
         bad = release_only(top, mb, changed, at_base)
@@ -460,6 +470,9 @@ def cmd_check(a):
         print("change-notes: the release step's own PR; ok")
         return 0
     problems = []
+    if base_cfg is not None and CONFIG in paths and CONFIG_LABEL not in labels:
+        problems.append(f"changes {CONFIG}: the gate's own config changes on purpose only (label the PR {CONFIG_LABEL}; "
+                        "it still applies from the next PR, this one is checked against the base's)")
     if cfg["changelog"]["path"] in paths:
         problems.append(f"edits {cfg['changelog']['path']}: the release step writes the changelog on main")
     try:
@@ -467,10 +480,19 @@ def cmd_check(a):
     except Fail as e:
         problems.append(str(e))
         after = None
+    # the same config read against the base's files. Nothing to compare only when a version file isn't at the base at
+    # all (git lists no such path: a repo switching over, Dot's first package.json); any other error reading the
+    # base's version (invalid file, git error) fails the check instead of skipping it.
+    files = [spec["file"] for spec in cfg["versions"]] or [cfg["changelog"]["path"]]
     try:
-        before = current_version(top, cfg, at_base)   # the PR's own config read against the base's files
-    except Fail:
-        before = None                                  # a version file the base doesn't have yet: nothing to compare
+        at_mb = set(git("ls-tree", "--name-only", mb, "--", *files, cwd=top).split("\n")) if files else set()
+        if all(f in at_mb for f in files):
+            before = current_version(top, cfg, lambda f: git("show", f"{mb}:{f}", cwd=top))
+        else:
+            before = None
+    except (Fail, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        problems.append(f"can't read the base's version ({e}); the version check can't be skipped")
+        before = None
     if before and after and before != after:
         problems.append(f"changes the version ({before} -> {after}): the release step bumps it on main")
     notes = note_paths(changed)
