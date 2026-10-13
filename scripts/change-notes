@@ -52,6 +52,7 @@ from pathlib import Path
 NOTES = "changes"
 CONFIG = ".change-notes.json"
 LABEL = "no-release-note"
+CONFIG_LABEL = "change-notes-config"   # a PR that changes an existing .change-notes.json says so on purpose
 RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
 RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app or the repo owner's account (Forge opens it as the
                                        # owner so the app can approve it): a branch name alone is anyone's to pick
@@ -448,7 +449,10 @@ def cmd_check(a):
             return git("show", f"{mb}:{f}", cwd=top)
         except Fail:
             return None
-    cfg = load_config(top)
+    # the base's config, never the PR's: a PR can't switch its own gate off (empty versions, another changelog,
+    # docs: ["**"]). Only the switch-over PR, whose base has none yet, is checked against the config it adds.
+    base_cfg = at_base(CONFIG)
+    cfg = load_config(top, base_cfg) if base_cfg is not None else load_config(top)
     who = release_pr()
     if who == "owner":
         bad = release_only(top, mb, changed, at_base)
@@ -460,6 +464,9 @@ def cmd_check(a):
         print("change-notes: the release step's own PR; ok")
         return 0
     problems = []
+    if base_cfg is not None and CONFIG in paths and CONFIG_LABEL not in labels:
+        problems.append(f"changes {CONFIG}: the gate's own config changes on purpose only (label the PR {CONFIG_LABEL}; "
+                        "it still applies from the next PR, this one is checked against the base's)")
     if cfg["changelog"]["path"] in paths:
         problems.append(f"edits {cfg['changelog']['path']}: the release step writes the changelog on main")
     try:
@@ -468,7 +475,7 @@ def cmd_check(a):
         problems.append(str(e))
         after = None
     try:
-        before = current_version(top, cfg, at_base)   # the PR's own config read against the base's files
+        before = current_version(top, cfg, at_base)   # the same config read against the base's files
     except Fail:
         before = None                                  # a version file the base doesn't have yet: nothing to compare
     if before and after and before != after:
