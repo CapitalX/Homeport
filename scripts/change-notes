@@ -112,10 +112,12 @@ def read_version(text, spec, where):
                 raise Fail(f"{where}: no {spec['json']!r}")
             node = node[k]
         return str(node)
-    m = re.search(spec["regex"], text, re.M)
-    if not m:
+    found = list(re.finditer(spec["regex"], text, re.M))
+    if not found:
         raise Fail(f"{where}: pattern {spec['regex']!r} matches nothing")
-    return m.group(1)
+    if len(found) > 1:      # the release rewrites one; a second copy could change unseen
+        raise Fail(f"{where}: pattern {spec['regex']!r} matches {len(found)} times, needs exactly one")
+    return found[0].group(1)
 
 
 def write_version(text, spec, version):
@@ -171,6 +173,17 @@ def newest_changelog_date(text, fmt):
     return max(dates) if dates else None
 
 
+def real_date(text):
+    """YYYY-MM-DD and a real day (not 9999-99-99)."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text or ""):
+        return False
+    try:
+        datetime.date.fromisoformat(text)
+        return True
+    except ValueError:
+        return False
+
+
 def release_date(asked, cl_text, fmt):
     """Today in UTC (or --date), never earlier than the newest entry: dates in a changelog must not go backwards.
     A local date runs a day behind UTC every evening in the Americas, and builders write their entries in UTC."""
@@ -222,7 +235,11 @@ def read_notes(top):
     d = top / NOTES
     if not d.is_dir():
         return []
-    notes = [parse_note(p.read_text(), f"{NOTES}/{p.name}") for p in sorted(d.glob("*.md")) if p.name != "README.md"]
+    names = sorted(p for p in d.glob("*.md") if p.name != "README.md")
+    for p in names:
+        if p.is_symlink() or not p.is_file():
+            raise Fail(f"{NOTES}/{p.name}: not a plain file")
+    notes = [parse_note(p.read_text(), f"{NOTES}/{p.name}") for p in names]
     return notes
 
 
@@ -349,7 +366,7 @@ def release_only(top, mb, changed, at_base):
     except Fail as e:
         return [str(e)]
     try:
-        names = [n for n in git("ls-tree", "--name-only", f"{mb}:{NOTES}", cwd=top).split()
+        names = [n for n in git("ls-tree", "-z", "--name-only", f"{mb}:{NOTES}", cwd=top).split("\0")
                  if n.endswith(".md") and n != "README.md"]
     except Fail:
         names = []
@@ -367,7 +384,7 @@ def release_only(top, mb, changed, at_base):
         else:
             m = re.search(rf"^## {re.escape(new)} \((\d{{4}}-\d{{2}}-\d{{2}})\)$", head_cl, re.M)
             date = m.group(1) if m else ""
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or release_date(date, cl_base, cl["format"]) != date:
+        if not real_date(date) or release_date(date, cl_base, cl["format"]) != date:
             return [f"{cl['path']}: the new entry needs a YYYY-MM-DD date, not before the newest entry"]
         fold = fold_json if cl["format"] == "json" else fold_md
         writes = {cl["path"]: fold(cl_base, new, date, notes)}
@@ -411,14 +428,28 @@ def branch_changes(top, base, worktree=False):
     """(merge-base, [(status, path)]) of this branch against base; with worktree, uncommitted and new files too."""
     mb = git("merge-base", base, "HEAD", cwd=top).strip()
     rng = [mb] if worktree else [mb, "HEAD"]
-    changed = [tuple(l.split("\t")) for l in git("diff", "--name-status", "--no-renames", *rng, cwd=top).splitlines()]
+    # -z: raw names, never git's quoted form ("changes/\tx.md" would not start with changes/)
+    out = git("diff", "-z", "--name-status", "--no-renames", *rng, cwd=top).split("\0")
+    changed = [(out[i], out[i + 1]) for i in range(0, len(out) - 1, 2)]
     if worktree:
-        changed += [("A", f) for f in git("ls-files", "--others", "--exclude-standard", cwd=top).splitlines()]
+        changed += [("A", f) for f in git("ls-files", "-z", "--others", "--exclude-standard", cwd=top).split("\0") if f]
     return mb, changed
 
 
+def head_symlinks(top, mb):
+    """Paths the branch leaves as symlinks (mode 120000) at HEAD."""
+    out = git("diff", "-z", "--raw", "--no-renames", mb, "HEAD", cwd=top).split("\0")
+    return {out[i + 1] for i in range(0, len(out) - 1, 2) if out[i].split(" ")[1:2] == ["120000"]}
+
+
+def is_note(path):
+    """A change note: changes/<topic>.md directly in changes/ (what the release folds), not its README."""
+    name = path[len(NOTES) + 1:] if path.startswith(f"{NOTES}/") else ""
+    return name.endswith(".md") and "/" not in name and name != "README.md"
+
+
 def note_paths(changed):
-    return [c for c in changed if c[-1].startswith(f"{NOTES}/") and c[-1].endswith(".md") and c[0] != "D"]
+    return [c for c in changed if is_note(c[-1]) and c[0] != "D"]
 
 
 def exempt(cfg, paths, labels):
@@ -460,7 +491,7 @@ def cmd_check(a):
         return 1
     cfg = load_config(top, base_cfg) if base_cfg is not None else load_config(top)
     who = release_pr()
-    if who == "owner":
+    if who:                 # app or owner: either way, exactly the release rebuilt from the base
         bad = release_only(top, mb, changed, at_base)
         for p in bad:
             print(f"change-notes: {p}", file=sys.stderr)
@@ -480,22 +511,53 @@ def cmd_check(a):
     except Fail as e:
         problems.append(str(e))
         after = None
-    # the same config read against the base's files. Nothing to compare only when a version file isn't at the base at
-    # all (git lists no such path: a repo switching over, Dot's first package.json); any other error reading the
+    # each version field against the same field in the base's file, one by one. A field is skipped only when its file
+    # isn't at the base at all (git lists no such path: a repo switching over, Dot's first package.json); a file the PR
+    # adds never exempts the fields of files that were already there. Any other error reading the
     # base's version (invalid file, git error) fails the check instead of skipping it.
-    files = [spec["file"] for spec in cfg["versions"]] or [cfg["changelog"]["path"]]
+    specs = cfg["versions"]
+    files = [spec["file"] for spec in specs] or [cfg["changelog"]["path"]]
+    pairs = []
     try:
-        at_mb = set(git("ls-tree", "--name-only", mb, "--", *files, cwd=top).split("\n")) if files else set()
-        if all(f in at_mb for f in files):
-            before = current_version(top, cfg, lambda f: git("show", f"{mb}:{f}", cwd=top))
-        else:
-            before = None
+        at_mb = set(git("ls-tree", "--name-only", mb, "--", *files, cwd=top).split("\n"))
+        if not specs:
+            if files[0] in at_mb:
+                pairs.append((current_version(top, cfg, lambda f: git("show", f"{mb}:{f}", cwd=top)), after))
+        for spec in specs:
+            f = spec["file"]
+            if f not in at_mb:
+                continue
+            old = read_version(git("show", f"{mb}:{f}", cwd=top), spec, f)
+            try:
+                new = read_version((top / f).read_text(), spec, f) if (top / f).exists() else None
+            except (Fail, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                new = None      # the PR's own file is unreadable: current_version above already says so
+            pairs.append((old, new))
     except (Fail, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
         problems.append(f"can't read the base's version ({e}); the version check can't be skipped")
-        before = None
-    if before and after and before != after:
-        problems.append(f"changes the version ({before} -> {after}): the release step bumps it on main")
+    for before, now in dict.fromkeys(p for p in pairs if p[0] is not None and p[1] is not None and p[0] != p[1]):
+        problems.append(f"changes the version ({before} -> {now}): the release step bumps it on main")
     notes = note_paths(changed)
+    edited = [c[-1] for c in notes if c[0] != "A"]
+    if edited:
+        problems.append(f"edits existing change notes ({', '.join(edited)}): a PR adds its own note, it doesn't "
+                        "rewrite another's")
+    try:
+        links = head_symlinks(top, mb)
+    except Fail as e:
+        problems.append(f"can't read file modes ({e})")
+        links = set()
+    guarded = {CONFIG, cfg["changelog"]["path"]} | {spec["file"] for spec in cfg["versions"]}
+    for f in sorted(links):
+        if f in guarded or f.startswith(f"{NOTES}/"):
+            problems.append(f"{f}: a symlink; change notes, version files, the changelog and the config are plain files")
+    for spec in cfg["versions"]:
+        f = spec["file"]
+        if "json" in spec and f in paths and (top / f).is_file() and f not in links:
+            try:
+                dump_like((top / f).read_text(), json.loads((top / f).read_text()), f)
+            except (Fail, ValueError) as e:
+                problems.append(f"{f}: the release couldn't rewrite it ({e})")
     for c in notes:
         try:
             parse_note((top / c[-1]).read_text(), c[-1])
@@ -527,6 +589,8 @@ def cmd_release(a):
     cl = cfg["changelog"]
     cl_path = top / cl["path"]
     cl_text = cl_path.read_text() if cl_path.exists() else ""
+    if a.date and not real_date(a.date):
+        raise Fail(f"--date {a.date!r}: needs a real YYYY-MM-DD day")
     date = release_date(a.date, cl_text, cl["format"])
     fold = fold_json if cl["format"] == "json" else fold_md
     writes = {cl["path"]: fold(cl_text, new, date, notes)}
