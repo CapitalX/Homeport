@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+The build loop (Simplify PRs, test set, scoreboard) and the Ponytail coding ruleset are in `AGENTS.md`; this file wins where they differ.
+
 ## What this is
 
 A single self-contained Swift binary that is **both** an MCP server and the EventKit/Contacts/Notes/Voice-Memos/Messages/Shortcuts engine behind it. `bridge_ping` reports the running version and `toolCount`. The server needs no Node and no Python runtime (the optional watcher and deploy scripts use Python 3), and no library/executable split — that is a deliberate design constraint, not an accident: one binary means exactly one code-signing identity owns the macOS TCC grant, which is the whole reason this project exists (see `README.md` § "Why another Apple MCP server?").
