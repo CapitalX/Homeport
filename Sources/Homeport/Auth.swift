@@ -63,7 +63,7 @@ enum Auth {
 
         "notes_folders": .read,        "notes_query": .read,
         "notes_read": .read,           "notes_create": .write,
-        "notes_append": .write,
+        "notes_append": .write,        "notes_move": .write, "notes_folder": .write,
 
         "voicememos_list": .read,      "voicememos_transcript": .read,
         "voicememos_transcribe": .write, "voicememos_summarize": .write,
@@ -88,6 +88,7 @@ enum Auth {
     /// `destroy`: the handlers reject unknown actions anyway, and this keeps a
     /// new one from being reachable by a read-only node.
     static let actionScopes: [String: [String: Scope]] = [
+        "notes_folder": ["create": .write, "rename": .write],
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
                             "merge": .destroy, "delete": .destroy],

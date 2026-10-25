@@ -1,0 +1,341 @@
+import XCTest
+import SQLite3
+import zlib
+@testable import Homeport
+
+final class NotesDatabaseTests: XCTestCase {
+    private let uuid = "11111111-2222-3333-4444-555555555555"
+    private func id(_ pk: Int) -> String { "x-coredata://\(uuid)/ICNote/p\(pk)" }
+
+    private final class Fixture {
+        let directory: URL
+        let url: URL
+        let db: OpaquePointer
+        init() throws {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("notes-test-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            url = directory.appendingPathComponent("NoteStore.sqlite")
+            var handle: OpaquePointer?
+            guard sqlite3_open(url.path, &handle) == SQLITE_OK, let handle else { throw ToolError("fixture open") }
+            db = handle
+            try sql("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA wal_autocheckpoint=0;
+                CREATE TABLE Z_METADATA (Z_UUID TEXT);
+                INSERT INTO Z_METADATA VALUES ('11111111-2222-3333-4444-555555555555');
+                CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER, Z_NAME TEXT);
+                INSERT INTO Z_PRIMARYKEY VALUES (17,'ICAccount'),(42,'ICFolder'),(91,'ICNote'),(99,'ICShare');
+                CREATE TABLE ZICCLOUDSYNCINGOBJECT (
+                    Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZNAME TEXT, ZTITLE1 TEXT, ZTITLE2 TEXT,
+                    ZOWNER INTEGER, ZPARENT INTEGER, ZFOLDER INTEGER, ZFOLDERTYPE INTEGER,
+                    ZMARKEDFORDELETION INTEGER, ZISHIDDENNOTECONTAINER INTEGER, ZIDENTIFIER TEXT,
+                    ZISPASSWORDPROTECTED INTEGER, ZMODIFICATIONDATE1 REAL, ZSNIPPET TEXT);
+                CREATE TABLE ZICNOTEDATA (Z_PK INTEGER PRIMARY KEY, ZNOTE INTEGER, ZDATA BLOB);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZNAME) VALUES (1,17,'Cloud'),(2,17,'Local');
+                INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZPARENT,ZFOLDERTYPE,ZISHIDDENNOTECONTAINER)
+                    VALUES (10,42,'Ideas',1,NULL,0,0),(11,42,'Drafts',1,10,0,0),
+                           (12,42,'Private',1,NULL,0,0),(13,42,'Ideas',2,NULL,0,0),
+                           (14,42,'Trash',1,NULL,1,0),(15,42,'Hidden',1,NULL,0,1),
+                           (16,42,'Orphan',NULL,NULL,0,0),(17,42,'Cycle',1,17,0,0),
+                           (18,42,'Child of trash',1,14,0,0),(19,42,'Child without owner',NULL,10,0,0);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZMARKEDFORDELETION)
+                    VALUES (20,42,'Deleted folder',1,1);
+                """)
+        }
+        deinit { sqlite3_close(db); try? FileManager.default.removeItem(at: directory) }
+        func sql(_ value: String) throws {
+            guard sqlite3_exec(db, value, nil, nil, nil) == SQLITE_OK else {
+                throw ToolError("fixture SQL: \(String(cString: sqlite3_errmsg(db)))")
+            }
+        }
+        func note(_ pk: Int, folder: Int?, text: String = "A note\nHello 🌿", title: String = "A note",
+                  deleted: Bool = false, locked: Bool = false, entity: Int = 91, corrupt: Bool = false) throws {
+            let data = corrupt ? Data([0xff, 0x01]) : try NotesDatabaseTests.gzip(NotesDatabaseTests.protobuf(text))
+            let hex = data.map { String(format: "%02x", $0) }.joined()
+            let escaped = title.replacingOccurrences(of: "'", with: "''")
+            try sql("""
+                INSERT INTO ZICCLOUDSYNCINGOBJECT
+                    (Z_PK,Z_ENT,ZTITLE1,ZFOLDER,ZMODIFICATIONDATE1,ZMARKEDFORDELETION,ZISPASSWORDPROTECTED,ZSNIPPET)
+                    VALUES (\(pk),\(entity),'\(escaped)',\(folder.map(String.init) ?? "NULL"),123,\(deleted ? 1 : 0),\(locked ? 1 : 0),'Cached snippet');
+                INSERT INTO ZICNOTEDATA (Z_PK,ZNOTE,ZDATA) VALUES (\(pk),\(pk),X'\(hex)');
+                """)
+        }
+    }
+
+    private static func field(_ number: UInt8, _ bytes: Data) -> Data {
+        var out = Data([number << 3 | 2])
+        var count = bytes.count
+        repeat { out.append(UInt8(count & 127) | (count > 127 ? 128 : 0)); count >>= 7 } while count > 0
+        out.append(bytes)
+        return out
+    }
+    private static func protobuf(_ text: String) -> Data {
+        field(2, Data([0x10, 0x01]) + field(3, field(2, Data(text.utf8))))
+    }
+    private static func gzip(_ input: Data) throws -> Data {
+        var stream = z_stream()
+        guard deflateInit2_(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY,
+                           ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw ToolError("gzip fixture") }
+        defer { deflateEnd(&stream) }
+        var output = Data(count: Int(compressBound(uLong(input.count))) + 32)
+        let status = input.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { destination in
+                stream.next_in = UnsafeMutablePointer(mutating: source.bindMemory(to: Bytef.self).baseAddress)
+                stream.avail_in = uInt(source.count)
+                stream.next_out = destination.bindMemory(to: Bytef.self).baseAddress
+                stream.avail_out = uInt(destination.count)
+                return deflate(&stream, Z_FINISH)
+            }
+        }
+        guard status == Z_STREAM_END else { throw ToolError("gzip fixture output") }
+        output.count = Int(stream.total_out)
+        return output
+    }
+
+    func testMapsVisibleRowsPathsIdsCountsAndDates() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        try fixture.note(101, folder: 11, title: "Quotes ' \" and\nseparators\u{1f}")
+        for (pk, folder) in [(102,14),(103,15),(104,16),(105,17),(106,18),(107,20)] {
+            try fixture.note(pk, folder: folder)
+        }
+        try fixture.note(108, folder: 10, deleted: true)
+        try fixture.note(109, folder: nil)
+        try fixture.note(110, folder: 10, entity: 99)
+        let result = try NotesDatabase(source: fixture.url).snapshot()
+        XCTAssertEqual(result.notes.map(\.id), [id(100), id(101)])
+        XCTAssertEqual(Set(result.folders.map(\.name)), ["Ideas", "Drafts", "Private", "Child without owner"])
+        let draft = try result.resolveFolder("Ideas/Drafts", account: "Cloud")
+        XCTAssertEqual(draft.id, "x-coredata://\(uuid)/ICFolder/p11")
+        XCTAssertEqual(draft.path, "Ideas/Drafts")
+        XCTAssertEqual(result.notes[1].title, "Quotes ' \" and\nseparators\u{1f}")
+        XCTAssertEqual(result.notes[0].modified, "2001-01-01T00:02:03Z")
+        XCTAssertEqual(result.notes[0].text, "A note\nHello 🌿")
+        XCTAssertEqual(result.folderMetadata.first { $0.string("id") == draft.id }?.int("noteCount"), 1)
+        XCTAssertEqual(result.folderMetadata.first { $0.string("folder") == "Private" }?.int("noteCount"), 0)
+        XCTAssertThrowsError(try result.resolveFolder("Ideas", account: nil))
+        XCTAssertEqual(try result.resolveFolder("Ideas", account: "Local").account.name, "Local")
+        XCTAssertThrowsError(try result.resolveFolder("missing", account: nil))
+    }
+
+    func testWALRefreshCacheAndSourceIsUntouched() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        let store = NotesDatabase(source: fixture.url)
+        let sourceBytes = try Data(contentsOf: fixture.url)
+        let wal = URL(fileURLWithPath: fixture.url.path + "-wal")
+        let walBytes = try Data(contentsOf: wal)
+        XCTAssertEqual(try store.snapshot().notes.count, 1)
+        for _ in 0..<10 { XCTAssertEqual(try store.snapshot().notes.count, 1) }
+        XCTAssertEqual(try Data(contentsOf: fixture.url), sourceBytes)
+        XCTAssertEqual(try Data(contentsOf: wal), walBytes)
+        try fixture.note(101, folder: 11)
+        XCTAssertEqual(try store.snapshot().notes.count, 2, "WAL changed without a checkpoint")
+        try fixture.sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        XCTAssertEqual(try store.snapshot().notes.count, 2)
+        store.invalidate()
+        XCTAssertEqual(try store.snapshot().notes.count, 2)
+        try FileManager.default.removeItem(at: fixture.url)
+        XCTAssertThrowsError(try store.snapshot(), "Never serve cached private data when access is lost")
+        XCTAssertNil(store.available())
+    }
+
+    func testUnknownSchemaFallsBackInsteadOfReturningEmptySuccess() throws {
+        let fixture = try Fixture()
+        try fixture.sql("ALTER TABLE ZICCLOUDSYNCINGOBJECT RENAME COLUMN ZMARKEDFORDELETION TO UNKNOWN")
+        let store = NotesDatabase(source: fixture.url)
+        XCTAssertThrowsError(try store.snapshot())
+        XCTAssertNil(store.available())
+    }
+
+    func testDecoderRejectsCorruptTruncatedEncryptedAndEmbeddedBodies() throws {
+        XCTAssertEqual(NotesBody.decode(try Self.gzip(Self.protobuf("Text\nCafé 🌿"))), "Text\nCafé 🌿")
+        XCTAssertEqual(NotesBody.decode(try Self.gzip(Self.protobuf(""))), "")
+        XCTAssertNil(NotesBody.decode(Data([1, 2, 3])))
+        let compressed = try Self.gzip(Self.protobuf("Hello"))
+        XCTAssertNil(NotesBody.decode(compressed.dropLast()))
+        XCTAssertNil(NotesBody.decode(try Self.gzip(Self.protobuf("Table: \u{fffc}"))))
+        XCTAssertNil(NotesBody.field(2, in: Data([0x12, 0xff, 0xff, 0xff])))
+        XCTAssertNil(NotesBody.field(2, in: Data([0x12] + Array(repeating: 0xff, count: 12))))
+        XCTAssertNil(NotesBody.field(2, in: Data([0x12, 0x01, 0x61, 0x00])))
+        XCTAssertNil(NotesBody.field(2, in: Data([0x10, 0x01, 0x12, 0x01, 0x61])))
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10, locked: true)
+        let note = try XCTUnwrap(NotesDatabase(source: fixture.url).snapshot().notes.first)
+        XCTAssertNil(note.text)
+        XCTAssertEqual(note.snippet, "")
+    }
+
+    func testSearchFallsBackOnlyForTheUndecodableCandidate() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10, title: "Readable")
+        try fixture.note(101, folder: 11, title: "Corrupt", corrupt: true)
+        try fixture.note(102, folder: 12, title: "Other corrupt", corrupt: true)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        var calls: [String] = []
+        let read: (String) -> JSONObject = { calls.append($0); return ["body": "Fallback body", "folder": "Drafts", "title": "Corrupt", "modified": "today"] }
+        let metadata = try NotesStore.search(snapshot: snapshot, query: "Readable", folder: nil, limit: 25,
+                                            searchBody: false, readBody: read)
+        XCTAssertEqual(metadata.count, 1)
+        XCTAssertEqual(metadata[0].int("characters"), "A note\nHello 🌿".count)
+        XCTAssertTrue(calls.isEmpty)
+        _ = try NotesStore.search(snapshot: snapshot, query: nil, folder: nil, limit: 1,
+                                  searchBody: false, readBody: read)
+        XCTAssertTrue(calls.isEmpty, "The limit must stop before decoding the next note")
+        let fallback = try NotesStore.search(snapshot: snapshot, query: "body", folder: "Ideas/Drafts", limit: 25,
+                                            searchBody: true, readBody: read)
+        XCTAssertEqual(fallback.first?.string("id"), id(101))
+        XCTAssertEqual(calls, [id(101)])
+        XCTAssertEqual(fallback.first?.string("snippet"), "Fallback body")
+    }
+
+    func testMappedResultsAndReplaysKeepPrivacyGuard() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        try fixture.note(101, folder: 12, text: "Private text", title: "Private title")
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        var protected = Set<String>()
+        func filter(_ tool: String, _ value: JSONObject) -> JSONObject {
+            NoteGuard.filter(tool: tool, args: [:], value: value, blockedFolders: ["Private"],
+                isProtectedId: { protected.contains($0) }, registerId: { protected.insert($0) }) as! JSONObject
+        }
+        let rows = snapshot.notes.map { $0.metadata(text: $0.text!) }
+        let query = filter("notes_query", ["notes": rows])
+        XCTAssertEqual(query.int("count"), 1)
+        XCTAssertEqual(query.int("suppressed"), 1)
+        let privateNote = snapshot.notes[1]
+        XCTAssertEqual(filter("notes_read", privateNote.body(text: privateNote.text!)).bool("denied"), true)
+        _ = filter("notes_create", ["created": ["id": privateNote.id, "folder": "Private"]])
+        XCTAssertTrue(protected.contains(privateNote.id))
+        var replay = privateNote.body(text: privateNote.text!)
+        replay["folder"] = "Ideas"
+        replay["folderPath"] = "Ideas"
+        XCTAssertEqual(filter("notes_read", replay).bool("denied"), true, "Moved notes and replays stay protected by id")
+        let append = filter("notes_append", ["note": ["id": privateNote.id, "title": privateNote.title]])
+        XCTAssertNil(append.object("note")?.string("title"))
+        let folders = filter("notes_folders", ["folders": snapshot.folderMetadata])["folders"] as! [JSONObject]
+        XCTAssertEqual(folders.first { $0.string("folder") == "Private" }?.bool("readable"), false)
+        XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: privateNote.title,
+            folder: "Private", account: nil, blockedFolders: ["Private"], isProtected: { _ in false }))
+        XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: privateNote.title,
+            folder: nil, account: nil, blockedFolders: ["Private"], isProtected: { _ in false }))
+        XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: "A note",
+            folder: nil, account: nil, blockedFolders: [], isProtected: { _ in true }))
+    }
+
+    func testNestedPathPolicyAndWriteClassification() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 11)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        let note = snapshot.notes[0]
+        let out = NoteGuard.filter(tool: "notes_read", args: [:], value: note.body(text: note.text!),
+            blockedFolders: ["Ideas/Drafts"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+        XCTAssertEqual(out.bool("denied"), true)
+        XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: note.title,
+            folder: note.folder.id, account: nil, blockedFolders: ["Drafts"], isProtected: { _ in false }))
+        XCTAssertEqual(Auth.requiredScope(forTool: "notes_move"), .write)
+        for action in ["create", "rename"] {
+            XCTAssertEqual(Auth.requiredScope(forTool: "notes_folder", arguments: ["action": action]), .write)
+        }
+        let tool = try XCTUnwrap(NotesTools.all.first { $0.name == "notes_folder" })
+        XCTAssertThrowsError(try tool.handler(["action": "delete", "name": "Ideas"]))
+        XCTAssertThrowsError(try tool.handler(["action": "rename", "folder": "Ideas", "parent": "Drafts", "name": "New"]))
+    }
+
+    func testFallbackMetadataCannotHideMoveIntoBlockedFolder() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10, corrupt: true)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        let result = try NotesStore.search(snapshot: snapshot, query: nil, folder: nil, limit: 25,
+            searchBody: false, readBody: { _ in
+                ["body": "Fresh private body", "folder": "Private", "title": "Fresh title", "modified": "today"]
+            })
+        XCTAssertEqual(result[0].string("folder"), "Private")
+        XCTAssertNil(result[0].string("folderPath"))
+        let filtered = NoteGuard.filter(tool: "notes_query", args: [:], value: ["notes": result],
+            blockedFolders: ["Private"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+        XCTAssertEqual(filtered.int("count"), 0)
+        XCTAssertEqual(filtered.int("suppressed"), 1)
+    }
+
+    func testPathPoliciesFailClosedWithoutResolvedPaths() throws {
+        XCTAssertThrowsError(try NotesStore.requireLeafPolicyForFallback("Ideas/Drafts"))
+        XCTAssertNoThrow(try NotesStore.requireLeafPolicyForFallback("Private"))
+        let body: JSONObject = ["id": id(100), "folder": "Drafts", "body": "private"]
+        let result = NoteGuard.filter(tool: "notes_read", args: [:], value: body,
+            blockedFolders: ["Ideas/Drafts"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+        XCTAssertEqual(result.bool("denied"), true)
+        let fixture = try Fixture()
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        let parent = try snapshot.resolveFolder("Ideas", account: "Cloud")
+        XCTAssertThrowsError(try NotesStore.validateFolderRename(resolved: parent, requested: parent.id,
+            blockedFolders: ["Ideas/Drafts"]))
+        XCTAssertThrowsError(try NotesStore.validateFolderRename(resolved: nil, requested: "Ideas",
+            blockedFolders: ["Private"]))
+        XCTAssertNoThrow(try NotesStore.validateFolderRename(resolved: parent, requested: parent.id,
+            blockedFolders: ["Private"]))
+    }
+
+    func testSnapshotRejectsDatabaseAndSidecarSymlinks() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        let link = fixture.directory.appendingPathComponent("linked.sqlite")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.url)
+        XCTAssertThrowsError(try NotesDatabase(source: link).snapshot())
+        let plainCopy = fixture.directory.appendingPathComponent("copy.sqlite")
+        try FileManager.default.copyItem(at: fixture.url, to: plainCopy)
+        try FileManager.default.createSymbolicLink(at: URL(fileURLWithPath: plainCopy.path + "-wal"),
+            withDestinationURL: URL(fileURLWithPath: fixture.url.path + "-wal"))
+        XCTAssertThrowsError(try NotesDatabase(source: plainCopy).snapshot())
+    }
+
+    func testWritesWaitForDatabaseFlushInsteadOfServingOldSnapshot() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        let store = NotesDatabase(source: fixture.url)
+        XCTAssertEqual(try store.snapshot().notes.count, 1)
+        store.invalidate(afterWrite: true)
+        XCTAssertNil(store.available(), "Use the app while Core Data still has the pre-write generation")
+        try fixture.note(101, folder: 11)
+        XCTAssertEqual(try store.snapshot().notes.count, 2)
+    }
+
+    func testFolderPathsEscapeLiteralSeparators() throws {
+        let fixture = try Fixture()
+        try fixture.sql("INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZPARENT) VALUES (21,42,'A/B',1,10)")
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        let folder = try snapshot.resolveFolder("Ideas/A\\/B", account: "Cloud")
+        XCTAssertEqual(folder.name, "A/B")
+        XCTAssertEqual(folder.path, "Ideas/A\\/B")
+        XCTAssertEqual(try snapshot.resolveFolder(folder.id, account: nil).id, folder.id)
+    }
+
+    func testWriteAuditContainsIdentifiersAndActionsOnly() {
+        let move = AuditLog.detail(tool: "notes_move", args: ["noteId": id(100), "folder": "Ideas", "title": "Never log"])
+        XCTAssertEqual(move["noteId"] as? String, id(100))
+        XCTAssertNil(move["title"])
+        let folder = AuditLog.detail(tool: "notes_folder", args: ["action": "rename", "name": "Never log"])
+        XCTAssertEqual(folder["action"] as? String, "rename")
+        XCTAssertNil(folder["name"])
+    }
+
+    func testWarmSnapshotTiming() throws {
+        let fixture = try Fixture()
+        try fixture.sql("BEGIN")
+        for pk in 100..<1100 { try fixture.note(pk, folder: 10, text: String(repeating: "Synthetic text\n", count: 50)) }
+        try fixture.sql("COMMIT")
+        let store = NotesDatabase(source: fixture.url)
+        let cold = Date()
+        _ = try store.snapshot()
+        let coldMS = Date().timeIntervalSince(cold) * 1000
+        let start = Date()
+        for _ in 0..<100 {
+            let snapshot = try store.snapshot()
+            XCTAssertEqual(snapshot.folderMetadata.count, 5)
+            _ = try snapshot.resolveFolder("Ideas", account: "Cloud")
+            _ = try NotesStore.search(snapshot: snapshot, query: "A note", folder: nil, limit: 25,
+                searchBody: false, readBody: { _ in XCTFail("Decoded fixture must not call Notes.app"); return [:] })
+        }
+        print(String(format: "Notes synthetic 1000-note timing: cold %.2f ms; warm snapshot+folders+query+resolve %.3f ms/call", coldMS, Date().timeIntervalSince(start) * 10))
+    }
+}

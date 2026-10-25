@@ -87,6 +87,8 @@ enum Untrusted {
         "notes_folders": .untrusted,
         "notes_create": .untrusted,
         "notes_append": .untrusted,
+        "notes_move": .untrusted,
+        "notes_folder": .untrusted,
 
         // Synced/company directories and vCard imports are not owner-authored;
         // custom field labels are free text. (Contact `notes` is never fetched.)
