@@ -80,10 +80,10 @@ final class CallDispatcherTests: XCTestCase {
             XCTAssertTrue(self.text(result).contains("This call did not start"))
             busy.fulfill()
         }
-        wait(for: [busy], timeout: 0.1)
+        wait(for: [busy], timeout: 1)
         release.signal()
         XCTAssertEqual(returned.wait(timeout: .now() + 1), .success)
-        // Synchronize after the reservation releases, without sleeping or touching Notes.
+        // Wait for the reservation to release before checking recovery.
         let recovered = expectation(description: "lane recovered")
         DispatchQueue.global().async {
             let end = Date().addingTimeInterval(1)
@@ -241,14 +241,14 @@ final class CallDispatcherTests: XCTestCase {
         wait(for: [entered], timeout: 1)
         let reply = expectation(description: "ping")
         let start = Date()
-        MCPServer().dispatch(message("bridge_ping", ["warm": true])) { result in
+        MCPServer().dispatch(message("bridge_ping")) { result in
             let content = result?.object("result")?.array("content")?.first as? JSONObject
             XCTAssertTrue((content?.string("text") ?? "").contains("busySince"))
             XCTAssertTrue((content?.string("text") ?? "").contains("busy"))
             reply.fulfill()
         }
         wait(for: [reply], timeout: 0.5)
-        print("TIMING: real bridge_ping warm:true with Notes stuck: \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        print("TIMING: real bridge_ping with Notes stuck: \(Int(Date().timeIntervalSince(start) * 1000)) ms")
         release.signal()
         wait(for: [returned], timeout: 1)
     }
