@@ -37,14 +37,19 @@ enum SummaryTools {
             "confirmMayLeaveMachine": Schema.boolean("Allow returning confidential-category text to the caller (default false)")
         ], required: ["id"]),
         handler: { args in
-            let memo = try VoiceMemoStore.find(id: try requireString(args, "id", "recording id or filename"))
-
-            // Transcript first: embedded when iOS made one, otherwise on-device.
-            var transcript = memo.isQuickTimeAudio ? try EmbeddedTranscript.extract(from: memo.url) : nil
-            if transcript == nil { transcript = try LocalTranscriber.transcribe(memo.url) }
-            guard let transcript, !transcript.text.isEmpty else {
-                throw ToolError("No transcript available for \(memo.filename).")
+            let deadline = CallDeadline.current
+            // Serialize transcription/cache access with ordinary Voice Memos tools.
+            let (memo, transcript) = try BridgeQueue.eventKit.sync { () throws -> (VoiceMemo, Transcript) in
+                try deadline?.checkRemaining()
+                let memo = try VoiceMemoStore.find(id: try requireString(args, "id", "recording id or filename"))
+                var transcript = memo.isQuickTimeAudio ? try EmbeddedTranscript.extract(from: memo.url) : nil
+                if transcript == nil { transcript = try LocalTranscriber.transcribe(memo.url) }
+                guard let transcript, !transcript.text.isEmpty else {
+                    throw ToolError("No transcript available for \(memo.filename).")
+                }
+                return (memo, transcript)
             }
+            try deadline?.checkRemaining()
 
             let classification = classify(memo, transcript: transcript.text)
             let category = Categories.parse(args.string("category"))
@@ -105,8 +110,12 @@ enum SummaryTools {
                 // summarization that already succeeded (and cost minutes of
                 // local inference). Degrade to a warning instead.
                 do {
-                    receipt["remindersCreated"] = try createReminders(
-                        items, title: title, memo: memo, list: args.string("remindersList"))
+                    try deadline?.checkRemaining()
+                    receipt["remindersCreated"] = try BridgeQueue.eventKit.sync {
+                        try deadline?.checkRemaining()
+                        return try createReminders(
+                            items, title: title, memo: memo, list: args.string("remindersList"))
+                    }
                 } catch let error as ToolError {
                     receipt["remindersCreated"] = 0
                     receipt["remindersWarning"] = error.message

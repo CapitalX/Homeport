@@ -20,8 +20,7 @@ import Network
 ///   GET    /mcp  → 405 (the spec permits declining to offer SSE)
 ///   DELETE /mcp  → 204
 ///
-/// Connections are accepted concurrently but every dispatch hops onto one serial
-/// queue, preserving the single-request-at-a-time invariant `MCPServer` documents.
+/// Connections dispatch through the shared lane/deadline layer after authorization.
 final class HTTPTransport {
 
     private let server: MCPServer
@@ -30,10 +29,6 @@ final class HTTPTransport {
         case tcp(NWListener, NWEndpoint.Port)
         case unix(UnixSocketListener)
     }
-    /// The invariant. Everything that touches EventKit/Contacts runs here.
-    /// Shared with the background observer so both honour one invariant. See
-    /// `BridgeQueue`.
-    private let dispatchQueue = BridgeQueue.eventKit
     private let acceptQueue = DispatchQueue(label: "dev.homeport.bridge.accept")
 
     /// The socket listener. Throws (with a reason to log) rather than serve from
@@ -68,33 +63,12 @@ final class HTTPTransport {
 
     func run() -> Never {
         start()
-        // Warm Notes.app before anyone asks for it.
-        //
-        // The first Apple Event after a daemon start has to LAUNCH Notes.app,
-        // which can take about a minute, versus about a second once it is running. Because
-        // every tool call shares one serial dispatch queue, that first caller
-        // blocks every other device for a minute. AppleScript's `with timeout`
-        // does not help: it bounds individual events, not the app launch.
-        //
-        // Queueing the warm-up as the FIRST item on the dispatch queue means it
-        // runs before any request rather than in the middle of one, and it
-        // respects the same serialization as everything else. Failure is
-        // deliberately ignored -- this is an optimization, and Notes may simply
-        // not be set up on a given machine.
-        // Off the shared queue. Notes now serialises against Notes via its own
-        // lock, so a slow warm-up delays only other Notes work -- not reminder
-        // routing, not calendar queries, not the tailnet endpoint.
+        // Warm on the Notes lane; a cold app never holds EventKit or the listener.
         BridgeQueue.background.async {
-            let started = Date()
-            // Launch only. Enumerating folders here cost minutes and bought
-            // nothing the first real query would not do anyway.
-            try? NotesStore.ping()
-            // Build the read-guard's protected-id set here too. Otherwise the
-            // first notes call pays for it, and it lands as a SECOND AppleScript
-            // immediately after the query's own -- the back-to-back pattern that
-            // fails with -1712 about one time in three.
-            NoteGuard.warm()
-            Log.info("http: warmed Notes in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+            try? BridgeQueue.notes.perform {
+                try NotesStore.ping()
+                NoteGuard.warm()
+            }
         }
 
         dispatchMain()
@@ -125,8 +99,8 @@ final class HTTPTransport {
     }
 
     /// The whole request (headers and body) must arrive within this, or the
-    /// connection gets a 408. It bounds receiving only: a slow tool call after
-    /// that (a Notes launch takes about a minute) is not cut off. (A var for tests.)
+    /// connection gets a 408. Complete calls then get their own execution budget.
+    /// (A var for tests.)
     static var receiveDeadline: TimeInterval = 30
 
     /// Accumulate until headers plus the full Content-Length body have arrived.
@@ -260,18 +234,10 @@ final class HTTPTransport {
         let toolName = (msg.object("params") ?? [:]).string("name")
         Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
 
-        // Serialize: this is where the single-threaded invariant is enforced.
-        dispatchQueue.async { [weak self] in
-            guard let self else { return }
-            var reply: JSONObject?
-            let who = Auth.nodeName(for: caller) ?? caller.address
-            self.server.handle(msg, caller: who) { reply = $0 }
+        let who = Auth.nodeName(for: caller) ?? caller.address
+        server.dispatch(msg, caller: who) { [self] reply in
             // Notifications produce no reply; 202 is the spec's answer for those.
-            if let reply {
-                self.respond(conn, status: 200, json: reply)
-            } else {
-                self.respond(conn, status: 202, json: nil)
-            }
+            respond(conn, status: reply == nil ? 202 : 200, json: reply)
         }
     }
 

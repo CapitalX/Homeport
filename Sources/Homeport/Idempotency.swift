@@ -66,6 +66,19 @@ enum Idempotency {
     private static var store: [String: Entry] = [:]
     private static let lock = NSLock()
 
+    private static var inFlight = Set<String>()
+
+    /// Reserve across lanes so two tools cannot execute the same caller's key.
+    static func begin(key: String, caller: String?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return inFlight.insert(slot(key, caller: caller)).inserted
+    }
+
+    static func end(key: String, caller: String?) {
+        lock.lock(); defer { lock.unlock() }
+        inFlight.remove(slot(key, caller: caller))
+    }
+
     /// The cached result for this caller's key, if it made exactly this call
     /// recently.
     ///

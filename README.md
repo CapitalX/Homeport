@@ -117,8 +117,8 @@ only written to Notes. That privacy rule is configuration, enforced in the
 bridge.
 
 > ⚠️ `voicememos_summarize` and `reminders_route` need an OpenAI-compatible model
-> endpoint, which may run on this Mac or elsewhere; `shortcuts_fetch` reads from iCloud. `bridge_ping` reports the model endpoint as a
-> capability, so an unreachable one shows up as a diagnosis rather than a hang.
+> endpoint, which may run on this Mac or elsewhere; `shortcuts_fetch` reads from iCloud.
+> `bridge_ping` does not probe the model endpoint, so health checks stay immediate.
 
 ---
 
@@ -403,7 +403,9 @@ codesign -d --entitlements - bin/Homeport.app
 
 **One capability works, a new one silently fails.** An existing grant short-circuits the request and masks a missing entitlement on a *different* capability. Check each independently with `bridge_ping`.
 
-**Everything hangs for about a minute after a restart.** The first Apple Event has to launch Notes.app. Over HTTP, Homeport starts that launch in the background at startup, so it usually lands before the first request; a Notes call made in the first minute may still wait. The stdio transport does not pre-warm.
+**Notes is busy after a restart.** The first Apple Event has to launch Notes.app. HTTP starts that launch in the background; `bridge_ping` with `warm:true` also requests a background warm-up. Other tools keep answering. `bridge_ping.notesLane` reports `state` (`idle` or `busy`), `busySince` (ISO timestamp or null), and `lastCallMs` (last completed lane reservation, or null before the first one).
+
+**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. Notes returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event requires operator attention, but cannot hold up the other domains.
 
 **`Not sent. Recipient is not enrolled.`** Working as designed — add the handle to `allowedRecipients` in `policy.json` and restart.
 
@@ -415,7 +417,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
 
-**One request at a time.** HTTP accepts connections in parallel, but every dispatch funnels through one serial queue, so handlers may assume no concurrency.
+**Separate Notes lane.** Both transports share a dispatcher. EventKit, Contacts and ordinary tools keep the serial EventKit queue shared with the reminder observer. Notes handlers, warm-up and Apple Events share a separate reservation; summaries run on their own serial queue and hop onto EventKit only to create reminders. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs.
 
 **One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a read-blocked folder or note are replaced with a generic refusal, since an AppleScript error can echo a note's title back.
 
