@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.0 (2026-10-28)
+
+### Features
+
+- Notes reads use a cached read-only database snapshot; writes target resolved ids, with safe note moves and folder creation or renaming.
+
 ## 1.13.2 (2026-10-14)
 
 ### Fixes
