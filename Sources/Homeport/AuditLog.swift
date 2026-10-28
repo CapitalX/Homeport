@@ -184,12 +184,15 @@ enum AuditLog {
             return d
 
         case "contacts_delete", "contacts_merge",
-             "reminders_delete", "calendar_delete_event", "notes_append":
+             "reminders_delete", "calendar_delete_event", "notes_append", "notes_move":
             var d: [String: Any] = [:]
-            for key in ["id", "keepId", "deleteId", "folder"] {
+            for key in ["id", "noteId", "keepId", "deleteId", "folder"] {
                 if let v = args.string(key) { d[key] = v }
             }
             return d
+
+        case "notes_folder":
+            return args.string("action").map { ["action": $0] } ?? [:]
 
         default:
             return [:]

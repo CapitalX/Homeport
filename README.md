@@ -169,6 +169,43 @@ bridge.
 | `notes_read` | Read one note's full body, plain text or HTML |
 | `notes_create` | Create a note in an existing folder, HTML body |
 | `notes_append` | Append HTML to an existing note |
+| `notes_move` | Move a note by id to an existing folder, without copying or deleting |
+| `notes_folder` | Create or rename a folder; folder moves/deletes are refused |
+
+Notes reads use a private, read-only copy of `NoteStore.sqlite` and its WAL/SHM files.
+The copy is refreshed when file timestamps or sizes change; unchanged reads reuse the
+mapped snapshot. Full Disk Access is required. Unknown schemas or unreadable files
+fall back to in-process AppleScript, with one diagnostic per process. Deleted, trashed,
+hidden and unfiled share-only records are excluded from database results.
+
+`notes_folders` includes `id` and `folderPath` when the database is available. Use either
+for nested folders or duplicate names, and `account` to disambiguate. Paths escape
+literal `/` and `\` in names with `\`. Database note counts are direct folder counts;
+in app fallback `noteCount` is null and `noteCountUnavailable` is true. The app is never
+asked to count notes. Database `modified` dates are UTC ISO 8601; app fallback retains
+the app's localized dates. These additions are reflected in payload version 5.
+
+Plain text comes from the gzip/protobuf body. Undecodable, locked or embedded-object
+bodies fall back to a targeted app read for that note. `html:true` always uses the app
+to preserve original markup. Read-blocked folders still apply to results, write
+receipts, errors and idempotency replays; a path-based policy fails closed when only
+an app fallback's leaf folder name is available.
+
+With the database available, writes resolve destinations from the snapshot and submit one targeted AppleScript
+transaction by id, without enumerating accounts or folders. Append still reads the
+current body from the app before setting it, preserving edits since the snapshot.
+Writes are never retried automatically. After a write, unchanged database files cause
+app fallback for up to five seconds while Notes flushes its changes. Title-based
+append requires a unique readable match; use `noteId` to disambiguate. Folder rename
+cannot change a blocked folder or the parent of a blocked path. With an active read-block
+policy, moves and renames require the database; title-based app fallback is refused
+when the policy names a path.
+
+The database layout is undocumented. The mapper follows the entity/relationship
+layout described by [Apple Cloud Notes Parser](https://github.com/threeplanetssoftware/apple_cloud_notes_parser),
+the [Core Data id mapping](https://github.com/sballin/alfred-search-notes-app/blob/master/search_notes/main.go),
+and the parser's [body wire format](https://github.com/threeplanetssoftware/apple_cloud_notes_parser/blob/master/proto/notestore.proto).
+No parser runtime or external dependency is added; SQLite and zlib run inside Homeport.
 
 ### Messages
 | Tool | Description |
