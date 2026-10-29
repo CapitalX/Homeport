@@ -45,7 +45,7 @@ final class DueExtractorTests: XCTestCase {
         // The documented failure: "Sunday" resolved to a Friday.
         XCTAssertNil(DueExtractor.validate(
             ["when": "Sunday", "date": "2026-10-02"],
-            title: "Church bake sale Sunday", now: now, detected: day(2026, 10, 4)))
+            title: "Pick up parcel Sunday", now: now, detected: day(2026, 10, 4)))
     }
 
     func testRejectsPastAndFarFutureDates() {
