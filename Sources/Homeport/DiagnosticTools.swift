@@ -22,11 +22,11 @@ enum DiagnosticTools {
         Health check. No side effects, no writes. Returns server version, tool count, and the \\
         live authorization status of each capability (calendar, reminders, contacts, notes, \\
         messages, voicememos) so a failure can be attributed to a missing grant rather than to \\
-        bad arguments or an unreachable Mac. Reports Notes lane state and last call duration. \
-        Set `warm` true to request a background Notes warm-up; the probe always returns immediately.
+        bad arguments or an unreachable Mac. Reports Notes lane state, load, and the last keep-warm pass. \
+        Set `warm` true to request a background keep-warm pass; the probe always returns immediately.
         """,
         inputSchema: Schema.object([
-            "warm": Schema.boolean("Request a background Notes warm-up without waiting")
+            "warm": Schema.boolean("Request a background keep-warm pass without waiting")
         ]),
         handler: { args in
             var capabilities: JSONObject = [
@@ -37,7 +37,7 @@ enum DiagnosticTools {
 
             if args.bool("warm") == true {
                 BridgeQueue.background.async {
-                    try? BridgeQueue.notes.perform { try NotesStore.ping() }
+                    KeepWarm.pass()
                 }
             }
             capabilities["notes"] = "not probed (warm:true requests background warm-up)"
@@ -61,7 +61,9 @@ enum DiagnosticTools {
                 "time": ISO8601DateFormatter().string(from: Date()),
                 "capabilities": capabilities,
                 "idempotencyKeysCached": Idempotency.count,
-                "notesLane": BridgeQueue.notes.status
+                "notesLane": BridgeQueue.notes.status,
+                "load": BridgeLoad.snapshot(),
+                "warm": KeepWarm.last
             ]
         }
     )
@@ -104,6 +106,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 5
+    static let payload = 7
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

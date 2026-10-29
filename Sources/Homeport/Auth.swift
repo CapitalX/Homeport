@@ -63,7 +63,7 @@ enum Auth {
 
         "notes_folders": .read,        "notes_query": .read,
         "notes_read": .read,           "notes_create": .write,
-        "notes_append": .write,
+        "notes_append": .write,        "notes_move": .write, "notes_folder": .write,
 
         "voicememos_list": .read,      "voicememos_transcript": .read,
         "voicememos_transcribe": .write, "voicememos_summarize": .write,
@@ -79,7 +79,11 @@ enum Auth {
         "shortcuts_list": .read,        "shortcuts_fetch": .read,
         "shortcuts_build": .write,      "shortcuts_run": .run,
 
-        "bridge_ping": .read,
+        // Both are .read for themselves; what they RUN is checked per nested
+        // call by `requiredScopes`, so a read-only node can batch reads and
+        // nothing else, and starting a job costs the scope of the tool it runs.
+        "bridge_ping": .read,          "bridge_batch": .read,
+        "bridge_job": .read,
     ]
 
     /// Tools whose `action` argument decides what they do. Listing is a read,
@@ -88,6 +92,7 @@ enum Auth {
     /// `destroy`: the handlers reject unknown actions anyway, and this keeps a
     /// new one from being reachable by a read-only node.
     static let actionScopes: [String: [String: Scope]] = [
+        "notes_folder": ["create": .write, "rename": .write],
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
                             "merge": .destroy, "delete": .destroy],
@@ -101,6 +106,18 @@ enum Auth {
             return actions[arguments.string("action") ?? "list"] ?? .destroy
         }
         return toolScopes[name] ?? .write
+    }
+
+    /// Every scope one `tools/call` needs: the tool's own, plus one per call a
+    /// `bridge_batch` or `bridge_job start` would make, recursively (a job may
+    /// run a batch). The nested list is read leniently so a malformed entry is
+    /// checked rather than skipped; it costs `write`, like any unknown tool.
+    static func requiredScopes(forTool name: String, arguments: JSONObject) -> Set<Scope> {
+        var needed: Set<Scope> = [requiredScope(forTool: name, arguments: arguments)]
+        for call in BridgeTools.nestedCalls(tool: name, arguments: arguments) {
+            needed.formUnion(requiredScopes(forTool: call.tool, arguments: call.arguments))
+        }
+        return needed
     }
 
     // MARK: - Policy
@@ -240,12 +257,14 @@ enum Auth {
 
         let params = msg.object("params") ?? [:]
         let name = params.string("name") ?? ""
-        let needed = requiredScope(forTool: name, arguments: params.object("arguments") ?? [:])
-        guard scopes.contains(needed) else {
+        let missing = requiredScopes(forTool: name, arguments: params.object("arguments") ?? [:])
+            .subtracting(scopes).map(\.rawValue).sorted()
+        guard missing.isEmpty else {
             let held = scopes.isEmpty ? "none" : scopes.map(\.rawValue).sorted().joined(separator: ", ")
             throw Denial(status: 403, message:
-                "Node '\(entry.node)' lacks the '\(needed.rawValue)' scope required by \(name). " +
-                "Held scopes: \(held). Edit nodes.\(entry.node) in policy.json to change this.")
+                "Node '\(entry.node)' lacks the '\(missing.joined(separator: ", "))' scope"
+                + (missing.count == 1 ? "" : "s") + " required by \(name). "
+                + "Held scopes: \(held). Edit nodes.\(entry.node) in policy.json to change this.")
         }
     }
 }

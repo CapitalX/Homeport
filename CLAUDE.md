@@ -76,6 +76,30 @@ Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That si
 
 Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay (cache slot per caller; same key with another tool or other arguments is an error) → unknown-argument rejection → handler → `respondTool`. Inside `respondTool`: `NoteGuard.filter` (results, replays) or `NoteGuard.scrubError` (errors) → record idempotency (fresh successes only) → audit → envelope.
 
+**`bridge_batch` and `bridge_job` are run by the server, not by a handler** (`MCPServer.batch` / `.job`, dispatched by
+name just before the handler call), because a nested call needs the caller's identity and the chokepoint, and only the
+server has both. `MCPServer.callTool` runs one nested call through `handleToolCall` and returns the content text plus
+`isError`, so a nested call is a direct call in every respect: argument check, guards, audit line, idempotency slot.
+`BridgeTools` holds only the schemas and the `JobStore`. Batches coordinate on background workers and dispatch
+children onto their domain lanes, preserving order and inheriting the batch's remaining deadline. A batch with any
+mutating child gets the write budget. Jobs use the same dispatcher with an independent 20-minute background budget (the watchdog ceiling), inherited
+by their batch children, so long model/shortcut work can finish. They can be cancelled until their lane admits them. Job status/result/list/cancel never wait behind application work.
+Jobs are owned by the caller slot (`BridgeTools.owner`, same shape as `Idempotency`'s), kept an hour, in memory only.
+A stored job result was filtered by `NoteGuard` when produced and is not re-filtered on read, unlike an idempotency
+replay; the hour of retention is the window. Nesting is one level: a batch may not contain a batch or a job; a job
+may run a batch. A job timeout, like a direct timeout, does not cancel running work; late write successes still enter
+the guarded idempotency cache, while the job retains the timeout result and reconciliation guidance.
+
+**Outstanding work is observable.** `MCPServer.handle` wraps every `tools/call` except `bridge_ping` in
+`BridgeLoad.track`. Each call owns a token until the underlying work returns, even after its reply times out.
+`load.inFlight` reports the oldest outstanding call, so a faster lane cannot hide a stuck one from the watchdog.
+Both transports use the shared dispatcher; handshake, discovery, ping and job controls bypass application queues.
+`Watchdog` (HTTP only) logs outstanding work after 60 s and `exit(70)`s after 20 minutes, allowing launchd to restart
+work that cannot be interrupted inside a framework. `KeepWarm` (automatic over HTTP, or requested by `warm:true`)
+runs one pass at a time at startup and every ten minutes. Notes and its read guard take the Notes lane;
+EventKit/Contacts warm independently on their own queue, only for already-granted capabilities. Warm-up work is
+tracked by the same watchdog. Ping reports `warm` and `notesLane` without waiting for either framework.
+
 ### The security layers, and what each one actually is
 
 | Layer | File | What it answers | Boundary? |
@@ -96,7 +120,7 @@ Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay (ca
 Three tables must stay in sync, and two of them fail closed (so forgetting is a security *default*, not a hole — but the tests still fail):
 
 1. Register it in the `MCPServer.init` concatenation of `<Family>Tools.all` arrays.
-2. `Auth.toolScopes` — unlisted ⇒ requires `write`. Read-only tools **must** be listed or they are unreachable to read-only nodes. This also drives whether `idempotencyKey` is injected into the schema. A tool with an `action` argument that changes what it does (list vs delete) also needs an `Auth.actionScopes` row per action; `AuthScopeTests` checks it matches the schema's enum.
+2. `Auth.toolScopes` — unlisted ⇒ requires `write`. Read-only tools **must** be listed or they are unreachable to read-only nodes. This also drives whether `idempotencyKey` is injected into the schema. A tool with an `action` argument that changes what it does (list vs delete) also needs an `Auth.actionScopes` row per action; `AuthScopeTests` checks it matches the schema's enum. `Auth.authorize` checks `Auth.requiredScopes`, which adds the scope of every call a `bridge_batch` or `bridge_job start` would make (via `BridgeTools.nestedCalls`, read leniently so a malformed entry costs `write` rather than being skipped); a new tool needs nothing extra for that.
 3. `Untrusted.toolTrust` — unlisted ⇒ `.untrusted`. `UntrustedTests` asserts the table is exhaustive *and* has no stale entries, so both directions break the build.
 
 Schemas use the `Schema.*` helpers and set `additionalProperties: false`; unknown arguments are actively rejected with the accepted list rather than ignored, because a silently dropped filter looks like success to a model.
@@ -197,6 +221,8 @@ the full account; the findings that will bite someone editing this file (measure
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |
 | `~/Library/Logs/homeport.{out,err}.log`, `voicememo-watch.log` | daemon + watcher output |
 | `/Library/Keychains/System.keychain` | the code-signing identity, installed by `deploy/install-signing-identity.sh`. It lives in the **system** keychain on purpose: an SSH session's default keychain is the system one, it cannot unlock `login.keychain`, and a user search list set with `security list-keychains` is ignored — so an identity in a user keychain is invisible to `codesign` over SSH and it silently ad-hoc signs instead. |
+
+`ContactsStore.allContacts()` is the one way to enumerate the address book: cached until Contacts posts a change, one of this server's own writes (`invalidateContacts()` after every `CNSaveRequest`), or 60 s. Use it rather than a fresh `CNContactFetchRequest`.
 
 Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
 

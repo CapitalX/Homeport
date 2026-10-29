@@ -44,9 +44,18 @@ final class CallDeadline {
     private let end: DispatchTime
     private var replied = false
     private var started = false
+    let isBackground: Bool
     private static let contextKey = "dev.homeport.callDeadline"
 
-    init(seconds: TimeInterval) { end = .now() + seconds }
+    init(seconds: TimeInterval, parent: CallDeadline? = nil, isBackground: Bool = false) {
+        end = min(.now() + seconds, parent?.end ?? .distantFuture)
+        self.isBackground = isBackground || parent?.isBackground == true
+    }
+
+    var remaining: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return end.uptimeNanoseconds > now ? Double(end.uptimeNanoseconds - now) / 1_000_000_000 : 0
+    }
 
     func begin() -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -71,8 +80,9 @@ final class CallDeadline {
     }
 
     func withContext(_ work: () -> Void) {
+        let previous = Self.current
         Thread.current.threadDictionary[Self.contextKey] = self
-        defer { Thread.current.threadDictionary.removeObject(forKey: Self.contextKey) }
+        defer { Thread.current.threadDictionary[Self.contextKey] = previous }
         work()
     }
 
@@ -99,42 +109,56 @@ final class CallDispatcher {
     private let deadlines = DispatchQueue(label: "dev.homeport.deadlines", attributes: .concurrent)
     let readBudget: TimeInterval
     let writeBudget: TimeInterval
+    let jobBudget: TimeInterval
 
     init(notes: NotesLane = BridgeQueue.notes, eventKit: DispatchQueue = BridgeQueue.eventKit,
-         readBudget: TimeInterval = 15, writeBudget: TimeInterval = 45) {
+         readBudget: TimeInterval = 15, writeBudget: TimeInterval = 45,
+         jobBudget: TimeInterval = Watchdog.ceiling) {
         self.notes = notes
         self.eventKit = eventKit
         self.readBudget = readBudget
         self.writeBudget = writeBudget
+        self.jobBudget = jobBudget
     }
 
     func budget(tool: String, arguments: JSONObject = [:]) -> TimeInterval {
-        Auth.requiredScope(forTool: tool, arguments: arguments) == .read ? readBudget : writeBudget
+        Auth.requiredScopes(forTool: tool, arguments: arguments) == [.read] ? readBudget : writeBudget
     }
 
     func submit(_ msg: JSONObject, work: @escaping () -> JSONObject?,
+                backgroundJob: Bool = false,
+                beforeStart: @escaping () -> Bool = { true },
                 unavailable: @escaping (_ notes: Bool, _ started: Bool) -> JSONObject,
                 completion: @escaping (JSONObject?) -> Void) {
         let tool = msg.string("method") == "tools/call" ? msg.object("params")?.string("name") : nil
         // Metadata and health checks do no application work and never queue behind it.
-        guard let tool, tool != "bridge_ping" else { completion(work()); return }
+        guard let tool else { completion(work()); return }
         let isNotes = tool.hasPrefix("notes_")
-        let seconds = budget(tool: tool, arguments: MCPServer.arguments(in: msg.object("params") ?? [:]))
-        let call = CallDeadline(seconds: seconds)
+        let parent = CallDeadline.current
+        let background = backgroundJob || parent?.isBackground == true
+        let seconds = background ? jobBudget
+            : budget(tool: tool, arguments: MCPServer.arguments(in: msg.object("params") ?? [:]))
+        let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background)
         let timeout = DispatchWorkItem {
             if let started = call.expire() { completion(unavailable(isNotes, started)) }
         }
-        deadlines.asyncAfter(deadline: .now() + seconds, execute: timeout)
-        let queue = isNotes ? workers : (tool == "voicememos_summarize" ? summaries : eventKit)
+        deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
+        // Orchestration waits on child replies without occupying a framework lane.
+        let queue = isNotes || tool.hasPrefix("bridge_") ? workers
+            : (tool == "voicememos_summarize" ? summaries : eventKit)
         queue.async {
             guard call.begin() else { return }
             call.withContext {
+                let admittedWork: () -> JSONObject? = {
+                    guard beforeStart() else { return nil }
+                    return work()
+                }
                 let reply: JSONObject?
                 if isNotes {
-                    do { reply = try self.notes.perform(work) }
+                    do { reply = try self.notes.perform(admittedWork) }
                     catch { reply = unavailable(true, false) }
                 } else {
-                    reply = work()
+                    reply = admittedWork()
                 }
                 if call.finish() {
                     timeout.cancel()

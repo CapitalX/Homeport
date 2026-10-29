@@ -128,13 +128,28 @@ enum NoteGuard {
     /// ever entering the handler, so a filter placed only after the handler
     /// would be skipped exactly when a stale blocked-folder body is served.
     static func filter(tool: String, args: JSONObject, value: Any) -> Any {
-        guard isActive else { return value }
+        filter(tool: tool, args: args, value: value, blockedFolders: blockedFolders,
+               isProtectedId: { isProtected(id: $0) }, registerId: { register(id: $0) })
+    }
+
+    /// Pure response decision, also exercised with synthetic database rows.
+    static func filter(tool: String, args: JSONObject, value: Any, blockedFolders: [String],
+                       isProtectedId: (String) -> Bool, registerId: (String) -> Void) -> Any {
+        guard !blockedFolders.isEmpty else { return value }
         guard var out = value as? JSONObject else { return value }
+        func isBlocked(folder: String?) -> Bool { folder.map(blockedFolders.contains) ?? false }
+        func protected(_ row: JSONObject) -> Bool {
+            // App fallback knows the leaf name only. A path policy cannot be
+            // verified from that, so it must withhold content rather than guess.
+            (row.string("folderPath") == nil && blockedFolders.contains { $0.contains("/") || $0.contains("\\") })
+                || isBlocked(folder: row.string("folder")) || isBlocked(folder: row.string("folderPath"))
+                || (row.string("id").map(isProtectedId) ?? false)
+        }
 
         switch tool {
         case "notes_query":
             guard let notes = out["notes"] as? [JSONObject] else { return out }
-            let kept = notes.filter { !isProtected(id: $0.string("id"), folder: $0.string("folder")) }
+            let kept = notes.filter { !protected($0) }
             let removed = notes.count - kept.count
             out["notes"] = kept
             out["count"] = kept.count
@@ -147,10 +162,9 @@ enum NoteGuard {
             }
 
         case "notes_read":
-            // The folder is only known after the AppleScript has run, so this
-            // can only ever be a post-filter -- the body has already been read
-            // into memory; what matters is that it does not leave.
-            if isProtected(id: out.string("id"), folder: out.string("folder")) {
+            // Content may already be in memory; the guard prevents it leaving
+            // the process on fresh results and idempotency replays alike.
+            if protected(out) {
                 let folder = out.string("folder") ?? "a read-blocked folder"
                 return [
                     "denied": true,
@@ -165,7 +179,7 @@ enum NoteGuard {
             guard let folders = out["folders"] as? [JSONObject] else { return out }
             out["folders"] = folders.map { f -> JSONObject in
                 var f = f
-                if isBlocked(folder: f.string("folder")) {
+                if isBlocked(folder: f.string("folder")) || isBlocked(folder: f.string("folderPath")) {
                     f["readable"] = false
                     f["note"] = "Read-blocked by policy. Writes are allowed."
                 }
@@ -175,16 +189,16 @@ enum NoteGuard {
         case "notes_create":
             // Register before the id is ever returned.
             if let created = out["created"] as? JSONObject,
-               isBlocked(folder: created.string("folder") ?? args.string("folder")),
+               (isBlocked(folder: created.string("folder") ?? args.string("folder")) || isBlocked(folder: created.string("folderPath"))),
                let id = created.string("id") {
-                register(id: id)
+                registerId(id)
             }
 
-        case "notes_append":
-            // append returns no folder, so classification is by id only. The
-            // echoed title is the leak: appending by id to a note you may never
-            // have been allowed to see would otherwise reveal its title.
-            if let note = out["note"] as? JSONObject, isProtected(id: note.string("id")) {
+        case "notes_append", "notes_move":
+            // Both the fresh folder and retained ids protect write receipts:
+            // appending by id must never reveal a blocked note's title.
+            if let note = out["note"] as? JSONObject, protected(note) {
+                if let id = note.string("id") { registerId(id) }
                 var scrubbed = note
                 scrubbed["title"] = nil
                 scrubbed["titleWithheld"] = true
@@ -197,11 +211,11 @@ enum NoteGuard {
             // summary text inline, ungated.
             let target = args.string("folder")
             if let note = out["note"] as? JSONObject,
-               isBlocked(folder: note.string("folder") ?? target),
+               (isBlocked(folder: note.string("folder") ?? target) || isBlocked(folder: note.string("folderPath"))),
                let id = note.string("id") {
-                register(id: id)
+                registerId(id)
             }
-            if isBlocked(folder: target) {
+            if isBlocked(folder: target) || (out["note"] as? JSONObject).map(protected) == true {
                 out["summary"] = nil
                 out["title"] = nil
                 out["withheld"] = "summary and title suppressed: "

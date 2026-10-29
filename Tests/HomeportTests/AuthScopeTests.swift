@@ -113,7 +113,7 @@ final class AuthScopeTests: XCTestCase {
     /// Every action a handler accepts has an explicit entry, so none falls
     /// through to the fail-closed default by accident.
     func testActionTablesCoverEveryAdvertisedAction() throws {
-        let tools = CalendarTools.all + ReminderTools.all
+        let tools = CalendarTools.all + ReminderTools.all + NotesTools.all
         for (name, actions) in Auth.actionScopes {
             let tool = try XCTUnwrap(tools.first { $0.name == name }, name)
             let action = tool.inputSchema.object("properties")?.object("action")

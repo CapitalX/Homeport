@@ -17,17 +17,34 @@ jobs:
     # SpeechTranscriber, which exist only in the macOS 26 SDK. The
     # `#available(macOS 26.0, *)` guards keep the binary running on macOS 14,
     # but they cannot make the symbols compile against an older SDK.
-    runs-on: macos-26
+    #
+    # Runs on a self-hosted macOS runner, not a hosted macOS machine: hosted macOS minutes are
+    # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the runner host's one-at-a-time
+    # Xcode queue, so the timeout includes the wait.
+    if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX"]'), github.event.pull_request.user.login)
+    runs-on: [self-hosted, macOS, homeport]
+    timeout-minutes: 120
+    # The runner persists between jobs: a read-only token, and none left behind in the workspace's .git/config.
+    permissions:
+      contents: read
+    env:
+      TEAM_AGENT: github-actions
+      SCRATCH: ${{ github.workspace }}/../homeport-scratch
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Show toolchain
         run: |
           xcodebuild -version
           swift --version
       - name: Build
-        run: swift build
+        # --build-tests: the test bundle compiles here too, so the Test step below is the tests, not a second
+        # build. The scratch path lives outside the workspace, which checkout wipes, so the build is
+        # incremental across runs on the same runner (a full build is about 80 s; a small diff seconds).
+        run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci build' --max-hold 40m -- swift build --build-tests --scratch-path "$SCRATCH"
       - name: Test
-        run: swift test
+        run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci test' --max-hold 40m -- swift test --skip-build --scratch-path "$SCRATCH"
       - name: A stock build knows nothing about anyone
         # The debug binary with no config must expose no voice-memo categories.
         # See CLAUDE.md § "Verify a stock build knows nothing".
@@ -35,7 +52,7 @@ jobs:
           got=$(printf '%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | HOMEPORT_NO_DISCLAIM=1 HOMEPORT_RAW=1 ./.build/debug/Homeport 2>/dev/null \
+            | HOMEPORT_NO_DISCLAIM=1 HOMEPORT_RAW=1 "$SCRATCH/debug/Homeport" 2>/dev/null \
             | python3 -c 'import json,sys
           for l in sys.stdin:
               if l.startswith("{"):

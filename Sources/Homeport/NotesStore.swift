@@ -1,14 +1,7 @@
 import Foundation
 
-/// Apple Notes access.
-///
-/// Unlike Calendar/Reminders/Contacts there is no EventKit-style framework for
-/// Notes, so this drives the app over Apple Events. We use `NSAppleScript`
-/// in-process rather than shelling out to `osascript` on purpose: the TCC grant
-/// then attaches to THIS binary (which the disclaim shim has already made the
-/// responsible process), keeping the server's one-identity permission story.
-/// Shelling out would attribute automation to `osascript` instead and fragment
-/// the grant across hosts.
+/// Database reads with an in-process AppleScript fallback. Writes always go
+/// through Notes.app so its sync and validation rules remain authoritative.
 enum NotesStore {
 
     private static func run(_ source: String) throws -> NSAppleEventDescriptor {
@@ -98,24 +91,51 @@ enum NotesStore {
 
     // MARK: - Reads
 
-    /// Search notes and return METADATA ONLY — never bodies.
-    ///
-    /// Bodies are the whole problem: one account can hold megabytes of HTML, and
-    /// returning it would swamp a response for no benefit. Callers get ids plus
-    /// a short snippet, then fetch the one note they want with `body(id:)`.
-    ///
-    /// Two things keep this from timing out on a large library:
-    ///
-    /// - Matching uses AppleScript's `whose` clause, which Notes evaluates
-    ///   internally, for title search AND body search. Reading `plaintext of n`
-    ///   for every note to match it here meant one Apple Event per note across
-    ///   the whole library, which blew the 45s timeout. Now `plaintext` is read
-    ///   only for notes that matched, to build their snippet. Body search stays
-    ///   opt-in via `searchBody`: Notes still has to look through every body.
-    /// - Both loops `exit repeat` once `limit` is reached. Previously the guard
-    ///   only stopped *collecting*, so iteration continued over every remaining
-    ///   note and a small `limit` was no cheaper than a large one.
+    /// Preserve the old path only when the database is unavailable. A body
+    /// decoding failure falls back for that note, never for the whole library.
     static func search(query: String?, folder: String?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
+        if let snapshot = NotesDatabase.shared.available() {
+            return try search(snapshot: snapshot, query: query, folder: folder, limit: limit,
+                              searchBody: searchBody, readBody: { try bodyUsingApp(id: $0, html: false) })
+        }
+        return try searchUsingApp(query: query, folder: folder, limit: limit, searchBody: searchBody)
+    }
+
+    static func search(snapshot: NotesDatabase.Snapshot, query: String?, folder: String?, limit: Int,
+                       searchBody: Bool, readBody: (String) throws -> JSONObject) throws -> [JSONObject] {
+        var results: [JSONObject] = []
+        for note in snapshot.notes {
+            if let folder, !folder.isEmpty, !note.folder.matches(folder) { continue }
+            let titleMatches = query.map { $0.isEmpty || note.title.contains($0) } ?? true
+            if !titleMatches && !searchBody { continue }
+            let text: String
+            var fallback: JSONObject?
+            if let decoded = note.text { text = decoded }
+            else {
+                let body = try readBody(note.id)
+                guard let plain = body.string("body"), body.string("folder") != nil, body.string("title") != nil else {
+                    throw ToolError("Notes did not return a body and its folder metadata.")
+                }
+                text = plain
+                fallback = body
+            }
+            if let query, !query.isEmpty {
+                let currentTitle = fallback?.string("title") ?? note.title
+                if !currentTitle.contains(query) && !(searchBody && text.contains(query)) { continue }
+            }
+            var metadata = note.metadata(text: text)
+            if let fallback {
+                // The app may have observed a move since the snapshot. Never
+                // attach old folder metadata to fresh content before NoteGuard.
+                for key in ["title", "folder", "modified", "folderPath", "account"] { metadata[key] = fallback[key] }
+            }
+            results.append(metadata)
+            if results.count >= limit { break }
+        }
+        return results
+    }
+
+    private static func searchUsingApp(query: String?, folder: String?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
         // PARENTHESES ARE LOad-BEARING. Written as
         // `folders whose name is "X" of acct`, AppleScript parses the `of acct`
         // as belonging to the STRING -- `name is ("X" of acct)` -- and fails
@@ -177,11 +197,13 @@ enum NotesStore {
 
     /// Just the note ids in a folder — no titles, no bodies.
     ///
-    /// `search()` reads `plaintext of n` for every note to build its snippet,
-    /// which is wasted work (and slow enough to hit the 45s timeout) when the
-    /// caller only needs identity. NoteGuard refreshes on a 60s TTL, so this
-    /// runs often and must stay cheap.
+    /// NoteGuard refreshes on a 60s TTL; it needs only folder membership.
+    /// Without a database, the fallback asks for ids in one app collection.
     static func noteIds(inFolder folder: String) throws -> [String] {
+        if let snapshot = NotesDatabase.shared.available() {
+            return snapshot.notes.filter { $0.folder.matches(folder) }.map(\.id)
+        }
+        try requireLeafPolicyForFallback(folder)
         let source = """
         tell application "Notes"
             set out to ""
@@ -210,6 +232,17 @@ enum NotesStore {
     /// `count of (plaintext of n)` returns 1 instead of the character count.
     /// Binding first is what makes both correct.
     static func body(id: String, html: Bool) throws -> JSONObject {
+        if let snapshot = NotesDatabase.shared.available() {
+            guard let note = snapshot.notes.first(where: { $0.id == id }) else {
+                throw ToolError("Note not found. Use notes_query to get a current id.")
+            }
+            if !html, let text = note.text { return note.body(text: text) }
+            return try bodyUsingApp(id: id, html: html)
+        }
+        return try bodyUsingApp(id: id, html: html)
+    }
+
+    private static func bodyUsingApp(id: String, html: Bool) throws -> JSONObject {
         let field = html ? "body" : "plaintext"
         let source = """
         tell application "Notes"
@@ -253,20 +286,22 @@ enum NotesStore {
     }
 
     static func folders() throws -> [JSONObject] {
+        if let snapshot = NotesDatabase.shared.available() { return snapshot.folderMetadata }
         let source = """
         tell application "Notes"
             set out to ""
             repeat with acct in accounts
                 repeat with f in folders of acct
-                    set out to out & (name of acct) & \(quote(separator)) & (name of f) & \(quote(separator)) & (count of notes of f) & \(quote(recordSeparator))
+                    set out to out & (name of acct) & \(quote(separator)) & (name of f) & \(quote(separator)) & \(quote(recordSeparator))
                 end repeat
             end repeat
             return out
         end tell
         """
         return try split(run(source)).compactMap { fields in
-            guard fields.count >= 3 else { return nil }
-            return ["account": fields[0], "folder": fields[1], "noteCount": Int(fields[2]) ?? 0]
+            guard fields.count >= 2 else { return nil }
+            return ["account": fields[0], "folder": fields[1], "noteCount": NSNull(),
+                    "noteCountUnavailable": true]
         }
     }
 
@@ -277,8 +312,10 @@ enum NotesStore {
     /// the `name` property alone (which Notes overwrites from the body).
     static func create(folder: String, account: String?, title: String, bodyHTML: String) throws -> JSONObject {
         let html = "<h1>\(title)</h1>" + bodyHTML
-        let target = account.map { "folder \(quote(folder)) of account \(quote($0))" }
-            ?? "folder \(quote(folder))"
+        let resolved = try NotesDatabase.shared.available()?.resolveFolder(folder, account: account)
+        let target = resolved.map { "folder id \(quote($0.id))" }
+            ?? (account.map { "folder \(quote(folder)) of account \(quote($0))" } ?? "folder \(quote(folder))")
+        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
 
         // Report the account the note actually landed in. With both an iCloud
         // and a local "On My Mac" account, a folder-name collision could silently file notes somewhere that never
@@ -288,8 +325,7 @@ enum NotesStore {
         tell application "Notes"
             set theFolder to \(target)
             set newNote to make new note at theFolder with properties {body:\(quote(html))}
-            set acct to container of theFolder
-            set acctName to name of acct
+            \(resolved.map { "set acctName to \(quote($0.account.name))" } ?? "set acct to container of theFolder\nset acctName to name of acct")
             set noteId to id of newNote
             set noteName to name of newNote
             return noteId & \(quote(separator)) & noteName & \(quote(separator)) & acctName
@@ -299,7 +335,8 @@ enum NotesStore {
         guard fields.count >= 2 else {
             throw ToolError("Notes did not return the created note. Check that folder \"\(folder)\" exists.")
         }
-        var created: JSONObject = ["id": fields[0], "title": fields[1], "folder": folder]
+        var created: JSONObject = ["id": fields[0], "title": fields[1], "folder": resolved?.name ?? folder]
+        if let resolved { created["folderPath"] = resolved.path }
         if fields.count >= 3 {
             created["account"] = fields[2]
             created["syncsToOtherDevices"] = fields[2] == "iCloud"
@@ -309,10 +346,17 @@ enum NotesStore {
 
     /// Appends HTML to an existing note, found by id or by exact title.
     static func append(noteId: String?, title: String?, folder: String?, account: String?, html: String) throws -> JSONObject {
+        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        let snapshot = NotesDatabase.shared.available()
         let locator: String
         if let noteId, !noteId.isEmpty {
             locator = "set theNote to note id \(quote(noteId))"
+        } else if let title, !title.isEmpty, let snapshot {
+            let note = try appendTarget(snapshot: snapshot, title: title, folder: folder, account: account,
+                blockedFolders: NoteGuard.blockedFolders, isProtected: { NoteGuard.isProtected(id: $0) })
+            locator = "set theNote to note id \(quote(note.id))"
         } else if let title, !title.isEmpty {
+            try NoteGuard.blockedFolders.forEach(requireLeafPolicyForFallback)
             if let folder, !folder.isEmpty {
                 // Naming a read-blocked folder AND a title would let a caller
                 // probe which titles exist in it -- a read capability wearing a
@@ -328,7 +372,7 @@ enum NotesStore {
                     ?? "folder \(quote(folder))"
                 locator = """
                 set matches to (every note of \(target) whose name is \(quote(title)))
-                    if (count of matches) is 0 then error "no note titled \(title)"
+                    if (count of matches) is 0 then error "No matching note."
                     set theNote to item 1 of matches
                 """
             } else {
@@ -354,7 +398,7 @@ enum NotesStore {
                     end repeat
                     if theNote is not missing value then exit repeat
                 end repeat
-                if theNote is missing value then error "no note titled \(title)"
+                if theNote is missing value then error "No matching note."
                 """
             }
         } else {
@@ -365,13 +409,113 @@ enum NotesStore {
         tell application "Notes"
             \(locator)
             set body of theNote to (body of theNote) & \(quote(html))
-            return (id of theNote) & \(quote(separator)) & (name of theNote)
+            set f to container of theNote
+            return (id of theNote) & \(quote(separator)) & (name of theNote) & \(quote(separator)) & (name of f)
         end tell
         """
         let fields = try split(run(source)).first ?? []
         guard fields.count >= 2 else {
             throw ToolError("Could not find the note to append to.")
         }
-        return ["id": fields[0], "title": fields[1], "appended": true]
+        var result: JSONObject = ["id": fields[0], "title": fields[1], "appended": true]
+        if fields.count >= 3 { result["folder"] = fields[2] }
+        return result
     }
+
+    static func appendTarget(snapshot: NotesDatabase.Snapshot, title: String, folder: String?, account: String?,
+                             blockedFolders: [String], isProtected: (String) -> Bool) throws -> NotesDatabase.Note {
+        let target = try folder.flatMap { $0.isEmpty ? nil : try snapshot.resolveFolder($0, account: account) }
+        if let target, blockedFolders.contains(target.name) || blockedFolders.contains(target.path) {
+            throw ToolError("Appending by title is unavailable in a read-blocked folder. Use noteId or notes_create.")
+        }
+        let matches = snapshot.notes.filter {
+            $0.title == title && (target == nil || $0.folder.id == target?.id)
+                && (account == nil || $0.folder.account.name == account)
+                && !blockedFolders.contains($0.folder.name) && !blockedFolders.contains($0.folder.path)
+                && !isProtected($0.id)
+        }
+        guard matches.count == 1, let note = matches.first else {
+            throw ToolError("No unique readable note matches that title. Use noteId from notes_query.")
+        }
+        return note
+    }
+
+    /// A move is Notes' move command, never copy-then-delete.
+    static func move(noteId: String, folder: String, account: String?) throws -> JSONObject {
+        let snapshot = NotesDatabase.shared.available()
+        guard snapshot != nil || !NoteGuard.isActive else {
+            throw ToolError("Cannot safely move notes while read-blocked folder policy cannot be resolved.")
+        }
+        let destination = try snapshot?.resolveFolder(folder, account: account)
+        let target = destination.map { "folder id \(quote($0.id))" }
+            ?? (account.map { "folder \(quote(folder)) of account \(quote($0))" } ?? "folder \(quote(folder))")
+        if let snapshot, !snapshot.notes.contains(where: { $0.id == noteId }) {
+            throw ToolError("Note not found. Use notes_query to get a current id.")
+        }
+        // Remember source protection before changing its folder, including on a
+        // timeout where the move may already have succeeded.
+        let sourceFolder = snapshot?.notes.first(where: { $0.id == noteId })?.folder
+        if NoteGuard.isProtected(id: noteId) || NoteGuard.isBlocked(folder: sourceFolder?.name)
+            || NoteGuard.isBlocked(folder: sourceFolder?.path) || NoteGuard.isBlocked(folder: destination?.name ?? folder)
+            || NoteGuard.isBlocked(folder: destination?.path) {
+            NoteGuard.register(id: noteId)
+        }
+        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        _ = try run("tell application \"Notes\" to move note id \(quote(noteId)) to \(target)")
+        var result: JSONObject = ["id": noteId, "folder": destination?.name ?? folder, "moved": true]
+        if let destination { result["folderPath"] = destination.path }
+        return result
+    }
+
+    /// Create or rename only. Notes does not safely script folder moves/deletes.
+    static func folder(action: String, name: String, folder: String?, parent: String?, account: String?) throws -> JSONObject {
+        guard action == "create" || action == "rename" else {
+            throw ToolError("Folders may only be created or renamed; moving/deleting folders is not supported.")
+        }
+        let snapshot = NotesDatabase.shared.available()
+        let source: String
+        if action == "rename" {
+            guard let folder else { throw ToolError("Renaming requires folder (id, name or path).") }
+            let resolved = try snapshot?.resolveFolder(folder, account: account)
+            // Renaming a blocked folder would remove its name-based guard for
+            // later notes. Require the operator to change policy deliberately.
+            try validateFolderRename(resolved: resolved, requested: folder, blockedFolders: NoteGuard.blockedFolders)
+            let target = resolved.map { "folder id \(quote($0.id))" }
+                ?? (account.map { "folder \(quote(folder)) of account \(quote($0))" } ?? "folder \(quote(folder))")
+            source = "set f to \(target)\nset name of f to \(quote(name))\nreturn id of f"
+        } else {
+            let target: String
+            if let parent {
+                let resolved = try snapshot?.resolveFolder(parent, account: account)
+                target = resolved.map { "folder id \(quote($0.id))" }
+                    ?? (account.map { "folder \(quote(parent)) of account \(quote($0))" } ?? "folder \(quote(parent))")
+            } else if let snapshot {
+                target = "account id \(quote(try snapshot.resolveAccount(account).id))"
+            } else if let account {
+                target = "account \(quote(account))"
+            } else {
+                target = "default account"
+            }
+            source = "set f to make new folder at \(target) with properties {name:\(quote(name))}\nreturn id of f"
+        }
+        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        let id = try run("tell application \"Notes\"\n\(source)\nend tell").stringValue ?? ""
+        guard !id.isEmpty else { throw ToolError("Notes did not return the folder id.") }
+        return ["id": id, "folder": name, "action": action]
+    }
+
+    static func requireLeafPolicyForFallback(_ folder: String) throws {
+        guard !folder.contains("/") && !folder.contains("\\") else {
+            throw ToolError("Cannot resolve a read-blocked folder path without the Notes database.")
+        }
+    }
+
+    static func validateFolderRename(resolved: NotesDatabase.Folder?, requested: String, blockedFolders: [String]) throws {
+        guard !blockedFolders.isEmpty else { return }
+        guard let resolved else { throw ToolError("Cannot safely rename folders while Notes policy cannot be resolved.") }
+        guard !blockedFolders.contains(where: {
+            $0 == requested || $0 == resolved.name || $0 == resolved.path || $0.hasPrefix(resolved.path + "/")
+        }) else { throw ToolError("Renaming a read-blocked folder or its parent is not supported.") }
+    }
+
 }

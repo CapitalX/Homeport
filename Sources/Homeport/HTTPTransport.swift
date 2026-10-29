@@ -63,13 +63,14 @@ final class HTTPTransport {
 
     func run() -> Never {
         start()
-        // Warm on the Notes lane; a cold app never holds EventKit or the listener.
-        BridgeQueue.background.async {
-            try? BridgeQueue.notes.perform {
-                try NotesStore.ping()
-                NoteGuard.warm()
-            }
-        }
+        // A broken policy used to surface on the first request, as a 403 with
+        // the reason in the log. Load it now so the log says so at boot.
+        _ = Auth.policy()
+        // Notes, EventKit and Contacts before anyone asks for them, and again
+        // every ten minutes; a call stuck past every deadline ends the process
+        // so launchd restarts it. See `KeepWarm` and `Watchdog`.
+        KeepWarm.start()
+        Watchdog.start()
 
         dispatchMain()
     }

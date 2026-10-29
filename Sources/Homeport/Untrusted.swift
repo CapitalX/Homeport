@@ -87,6 +87,8 @@ enum Untrusted {
         "notes_folders": .untrusted,
         "notes_create": .untrusted,
         "notes_append": .untrusted,
+        "notes_move": .untrusted,
+        "notes_folder": .untrusted,
 
         // Synced/company directories and vCard imports are not owner-authored;
         // custom field labels are free text. (Contact `notes` is never fetched.)
@@ -117,7 +119,13 @@ enum Untrusted {
         // shortcut's output is whatever it decided to print.
         "shortcuts_fetch": .untrusted,
         "shortcuts_list": .untrusted,
-        "shortcuts_run": .untrusted
+        "shortcuts_run": .untrusted,
+
+        // Both carry the results of whatever they ran, verbatim. Each nested
+        // result was fenced on its own way out; the outer fence is the one that
+        // holds (inner markers are broken like any other forged ones).
+        "bridge_batch": .untrusted,
+        "bridge_job": .untrusted
     ]
 
     /// Fail closed: anything not in the table is treated as untrusted.

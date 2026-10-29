@@ -124,7 +124,7 @@ bridge.
 
 ## 🛠️ Available Tools
 
-**39 tools** (`bridge_ping` reports the live count as `toolCount`). Every one is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored.
+**41 tools** (`bridge_ping` reports the live count as `toolCount`). Every one is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored.
 
 ### Calendar
 | Tool | Description |
@@ -169,6 +169,43 @@ bridge.
 | `notes_read` | Read one note's full body, plain text or HTML |
 | `notes_create` | Create a note in an existing folder, HTML body |
 | `notes_append` | Append HTML to an existing note |
+| `notes_move` | Move a note by id to an existing folder, without copying or deleting |
+| `notes_folder` | Create or rename a folder; folder moves/deletes are refused |
+
+Notes reads use a private, read-only copy of `NoteStore.sqlite` and its WAL/SHM files.
+The copy is refreshed when file timestamps or sizes change; unchanged reads reuse the
+mapped snapshot. Full Disk Access is required. Unknown schemas or unreadable files
+fall back to in-process AppleScript, with one diagnostic per process. Deleted, trashed,
+hidden and unfiled share-only records are excluded from database results.
+
+`notes_folders` includes `id` and `folderPath` when the database is available. Use either
+for nested folders or duplicate names, and `account` to disambiguate. Paths escape
+literal `/` and `\` in names with `\`. Database note counts are direct folder counts;
+in app fallback `noteCount` is null and `noteCountUnavailable` is true. The app is never
+asked to count notes. Database `modified` dates are UTC ISO 8601; app fallback retains
+the app's localized dates. These additions are reflected in payload version 5.
+
+Plain text comes from the gzip/protobuf body. Undecodable, locked or embedded-object
+bodies fall back to a targeted app read for that note. `html:true` always uses the app
+to preserve original markup. Read-blocked folders still apply to results, write
+receipts, errors and idempotency replays; a path-based policy fails closed when only
+an app fallback's leaf folder name is available.
+
+With the database available, writes resolve destinations from the snapshot and submit one targeted AppleScript
+transaction by id, without enumerating accounts or folders. Append still reads the
+current body from the app before setting it, preserving edits since the snapshot.
+Writes are never retried automatically. After a write, unchanged database files cause
+app fallback for up to five seconds while Notes flushes its changes. Title-based
+append requires a unique readable match; use `noteId` to disambiguate. Folder rename
+cannot change a blocked folder or the parent of a blocked path. With an active read-block
+policy, moves and renames require the database; title-based app fallback is refused
+when the policy names a path.
+
+The database layout is undocumented. The mapper follows the entity/relationship
+layout described by [Apple Cloud Notes Parser](https://github.com/threeplanetssoftware/apple_cloud_notes_parser),
+the [Core Data id mapping](https://github.com/sballin/alfred-search-notes-app/blob/master/search_notes/main.go),
+and the parser's [body wire format](https://github.com/threeplanetssoftware/apple_cloud_notes_parser/blob/master/proto/notestore.proto).
+No parser runtime or external dependency is added; SQLite and zlib run inside Homeport.
 
 ### Messages
 | Tool | Description |
@@ -195,7 +232,34 @@ bridge.
 ### Diagnostics
 | Tool | Description |
 |---|---|
-| `bridge_ping` | Health check — version, tool count, live permission status |
+| `bridge_ping` | Health check — version, tool count, live permission status, what the bridge is busy with |
+
+### Batches and background jobs
+| Tool | Description |
+|---|---|
+| `bridge_batch` | Run up to 25 tool calls in one request, in order; per-call results |
+| `bridge_job` | Start a tool in the background; poll `status`, read `result`, `list`, `cancel` |
+
+A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
+`idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
+of the tool it runs, so a read-only node can batch reads and nothing else. Each nested call uses its domain's lane;
+Notes jobs cannot block Calendar or job status checks. Batches run in order and share a 15-second read or 45-second
+write deadline; a batch with any mutating call gets the write budget. Job work has a separate 20-minute budget, including lane queue time, shared with its batch children; this lets
+long model and shortcut work finish while the start/status requests still obey the normal transport deadlines.
+Jobs can be cancelled before admission.
+Jobs belong to their caller, live in memory only, and are kept for an hour after finishing. A timed-out job retains
+the timeout result; running writes may still complete, so check the result and reuse the nested call's
+`idempotencyKey` when retrying. Late successful writes remain available through that key.
+
+```json
+{"name": "bridge_batch", "arguments": {"calls": [
+  {"tool": "reminders_create", "arguments": {"title": "Book flights", "list": "Travel", "idempotencyKey": "k1"}},
+  {"tool": "notes_append", "arguments": {"title": "Trip", "html": "<p>Flights: booking</p>"}}
+], "stopOnError": true}}
+
+{"name": "bridge_job", "arguments": {"action": "start", "tool": "voicememos_summarize", "arguments": {"id": "…"}}}
+{"name": "bridge_job", "arguments": {"action": "result", "jobId": "…"}}
+```
 
 **Prompts:** `daily-agenda`, `weekly-planning`, `capture-reminder`, `inbox-triage`.
 
@@ -403,9 +467,11 @@ codesign -d --entitlements - bin/Homeport.app
 
 **One capability works, a new one silently fails.** An existing grant short-circuits the request and masks a missing entitlement on a *different* capability. Check each independently with `bridge_ping`.
 
-**Notes is busy after a restart.** The first Apple Event has to launch Notes.app. HTTP starts that launch in the background; `bridge_ping` with `warm:true` also requests a background warm-up. Other tools keep answering. `bridge_ping.notesLane` reports `state` (`idle` or `busy`), `busySince` (ISO timestamp or null), and `lastCallMs` (last completed lane reservation, or null before the first one).
+**Notes is busy after a restart.** The first Apple Event has to launch Notes.app. HTTP warms Notes and EventKit/Contacts independently at startup and every ten minutes; `bridge_ping` with `warm:true` requests the same background pass and reports its progress as `warm`. Other tools keep answering. `bridge_ping.notesLane` reports `state` (`idle` or `busy`), `busySince` (ISO timestamp or null), and `lastCallMs` (last completed lane reservation, or null before the first one).
 
-**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. Notes returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event requires operator attention, but cannot hold up the other domains.
+**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. Notes returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event keeps its lane busy until the HTTP watchdog restarts the process, but cannot hold up the other domains.
+
+**Every call times out, but the Mac is up.** Ask `bridge_ping`: it answers even while another call has the bridge busy, and `load.inFlight` names the oldest outstanding call (including warm-up) and how long it has run, even after its reply times out. A call stuck past 20 minutes — longer than any tool is allowed — ends the process on purpose (`watchdog-exit` in the audit log) and launchd restarts it within seconds; a shorter stall is logged after a minute in `homeport.err.log`.
 
 **`Not sent. Recipient is not enrolled.`** Working as designed — add the handle to `allowedRecipients` in `policy.json` and restart.
 
@@ -425,7 +491,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Environment:** `HOMEPORT_HTTP_SOCKET` (selects the HTTP transport on that Unix socket; `HOMEPORT_PEER_UIDS` lists the uids it serves, default `0` for tailscaled), `HOMEPORT_HTTP_PORT` + `HOMEPORT_ALLOW_INSECURE_TCP=1` (loopback TCP instead; any local user can forge identity there), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope, for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (route reminders as they land; off by default).
 
-**Tests:** `swift test` covers the classifier and categories, trust table, handle normalization, audit redaction, bulk and organizer logic, scheduler interval arithmetic and policy, Shortcuts path and host confinement, and tailnet identity resolution. No TCC grant needed; a few tests use temporary files.
+**Tests:** `swift test` covers the classifier and categories, trust table, handle normalization, audit redaction, bulk and organizer logic, batches and jobs, scheduler interval arithmetic and policy, Shortcuts path and host confinement, and tailnet identity resolution. No TCC grant needed; a few tests use temporary files. The suite itself runs in a few seconds; most of `swift test`'s wall time is compiling, so CI builds the tests in its build step and keeps that build incremental between runs.
 
 ---
 
