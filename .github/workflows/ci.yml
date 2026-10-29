@@ -17,17 +17,30 @@ jobs:
     # SpeechTranscriber, which exist only in the macOS 26 SDK. The
     # `#available(macOS 26.0, *)` guards keep the binary running on macOS 14,
     # but they cannot make the symbols compile against an older SDK.
-    runs-on: macos-26
+    #
+    # Runs on the Mac mini's own runner (the agents account), not a hosted macOS machine: hosted macOS minutes are
+    # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the mini's one-at-a-time
+    # Xcode queue, so the timeout includes the wait.
+    if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX"]'), github.event.pull_request.user.login)
+    runs-on: [self-hosted, macOS, homeport]
+    timeout-minutes: 120
+    # The runner persists between jobs: a read-only token, and none left behind in the workspace's .git/config.
+    permissions:
+      contents: read
+    env:
+      TEAM_AGENT: github-actions
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Show toolchain
         run: |
           xcodebuild -version
           swift --version
       - name: Build
-        run: swift build
+        run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci build' --max-hold 40m -- swift build
       - name: Test
-        run: swift test
+        run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci test' --max-hold 40m -- swift test
       - name: A stock build knows nothing about anyone
         # The debug binary with no config must expose no voice-memo categories.
         # See CLAUDE.md § "Verify a stock build knows nothing".
