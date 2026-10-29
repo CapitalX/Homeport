@@ -15,9 +15,14 @@ permissions:
 
 jobs:
   shellcheck:
-    runs-on: ubuntu-latest
+    # Runs on the Mac mini's own runner (the agents account), like CI: hosted runners cost Actions minutes, and a
+    # billing block left this check unable to start at all. Only the repo's two writers start it there.
+    if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX"]'), github.event.pull_request.user.login)
+    runs-on: [self-hosted, macOS, homeport]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: shellcheck
         run: |
           shellcheck --version
