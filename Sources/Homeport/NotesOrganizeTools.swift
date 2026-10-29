@@ -84,11 +84,8 @@ enum NotesOrganizeTools {
                 }
                 for (i, raw) in moves.enumerated() {
                     guard let entry = raw as? JSONObject else { throw ToolError("moves[\(i)] is not an object.") }
-                    let unknown = Set(entry.keys).subtracting(moveEntryKeys)
-                    if !unknown.isEmpty {
-                        throw ToolError("moves[\(i)] has unknown keys \(unknown.sorted()); accepted: \(moveEntryKeys.sorted()).")
-                    }
-                    try validateMoveEntry(entry)
+                    do { try validateMoveEntry(entry) }
+                    catch let error as ToolError { throw ToolError("moves[\(i)]: \(error.message)") }
                     entries.append(entry)
                 }
             } else {

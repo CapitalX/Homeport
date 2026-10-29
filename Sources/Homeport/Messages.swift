@@ -107,7 +107,7 @@ enum MessagesStore {
         sqlite3_busy_timeout(db, 2000)
         // Opening is lazy: make sure the schema is actually readable here.
         guard sqlite3_exec(db, "SELECT 1 FROM message LIMIT 1", nil, nil, nil) == SQLITE_OK else {
-            Log.warn("messages: in-place read-only open failed (\(String(cString: sqlite3_errmsg(db)))); copying")
+            Log.warn("messages: in-place read-only open failed (code=\(sqlite3_errcode(db))); copying")
             sqlite3_close(db)
             return nil
         }

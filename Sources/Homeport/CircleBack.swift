@@ -80,7 +80,7 @@ enum CircleBack {
 
     // MARK: - Model
 
-    static func needsReply(_ thread: MessagesStore.DirectThread, contactName: String) throws -> Bool {
+    static func needsReply(_ thread: MessagesStore.DirectThread) throws -> Bool {
         let f = DateFormatter(); f.dateFormat = "EEE d MMM HH:mm"; f.locale = Locale(identifier: "en_US_POSIX")
         let transcript = thread.messages.reversed().map { m in
             let who = m.fromMe ? "ME" : "THEM"
@@ -207,7 +207,7 @@ enum CircleBack {
             }
 
             out.considered += 1
-            let verdict = try needsReply(thread, contactName: name)   // LLM_UNAVAILABLE propagates
+            let verdict = try needsReply(thread)   // LLM_UNAVAILABLE propagates
             var reminderId = entry?.reminderId
             if verdict {
                 out.flagged.append(name)

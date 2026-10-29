@@ -226,7 +226,7 @@ final class MCPServer {
             case .miss:
                 break
             case .hit(let cached):
-                Log.info("idempotency: replaying \(name) for key \(idempotencyKey.prefix(12))…")
+                Log.info("idempotency: replaying cached result")
                 respondTool(id, tool: name, args: args, caller: caller, started: started,
                             outcome: .replayed(cached), send)
                 return
@@ -525,7 +525,7 @@ final class MCPServer {
     /// field. Instead, surface an explicit JSON-RPC parse error, correlating it
     /// to the request id when we can still recover it from the raw text.
     private func emitParseError(_ raw: String, respondWith send: Responder) {
-        Log.warn("JSON parse error; raw line (truncated): \(raw.prefix(200))")
+        Log.warn("JSON parse error; request content withheld")
         respondError(recoverId(raw), code: -32700, message:
             "Parse error: message was not valid JSON. A likely cause is an argument value " +
             "containing an unescaped control character or double-quote that truncated the JSON. " +

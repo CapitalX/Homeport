@@ -242,7 +242,23 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertThrowsError(try tool.handler(["action": "rename", "folder": "Ideas", "parent": "Drafts", "name": "New"]))
     }
 
-    func testFallbackMetadataCannotHideMoveIntoBlockedFolder() throws {
+    func testTitleOnlySearchWithCorruptPrivateBodyDoesNotReadBodyOrExposeSnippet() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 12, title: "Private title", corrupt: true)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        XCTAssertEqual(snapshot.notes[0].folder.name, "Private")
+        let result = try NotesStore.search(snapshot: snapshot, query: nil, folder: nil, limit: 25,
+            searchBody: false, readBody: { _ in
+                XCTFail("Title-only searches must not read a corrupt private body")
+                return [:]
+            })
+        let filtered = NoteGuard.filter(tool: "notes_query", args: [:], value: ["notes": result],
+            blockedFolders: ["Private"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+        XCTAssertEqual(filtered.int("count"), 0)
+        XCTAssertEqual(filtered.int("suppressed"), 1)
+    }
+
+    func testBodySearchFallbackMetadataCannotHideMoveIntoBlockedFolder() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 10, corrupt: true)
         let snapshot = try NotesDatabase(source: fixture.url).snapshot()
@@ -367,9 +383,11 @@ final class NotesDatabaseTests: XCTestCase {
                 + self.id(101) + NotesStore.separator + "error" + NotesStore.recordSeparator)
         }
         XCTAssertEqual(scripts.count, 1)
-        XCTAssertTrue(scripts[0].contains("move note id nidv to folder id"))
-        for read in ["name of", "container of", "notes of", "accounts", "body of"] {
-            XCTAssertFalse(scripts[0].contains(read), "Fast move must not read app metadata: \(read)")
+        XCTAssertTrue(scripts[0].contains("move n to dest"))
+        XCTAssertTrue(scripts[0].contains("folderIsOffLimits(container of n, blocked)"))
+        XCTAssertTrue(scripts[0].contains("folderIsOffLimits(dest, blocked)"))
+        for read in ["name of n", "notes of", "accounts", "body of"] {
+            XCTAssertFalse(scripts[0].contains(read), "Move must only read live folder ancestry: \(read)")
         }
         XCTAssertEqual(result.moved.first?.string("id"), id(100))
         XCTAssertEqual(result.moved.first?.string("from"), "Ideas")
@@ -486,8 +504,9 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNil(store.available())
         XCTAssertEqual(logs.count, 1)
         XCTAssertTrue(logs[0].contains("Accounts discovery failed"))
-        XCTAssertTrue(logs[0].contains("Accounts/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/NoteStore.sqlite"))
-        XCTAssertTrue(logs[0].contains("filesystem domain="))
+        XCTAssertFalse(logs[0].contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
+        XCTAssertFalse(logs[0].contains(fixture.directory.path))
+        XCTAssertTrue(logs[0].contains("filesystem code="))
     }
 
 
@@ -535,11 +554,12 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNil(store.available())
         XCTAssertEqual(logs.count, 1)
         let log = try XCTUnwrap(logs.first)
-        for expected in [fixture.url.path, "exists=true", "readable=true", "schema missing:",
+        for expected in ["exists=true", "readable=true", "schema missing:",
                          "ZMARKEDFORDELETION", "table ZICNOTEDATA", "ZICNOTEDATA.ZDATA"] {
             XCTAssertTrue(log.contains(expected), log)
         }
         XCTAssertFalse(log.contains("SECRET"))
+        XCTAssertFalse(log.contains(fixture.directory.path))
     }
 
 
@@ -549,11 +569,11 @@ final class NotesDatabaseTests: XCTestCase {
         var logs: [String] = []
         let store = NotesDatabase(source: missing, log: { logs.append($0) })
         XCTAssertNil(store.available())
-        XCTAssertTrue(logs[0].contains(missing.path))
+        XCTAssertFalse(logs[0].contains(missing.path))
         XCTAssertTrue(logs[0].contains("exists=false readable=false"))
-        XCTAssertTrue(logs[0].contains("filesystem domain="))
+        XCTAssertTrue(logs[0].contains("filesystem code="))
         XCTAssertThrowsError(try NotesDatabase.readCopy(missing)) { error in
-            XCTAssertTrue(String(describing: error).contains("sqlite3 open code=14 message="))
+            XCTAssertTrue(String(describing: error).contains("sqlite3 open code=14"))
         }
         let invalid = fixture.directory.appendingPathComponent("invalid.sqlite")
         try Data("not a database".utf8).write(to: invalid)
@@ -561,7 +581,7 @@ final class NotesDatabaseTests: XCTestCase {
         let corrupt = NotesDatabase(source: invalid, log: { logs.append($0) })
         XCTAssertNil(corrupt.available())
         XCTAssertTrue(logs[0].contains("sqlite3 prepare code=26"), logs[0])
-        XCTAssertTrue(logs[0].contains("message=file is not a database"), logs[0])
+        XCTAssertFalse(logs[0].contains("message="), logs[0])
     }
 
 
@@ -577,7 +597,7 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertTrue(logs[0].contains("body-decode fallback"))
         XCTAssertTrue(logs[0].contains("gzip or zlib"))
         XCTAssertTrue(logs[0].contains("embedded object"))
-        XCTAssertTrue(logs[0].contains(fixture.url.path))
+        XCTAssertFalse(logs[0].contains(fixture.url.path))
         XCTAssertFalse(logs[0].contains("SECRET"))
         let attachment = try XCTUnwrap(store.available()?.notes.first { $0.id == id(101) })
         XCTAssertNil(attachment.text, "Reads keep using Notes.app for bodies with embedded objects")

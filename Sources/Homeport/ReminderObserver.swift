@@ -118,7 +118,7 @@ final class ReminderObserver {
         poll.setEventHandler { [weak self] in self?.pollPass() }
         poll.resume()
         pollTimer = poll
-        Log.info("auto-route: watching \(captureList) "
+        Log.info("auto-route: watching capture list "
             + "(debounce \(Int(debounceSeconds))s, \(Router.votes) votes must agree)")
         // Catch up once at startup. EKEventStoreChanged only fires on CHANGES,
         // so anything captured while the daemon was down -- or before the
@@ -197,7 +197,7 @@ final class ReminderObserver {
             guard let source = ek.reminderList(id: nil, name: captureList) else { return }
             let all: [EKReminder]
             do { all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil)) } catch {
-                Log.warn("auto-route: \(error)"); return
+                Log.warn("auto-route: reminder fetch failed"); return
             }
             let inCapture = all.filter { $0.calendar?.calendarIdentifier == source.calendarIdentifier }
             lock.lock(); lastCaptureSignature = Self.captureSignature(inCapture); lock.unlock()
@@ -211,7 +211,7 @@ final class ReminderObserver {
                 r.priority = 0
                 try? ek.store.save(r, commit: true)
                 state.claims[d.id]?.markedLowPriority = false
-                Log.info("auto-route: cleared the unsure marker on \"\((r.title ?? "").prefix(40))\"")
+                Log.info("auto-route: cleared unsure marker")
             }
             try? state.save()
 
@@ -239,11 +239,11 @@ final class ReminderObserver {
         if LocalLLM.backend == .http {
             let reach = LocalLLM.probe()
             guard reach.ok else {
-                enterOutage("model server unavailable (\(reach.detail))")
+                enterOutage()
                 return
             }
         }
-        Log.info("auto-route: \(candidates.count) new item(s) in \(captureList)")
+        Log.info("auto-route: \(candidates.count) new item(s)")
 
         for candidate in candidates {
             // Model call: slow, framework-free, off the EventKit queue.
@@ -256,20 +256,16 @@ final class ReminderObserver {
                 if LocalLLM.isUnavailable(error) {
                     // The rest of the batch would fail the same way; they are
                     // still in the inbox for the pass after recovery.
-                    enterOutage((error as? ToolError)?.message ?? "\(error)")
+                    enterOutage()
                     return
                 }
-                let reason = (error as? ToolError)?.message ?? error.localizedDescription
-                Log.warn("auto-route: could not classify \"\(candidate.title.prefix(40))\": "
-                    + "\(reason.prefix(200)) -- retrying in \(Int(failureRetryAfter / 60)) min")
+                Log.warn("auto-route: classification failed; retrying in \(Int(failureRetryAfter / 60)) min")
                 markFailed(candidate.id, title: candidate.title)
                 continue
             }
             leaveOutage()
             guard vote.unanimous else {
-                let spread = vote.tally.sorted { $0.value > $1.value }
-                    .map { "\($0.key) x\($0.value)" }.joined(separator: ", ")
-                Log.info("auto-route: held \"\(candidate.title.prefix(40))\" (\(spread))")
+                Log.info("auto-route: held item; votes disagreed")
                 // Remember the question we could not answer. When the user
                 // files it themselves, that becomes the answer.
                 BridgeQueue.eventKit.sync {
@@ -320,14 +316,13 @@ final class ReminderObserver {
                     self.remember(candidate.id)
                     AuditLog.record(tool: "reminders_route", caller: nil, transport: "observer",
                                     outcome: "ok", ms: 0,
-                                    detail: ["auto": true, "to": vote.winner,
+                                    detail: ["auto": true,
                                              "votes": "\(vote.agreed)/\(vote.total)",
                                              "dueSet": written.dueSetTo != nil,
                                              "prioritySet": written.prioritySetTo != nil])
-                    Log.info("auto-route: \(candidate.title.prefix(40)) → \(vote.winner) "
-                        + "(\(vote.agreed)/\(vote.total))")
+                    Log.info("auto-route: routed item (\(vote.agreed)/\(vote.total))")
                 } catch {
-                    Log.warn("auto-route: save failed: \(error.localizedDescription)")
+                    Log.warn("auto-route: save failed")
                 }
             }
         }
@@ -341,7 +336,7 @@ final class ReminderObserver {
         return now < until
     }
 
-    func enterOutage(_ reason: String, now: Date = Date()) {
+    func enterOutage(now: Date = Date()) {
         lock.lock()
         lastCaptureSignature = nil
         let first = outageDelay == 0
@@ -352,7 +347,7 @@ final class ReminderObserver {
         // One line when it starts, then only when the wait grows -- a steady
         // outage at the cap stays quiet.
         if first || delay < Int(outageDelayCap) {
-            Log.warn("auto-route: \(reason.prefix(200)); backing off \(delay)s")
+            Log.warn("auto-route: model unavailable; backing off \(delay)s")
         }
     }
 

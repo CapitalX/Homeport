@@ -88,6 +88,18 @@ enum LocalLLM {
 
     static var model: String { resolve("MODEL", file: \.model, default: defaultModel).value }
 
+    /// Status exposes only the origin; credentials can occur anywhere else in a URL.
+    static func endpointOrigin(_ endpoint: String) -> String? {
+        guard let source = URLComponents(string: endpoint),
+              let scheme = source.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = source.host, !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = source.port
+        return origin.string
+    }
+
     /// `/v1/chat/completions` -> `/v1/models`, for the reachability probe.
     static func modelsURL(for endpoint: String) -> URL? {
         guard var c = URLComponents(string: endpoint) else { return nil }
@@ -262,15 +274,16 @@ enum LocalLLM {
         let cached = probeCache
         probeLock.unlock()
         let reachable: Any = backend == .apple ? true : (cached.map { $0.ok } as Any? ?? NSNull())
-        let detail = backend == .apple ? "not used" : (cached?.detail ?? "not probed (health checks never wait on the model)")
+        let detail = backend == .apple ? "not used" : (cached.map { $0.ok ? "reachable" : "unavailable" }
+            ?? "not probed (health checks never wait on the model)")
         return [
             "backend": backend.rawValue,
             "onDevice": OnDeviceLLM.availability,
-            "httpEndpoint": endpointString,
+            "httpEndpoint": endpointOrigin(endpointString) ?? "invalid",
             "httpModel": model,
             "httpReachable": reachable,
             "httpDetail": detail,
-            "configFile": FileManager.default.fileExists(atPath: configPath) ? configPath : "none",
+            "configFile": FileManager.default.fileExists(atPath: configPath) ? "configured" : "none",
             "source": [
                 "backend": resolve("BACKEND", file: \.backend, default: "http").source,
                 "url": resolve("URL", file: \.url, default: defaultURL).source,

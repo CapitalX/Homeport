@@ -68,4 +68,58 @@ final class ProtectedNotesCacheTests: XCTestCase {
         XCTAssertTrue(cache.isProtected(id: "old-id", blocked: ["New"]))
         XCTAssertTrue(cache.isProtected(id: "new-id", blocked: ["New"]))
     }
+    func testExpiryDeniesWhileRefreshingAndRetainsMovedIDs() {
+        let clock = TestClock()
+        let secondLoad = expectation(description: "expired cache reload")
+        let release = DispatchSemaphore(value: 0)
+        let cache = ProtectedNotesCache(ttl: 60, now: { clock.now }) { _ in
+            if clock.now.timeIntervalSince1970 >= 60 {
+                secondLoad.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+                return [] // The note moved out of the blocked folder.
+            }
+            return ["moved-id"]
+        }
+        cache.refresh(blocked: ["Private"])
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !cache.isProtected(id: "public", blocked: ["Private"])
+        }, object: nil)
+        wait(for: [ready], timeout: 2)
+        cache.register(id: "created-id")
+        clock.advance(60)
+        XCTAssertTrue(cache.isProtected(id: "public", blocked: ["Private"]))
+        wait(for: [secondLoad], timeout: 1)
+        XCTAssertTrue(cache.isProtected(id: "public", blocked: ["Private"]))
+        release.signal()
+        let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !cache.isProtected(id: "public", blocked: ["Private"])
+        }, object: nil)
+        wait(for: [refreshed], timeout: 2)
+        XCTAssertTrue(cache.isProtected(id: "moved-id", blocked: ["Private"]))
+        XCTAssertTrue(cache.isProtected(id: "created-id", blocked: ["Private"]))
+    }
+
+    func testFolderMatchingUsesWholePathsAndComponents() {
+        for folder in ["Private", "Private/Child", "Work/Private/Child"] {
+            XCTAssertTrue(NoteGuard.matches(folder: folder, blocked: ["Private"]))
+        }
+        for folder in ["Work/Private", "Work/Private/Child"] {
+            XCTAssertTrue(NoteGuard.matches(folder: folder, blocked: ["Work/Private"]))
+        }
+        for folder in ["Privateish", "Work/Privateish", "Other/Work/Private", "Private"] {
+            XCTAssertFalse(NoteGuard.matches(folder: folder, blocked: ["Work/Private"]))
+        }
+        XCTAssertFalse(NoteGuard.matches(folder: "private", blocked: ["Private"]))
+        XCTAssertFalse(NoteGuard.matches(folder: "Private", blocked: []))
+    }
+
+    private final class TestClock {
+        private let lock = NSLock()
+        private var date = Date(timeIntervalSince1970: 0)
+        var now: Date { lock.lock(); defer { lock.unlock() }; return date }
+        func advance(_ seconds: TimeInterval) {
+            lock.lock(); defer { lock.unlock() }; date.addTimeInterval(seconds)
+        }
+    }
+
 }

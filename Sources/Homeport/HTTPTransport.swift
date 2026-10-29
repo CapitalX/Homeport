@@ -92,7 +92,7 @@ final class HTTPTransport {
             }
             l.start(queue: acceptQueue)
         case .unix(let l):
-            Log.info("http: listening on \(l.path) (peers: uid \(l.allowedUIDs.sorted()))")
+            Log.info("http: listening on Unix socket (peers: uid \(l.allowedUIDs.sorted()))")
             l.start { [weak self] fd, _ in
                 self?.receive(SocketConn(fd), buffer: Data())
             }

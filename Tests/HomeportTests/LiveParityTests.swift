@@ -80,10 +80,10 @@ final class LiveParityTests: XCTestCase {
     func testObserverRetriesOutagesAndBadAnswersWithoutLosingWork() {
         let observer = ReminderObserver(captureList: "Capture")
         let now = Date(timeIntervalSince1970: 1000)
-        observer.enterOutage("synthetic outage", now: now)
+        observer.enterOutage(now: now)
         XCTAssertTrue(observer.inOutageBackoff(now: now.addingTimeInterval(29)))
         XCTAssertFalse(observer.inOutageBackoff(now: now.addingTimeInterval(30)))
-        observer.enterOutage("synthetic outage", now: now)
+        observer.enterOutage(now: now)
         XCTAssertTrue(observer.inOutageBackoff(now: now.addingTimeInterval(59)))
         observer.leaveOutage()
         XCTAssertFalse(observer.inOutageBackoff(now: now))

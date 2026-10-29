@@ -133,8 +133,7 @@ enum DueExtractor {
         do {
             return try extract(title: title)
         } catch {
-            let reason = (error as? ToolError)?.message ?? error.localizedDescription
-            Log.warn("due-date: skipped for \"\(title.prefix(40))\": \(reason.prefix(160))")
+            Log.warn("due-date: extraction failed; skipped")
             return nil
         }
     }

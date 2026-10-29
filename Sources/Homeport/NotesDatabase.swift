@@ -114,7 +114,7 @@ final class NotesDatabase {
 
     private static func pathStatus(_ url: URL) -> String {
         let fm = FileManager.default
-        return "path=\(url.path) exists=\(fm.fileExists(atPath: url.path)) readable=\(fm.isReadableFile(atPath: url.path))"
+        return "exists=\(fm.fileExists(atPath: url.path)) readable=\(fm.isReadableFile(atPath: url.path))"
     }
 
     /// Discover both the shared store and macOS account-scoped stores. Never
@@ -158,8 +158,8 @@ final class NotesDatabase {
         // NSError descriptions/userInfo can include arbitrary data. Keep only codes.
         let error = error as NSError
         let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
-        return "filesystem domain=\(error.domain) code=\(error.code)"
-            + (underlying.map { " underlying=\($0.domain)/\($0.code)" } ?? "")
+        return "filesystem code=\(error.code)"
+            + (underlying.map { " underlying-code=\($0.code)" } ?? "")
     }
 
     /// Serialize copy creation/use and startup cleanup across bridge processes.
@@ -205,11 +205,11 @@ final class NotesDatabase {
             do {
                 let attrs = try FileManager.default.attributesOfItem(atPath: source.path + suffix)
                 guard attrs[.type] as? FileAttributeType == .typeRegular else {
-                    throw Diagnostic("file must be regular, not a link: \(source.path + suffix)")
+                    throw Diagnostic("file must be regular, not a link")
                 }
                 guard let size = attrs[.size] as? NSNumber, let date = attrs[.modificationDate] as? Date,
                       let inode = attrs[.systemFileNumber] as? NSNumber else {
-                    throw Diagnostic("missing size/modification/inode attributes: \(source.path + suffix)")
+                    throw Diagnostic("missing size/modification/inode attributes")
                 }
                 return FileStamp(size: size.uint64Value, modified: date, inode: inode.uint64Value)
             } catch let error as CocoaError where !suffix.isEmpty && error.code == .fileReadNoSuchFile {
@@ -247,7 +247,7 @@ final class NotesDatabase {
         } catch {
             lock.lock(); defer { lock.unlock() }
             if !warned {
-                log("notes: database unavailable; \(error); using AppleScript. Check Full Disk Access if unreadable.")
+                log("notes: database unavailable; \((error as? Diagnostic)?.description ?? Self.fileError(error)); using AppleScript. Check Full Disk Access if unreadable.")
                 warned = true
             }
             return nil
@@ -309,8 +309,7 @@ final class NotesDatabase {
                         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
                     }
                     guard before == (try fingerprint()) else { continue }
-                    var result = try Self.readCopy(copy)
-                    result.bodyFailures = result.bodyFailures.map { "path=\(source.path); " + $0 }
+                    let result = try Self.readCopy(copy)
                     guard before == (try fingerprint()) else { continue }
                     cached = result; stamp = before
                     return result
@@ -333,9 +332,8 @@ final class NotesDatabase {
         let path = walSize == 0 ? url.absoluteString + "?immutable=1" : url.path
         let opened = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
         guard opened == SQLITE_OK, let db = handle else {
-            let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? String(cString: sqlite3_errstr(opened))
             if let handle { sqlite3_close(handle) }
-            throw Diagnostic("sqlite3 open code=\(opened) message=\(message)")
+            throw Diagnostic("sqlite3 open code=\(opened)")
         }
         defer { sqlite3_close(db) }
         func rows(_ sql: String, _ consume: (OpaquePointer) throws -> Void) throws {
@@ -343,13 +341,13 @@ final class NotesDatabase {
             let prepared = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
             guard prepared == SQLITE_OK, let statement else {
                 if let statement { sqlite3_finalize(statement) }
-                throw Diagnostic("sqlite3 prepare code=\(prepared) extended=\(sqlite3_extended_errcode(db)) message=\(String(cString: sqlite3_errmsg(db)))")
+                throw Diagnostic("sqlite3 prepare code=\(prepared) extended=\(sqlite3_extended_errcode(db))")
             }
             defer { sqlite3_finalize(statement) }
             var status = sqlite3_step(statement)
             while status == SQLITE_ROW { try consume(statement); status = sqlite3_step(statement) }
             guard status == SQLITE_DONE else {
-                throw Diagnostic("sqlite3 step code=\(status) extended=\(sqlite3_extended_errcode(db)) message=\(String(cString: sqlite3_errmsg(db)))")
+                throw Diagnostic("sqlite3 step code=\(status) extended=\(sqlite3_extended_errcode(db))")
             }
         }
         func string(_ row: OpaquePointer, _ index: Int32) -> String? {
@@ -483,7 +481,7 @@ final class NotesDatabase {
                     bodyFailures.insert("ZICNOTEDATA.ZDATA: \(NotesBody.DecodeFailure.attachment)")
                     searchText = NotesBody.decodeIgnoringAttachments(data)
                 }
-                catch { bodyFailures.insert("ZICNOTEDATA.ZDATA: \(error)") }
+                catch { bodyFailures.insert("ZICNOTEDATA.ZDATA: \((error as? NotesBody.DecodeFailure)?.description ?? "decode failed")") }
             } else if !locked {
                 bodyFailures.insert("ZICNOTEDATA.ZDATA: missing body blob")
             }

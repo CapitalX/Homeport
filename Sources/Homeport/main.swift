@@ -41,7 +41,7 @@ if let path = env["HOMEPORT_HTTP_SOCKET"], !path.isEmpty {
                                  allowedUIDs: UnixSocketListener.allowedUIDs(from: env["HOMEPORT_PEER_UIDS"]),
                                  server: server)
     } catch {
-        Log.warn("could not listen on \(path): \(error)")
+        Log.warn("could not create Unix socket listener")
         exit(1)
     }
 } else if let raw = env["HOMEPORT_HTTP_PORT"], let port = UInt16(raw) {

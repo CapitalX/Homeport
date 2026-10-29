@@ -208,11 +208,7 @@ enum NoteGuard {
         let out = scrubError(tool: tool, args: args, message: message,
                              blockedFolders: blockedFolders,
                              isProtectedId: { isProtected(id: $0) })
-        // The guard keeps this out of AI clients, not out of the operator's
-        // own diagnostics: without the original, a failing automation that
-        // writes into a blocked folder would be undebuggable. stderr goes to
-        // the daemon's local log on this Mac, never to a caller.
-        if out != message { Log.warn("noteguard: withheld \(tool) error from the caller: \(message)") }
+        if out != message { Log.warn("noteguard: error details withheld by policy") }
         return out
     }
 
@@ -251,21 +247,23 @@ final class ProtectedNotesCache {
     private let queue = DispatchQueue(label: "dev.homeport.bridge.note-privacy")
     private let load: ([String]) -> Set<String>?
     private let ttl: TimeInterval
+    private let now: () -> Date
     private var ids = Set<String>()
     private var policy: [String]?
     private var builtAt: Date?
     private var succeeded = false
     private var refreshing = false
 
-    init(ttl: TimeInterval = 60, load: @escaping ([String]) -> Set<String>?) {
+    init(ttl: TimeInterval = 60, now: @escaping () -> Date = Date.init, load: @escaping ([String]) -> Set<String>?) {
         self.ttl = ttl
+        self.now = now
         self.load = load
     }
 
     func refresh(blocked: [String]) {
         guard !blocked.isEmpty else { return }
         lock.lock()
-        let fresh = policy == blocked && builtAt.map { Date().timeIntervalSince($0) < ttl } == true
+        let fresh = policy == blocked && builtAt.map { now().timeIntervalSince($0) < ttl } == true
         guard !fresh, !refreshing else { lock.unlock(); return }
         refreshing = true
         lock.unlock()
@@ -274,7 +272,7 @@ final class ProtectedNotesCache {
             self.lock.lock(); defer { self.lock.unlock() }
             if let result { self.ids.formUnion(result) }
             self.policy = blocked
-            self.builtAt = Date()
+            self.builtAt = self.now()
             self.succeeded = result != nil
             self.refreshing = false
         }
@@ -290,7 +288,7 @@ final class ProtectedNotesCache {
         refresh(blocked: blocked)
         lock.lock(); defer { lock.unlock() }
         guard succeeded, policy == blocked,
-              builtAt.map({ Date().timeIntervalSince($0) < ttl }) == true else { return true }
+              builtAt.map({ now().timeIntervalSince($0) < ttl }) == true else { return true }
         return ids.contains(id)
     }
 }

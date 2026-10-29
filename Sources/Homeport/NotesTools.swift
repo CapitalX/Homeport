@@ -10,7 +10,7 @@ enum NotesTools {
         description: "List Apple Notes folders across all accounts, including subfolders, with database note counts (null when unavailable). `path` (e.g. \"Projects/Ideas\") is how to target a nested folder in the other notes tools. Use this to confirm a destination folder exists before notes_create.",
         inputSchema: Schema.object([:]),
         handler: { _ in
-            ["folders": try NoteFolders.enumerate(withCounts: true).map(\.json)]
+            ["folders": try NoteFolders.enumerate().map(\.json)]
         }
     )
 

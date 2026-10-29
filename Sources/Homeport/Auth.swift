@@ -184,7 +184,7 @@ enum Auth {
         // everything" -- an empty allowlist rejects every request instead.
         guard let data = try? Data(contentsOf: policyURL),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
-            Log.warn("auth: no readable policy at \(policyURL.path); rejecting all HTTP requests")
+            Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
                           allowedRecipients: [], allowedShortcuts: [])
         }
@@ -205,7 +205,7 @@ enum Auth {
         let shortcuts = Set((root["allowedShortcuts"] as? [String] ?? [])
             .map(normalizeShortcut).filter { !$0.isEmpty })
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
-            + (blocked.isEmpty ? "" : ", read-blocked notes folders: \(blocked.joined(separator: ", "))")
+            + ", \(blocked.count) read-blocked notes folder(s)"
             + ", \(recipients.count) allowed message recipient(s)"
             + ", \(shortcuts.count) allowed shortcut(s)")
         return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,

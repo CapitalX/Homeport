@@ -127,7 +127,7 @@ enum NoteFolders {
             let hit = cache.folders; lock.unlock(); return hit
         }
         lock.unlock()
-        let fresh = try enumerate(withCounts: false)
+        let fresh = try enumerate()
         lock.lock(); cache = (Date(), fresh); lock.unlock()
         return fresh
     }
@@ -153,11 +153,10 @@ enum NoteFolders {
     }
 
     /// Fall back to a breadth-first app walk, without costly per-folder counts.
-    static func enumerate(withCounts: Bool) throws -> [NoteFolder] {
+    static func enumerate() throws -> [NoteFolder] {
         if let snapshot = NotesDatabase.shared.available() { return from(snapshot) }
         let sep = NotesStore.quote(NotesStore.separator)
         let rs = NotesStore.quote(NotesStore.recordSeparator)
-        let count = "\"\""
         let source = """
         tell application "Notes"
             set out to ""
@@ -177,8 +176,7 @@ enum NoteFolders {
                     try
                         set fid to id of f
                         set fname to name of f
-                        set cnt to \(count)
-                        set out to out & acctName & \(sep) & fid & \(sep) & fname & \(sep) & pid & \(sep) & cnt & \(rs)
+                        set out to out & acctName & \(sep) & fid & \(sep) & fname & \(sep) & pid & \(rs)
                         repeat with sf in (folders of f)
                             set end of queue to {contents of sf, fid}
                         end repeat
@@ -190,10 +188,10 @@ enum NoteFolders {
         end tell
         """
         let rows = try NotesStore.split(NotesStore.run(source)).compactMap { f -> Row? in
-            guard f.count >= 5 else { return nil }
+            guard f.count >= 4 else { return nil }
             return Row(account: f[0], id: f[1], name: f[2],
                        parentId: f[3].isEmpty ? nil : f[3],
-                       noteCount: withCounts ? Int(f[4]) : nil)
+                       noteCount: nil)
         }
         return build(rows)
     }

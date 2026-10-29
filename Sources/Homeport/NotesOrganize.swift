@@ -5,7 +5,7 @@ import Foundation
 /// for why folders are never deleted by script).
 ///
 /// Moves batch targeted mutation events into one script per destination.
-/// Database metadata avoids per-note property reads on the fast path.
+/// Snapshot metadata supplies note titles; live folder ancestry gates each move.
 enum NotesOrganize {
 
     /// Most ids one destination takes per call. Each move is ~50ms inside
@@ -48,21 +48,28 @@ enum NotesOrganize {
     }
 
     static func moveNotes(ids: [String], to dest: NoteFolder, blocked: [String]) throws -> MoveResult {
-        if let snapshot = NotesDatabase.shared.available() {
-            return try moveNotes(ids: ids, to: dest, blocked: blocked, snapshot: snapshot,
-                                 write: { try NotesStore.run($0) })
+        let snapshot = NotesDatabase.shared.available()
+        guard snapshot != nil || !NoteGuard.isActive else {
+            throw ToolError("Cannot resolve read-blocked Notes policy without a database snapshot. Nothing was moved.")
+        }
+        return try moveNotes(ids: ids, to: dest, blocked: blocked, snapshot: snapshot,
+                             write: { try NotesStore.run($0) })
+    }
+
+    private static func fallbackMove(ids: [String], to dest: NoteFolder, blocked: [String],
+                                     write: (String) throws -> NSAppleEventDescriptor) throws -> MoveResult {
+        guard blocked.isEmpty else {
+            throw ToolError("Cannot resolve read-blocked Notes policy without a database snapshot. Nothing was moved.")
         }
         defer { NotesStore.invalidateAfterWrite() }
         let sep = NotesStore.quote(NotesStore.separator)
         let rs = NotesStore.quote(NotesStore.recordSeparator)
         let idList = "{" + ids.map(NotesStore.quote).joined(separator: ", ") + "}"
-        let blockedList = "{" + blocked.map(NotesStore.quote).joined(separator: ", ") + "}"
-        // The source folder is checked INSIDE the script, before the title is
-        // read, as well as by NoteGuard's id set beforehand: a note the
-        // external service wrote into a blocked folder in the last 60s is not
-        // in that set yet.
+        // Check both live paths before reading a title or moving anything.
         let source = """
+        \(liveFolderGuard)
         tell application "Notes"
+            set blocked to \(blockedList(blocked))
             set dest to folder id \(NotesStore.quote(dest.id))
             set out to ""
             repeat with nid in \(idList)
@@ -70,23 +77,23 @@ enum NotesOrganize {
                 try
                     set n to note id nidv
                     set src to container of n
-                    set srcName to name of src
-                    if srcName is in \(blockedList) then
+                    if my folderIsOffLimits(src, blocked) or my folderIsOffLimits(dest, blocked) then
                         set out to out & nidv & \(sep) & "blocked" & \(sep) & "" & \(sep) & "" & \(rs)
                     else
+                        set srcName to name of src
                         set t to name of n
                         move n to dest
                         set out to out & nidv & \(sep) & "moved" & \(sep) & t & \(sep) & srcName & \(rs)
                     end if
-                on error errMsg
-                    set out to out & nidv & \(sep) & "error" & \(sep) & errMsg & \(sep) & "" & \(rs)
+                on error
+                    set out to out & nidv & \(sep) & "error" & \(sep) & "Notes could not move this note." & \(sep) & "" & \(rs)
                 end try
             end repeat
             return out
         end tell
         """
         var result = MoveResult()
-        for f in try NotesStore.split(NotesStore.run(source)) where f.count >= 4 {
+        for f in try NotesStore.split(write(source)) where f.count >= 4 {
             switch f[1] {
             case "moved":
                 result.moved.append(["id": f[0], "title": f[2], "from": f[3]])
@@ -99,16 +106,17 @@ enum NotesOrganize {
         return result
     }
 
-    /// Resolve metadata from the snapshot; the app receives only targeted mutations.
+    /// Resolve metadata from the snapshot, then recheck live ancestry before each mutation.
     /// One move event per note, batched into one script per destination.
     static func moveNotes(ids: [String], to dest: NoteFolder, blocked: [String],
-                          snapshot: NotesDatabase.Snapshot,
+                          snapshot: NotesDatabase.Snapshot?,
                           write: (String) throws -> NSAppleEventDescriptor) throws -> MoveResult {
         guard !isOffLimits(dest, blocked: blocked) else { throw ToolError("Destination folder is off limits.") }
+        guard let snapshot else { return try fallbackMove(ids: ids, to: dest, blocked: blocked, write: write) }
         let notes = try moveTargets(ids: ids, snapshot: snapshot, blocked: blocked)
         let byID = Dictionary(notes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         defer { NotesStore.invalidateAfterWrite() }
-        let response = try write(moveScript(ids: notes.map(\.id), destinationID: dest.id))
+        let response = try write(moveScript(ids: notes.map(\.id), destinationID: dest.id, blocked: blocked))
         return moveResult(ids: ids, notes: byID, response: response)
     }
 
@@ -142,16 +150,24 @@ enum NotesOrganize {
         return result
     }
 
-    static func moveScript(ids: [String], destinationID: String) -> String {
+    static func moveScript(ids: [String], destinationID: String, blocked: [String]) -> String {
         let list = "{" + ids.map(NotesStore.quote).joined(separator: ", ") + "}"
         return """
+        \(liveFolderGuard)
         tell application "Notes"
+            set blocked to \(blockedList(blocked))
             set out to ""
             repeat with nid in \(list)
                 set nidv to contents of nid
                 try
-                    move note id nidv to folder id \(NotesStore.quote(destinationID))
-                    set outcome to "moved"
+                    set n to note id nidv
+                    set dest to folder id \(NotesStore.quote(destinationID))
+                    if my folderIsOffLimits(container of n, blocked) or my folderIsOffLimits(dest, blocked) then
+                        set outcome to "blocked"
+                    else
+                        move n to dest
+                        set outcome to "moved"
+                    end if
                 on error
                     set outcome to "error"
                 end try
@@ -161,6 +177,53 @@ enum NotesOrganize {
         end tell
         """
     }
+
+    private static func blockedList(_ blocked: [String]) -> String {
+        "{" + blocked.map(NotesStore.quote).joined(separator: ", ") + "}"
+    }
+
+    /// Used by both move paths. Unknown containers, missing parents and excessive
+    /// depth deny the move; only reaching an account proves the complete path.
+    static let liveFolderGuard = """
+    on folderIsOffLimits(targetFolder, blocked)
+        tell application "Notes"
+            try
+                set currentFolder to targetFolder
+                set folderPath to ""
+                repeat 64 times
+                    if class of currentFolder is not folder then return true
+                    set folderName to name of currentFolder
+                    set folderID to id of currentFolder
+                    -- shortcut: ambiguous literal separators deny moves; add escaped-path support if needed.
+                    if folderName is "" or folderName contains "/" or folderName contains "\\\\" then return true
+                    considering case
+                        if folderName is in blocked or folderID is in blocked then return true
+                    end considering
+                    if folderPath is "" then
+                        set folderPath to folderName
+                    else
+                        set folderPath to folderName & "/" & folderPath
+                    end if
+                    set parentFolder to container of currentFolder
+                    if class of parentFolder is account then
+                        considering case
+                            if folderName is "Recently Deleted" then return true
+                            repeat with rule in blocked
+                                set rulePath to contents of rule
+                                if folderPath is rulePath or folderPath starts with (rulePath & "/") then return true
+                            end repeat
+                        end considering
+                        return false
+                    end if
+                    set currentFolder to parentFolder
+                end repeat
+            on error
+                return true
+            end try
+        end tell
+        return true
+    end folderIsOffLimits
+    """
 
     /// Ids of the notes directly inside one folder (not its subfolders).
     static func noteIds(in folder: NoteFolder) throws -> [String] {

@@ -74,7 +74,7 @@ enum AuditLog {
         } catch {
             if !warned {
                 warned = true
-                Log.warn("audit: cannot write \(url.path) — \(error.localizedDescription)")
+                Log.warn("audit: write failed")
             }
         }
     }

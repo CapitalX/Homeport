@@ -82,6 +82,18 @@ final class LocalLLMTests: XCTestCase {
                        "http://h:11434/v1/models")
     }
 
+    func testEndpointStatusDropsCredentialsPathQueryAndFragment() {
+        XCTAssertEqual(LocalLLM.endpointOrigin("https://user:password@example.com:8443/secret?token=hidden#private"),
+                       "https://example.com:8443")
+        XCTAssertEqual(LocalLLM.endpointOrigin("http://[::1]:1234/v1/chat/completions"), "http://[::1]:1234")
+        for invalid in ["not a URL", "file:///private/settings", "https:///secret", "//example.com/path"] {
+            XCTAssertNil(LocalLLM.endpointOrigin(invalid))
+        }
+        let status = LocalLLM.status
+        XCTAssertEqual(status.string("httpEndpoint"), LocalLLM.endpointOrigin(LocalLLM.endpointString) ?? "invalid")
+        XCTAssertTrue(["configured", "none"].contains(status.string("configFile") ?? ""))
+    }
+
     // MARK: - Budgets
 
     func testBudgetNames() {

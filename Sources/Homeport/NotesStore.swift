@@ -274,7 +274,7 @@ enum NotesStore {
     }
 
     static func folders() throws -> [JSONObject] {
-        try NoteFolders.enumerate(withCounts: true).map(\.json)
+        try NoteFolders.enumerate().map(\.json)
     }
 
     // MARK: - Writes
