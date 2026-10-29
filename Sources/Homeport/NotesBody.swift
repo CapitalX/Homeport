@@ -4,12 +4,31 @@ import zlib
 /// Notes stores gzip-compressed protobuf: document(2) → note(3) → text(2).
 /// Formatting/attachments are deliberately left to Notes.app for HTML reads.
 enum NotesBody {
-    static func decode(_ data: Data) -> String? {
-        guard let protobuf = inflate(data),
-              let document = field(2, in: protobuf), let note = field(3, in: document),
-              let text = field(2, in: note), let string = String(data: text, encoding: .utf8),
-              !string.contains("\u{FFFC}") else { return nil }
-        // Embedded objects (including tables) need the app to supply their text.
+    enum DecodeFailure: String, Error, CustomStringConvertible {
+        case compression = "invalid/oversized gzip or zlib stream (32 MiB limit)"
+        case document = "invalid protobuf document field 2"
+        case note = "invalid protobuf note field 3"
+        case text = "invalid protobuf text field 2"
+        case encoding = "invalid UTF-8 text"
+        case attachment = "embedded object requires Notes.app"
+        var description: String { rawValue }
+    }
+
+    static func decode(_ data: Data) -> String? { try? decodeChecked(data) }
+
+    /// The note's own text with embedded objects dropped. Search only:
+    /// table and attachment contents are not in it, so reads still use Notes.app.
+    static func decodeIgnoringAttachments(_ data: Data) -> String? {
+        try? decodeChecked(data, allowAttachments: true).replacingOccurrences(of: "\u{FFFC}", with: "")
+    }
+
+    static func decodeChecked(_ data: Data, allowAttachments: Bool = false) throws -> String {
+        guard let protobuf = inflate(data) else { throw DecodeFailure.compression }
+        guard let document = field(2, in: protobuf) else { throw DecodeFailure.document }
+        guard let note = field(3, in: document) else { throw DecodeFailure.note }
+        guard let text = field(2, in: note) else { throw DecodeFailure.text }
+        guard let string = String(data: text, encoding: .utf8) else { throw DecodeFailure.encoding }
+        guard allowAttachments || !string.contains("\u{FFFC}") else { throw DecodeFailure.attachment }
         return string
     }
 

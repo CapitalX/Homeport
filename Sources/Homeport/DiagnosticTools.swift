@@ -60,6 +60,7 @@ enum DiagnosticTools {
                 "transport": Self.transportName(ProcessInfo.processInfo.environment),
                 "time": ISO8601DateFormatter().string(from: Date()),
                 "capabilities": capabilities,
+                "llm": LocalLLM.status,
                 "idempotencyKeysCached": Idempotency.count,
                 "notesLane": BridgeQueue.notes.status,
                 "load": BridgeLoad.snapshot(),
@@ -106,6 +107,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 7
+    static let payload = 8
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

@@ -848,20 +848,20 @@ enum ReminderTools {
         """,
         inputSchema: Schema.object([
             "dryRun": Schema.boolean("Propose without moving anything (default true)"),
-            "from": Schema.string("Capture list to drain (default Inbox)"),
+            "from": Schema.string("Capture list to drain (default routing.json captureList, otherwise Inbox)"),
             "marginThreshold": Schema.number("Deprecated — confidence is now unanimity across 3 samples, not a probability gap."),
             "limit": Schema.integer("Maximum reminders to consider in one run (default 25)"),
-            "excludeLists": Schema.array("Lists that are never routing destinations, besides the capture list (default none)",
+            "excludeLists": Schema.array("Lists that are never routing destinations, besides the capture list (default routing.json excludeLists, otherwise none)",
                                          items: Schema.string("List name"))
         ]),
         handler: { args in
             try ek.ensureAccess(.reminder)
-            let source = args.string("from") ?? "Inbox"
+            let source = args.string("from") ?? Router.config.captureList
             let dryRun = args.bool("dryRun") ?? true
             let margin = args.double("marginThreshold") ?? Router.defaultMargin
             let limit = args.int("limit") ?? 25
             let excluded = Set((args.array("excludeLists")?.compactMap { $0 as? String })
-                               ?? [])
+                               ?? Array(Router.config.excludeLists))
 
             let all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil))
 
@@ -907,7 +907,7 @@ enum ReminderTools {
                                                       examples: examples)
                     let runnerUp = v.tally.filter { $0.key != v.winner }
                         .max(by: { $0.value < $1.value })?.key
-                    let row: JSONObject = [
+                    var row: JSONObject = [
                         "id": reminder.calendarItemIdentifier, "title": title,
                         "list": v.winner, "votes": "\(v.agreed)/\(v.total)",
                         "runnerUp": runnerUp ?? ""
@@ -936,15 +936,28 @@ enum ReminderTools {
                         held.append(h)
                         continue
                     }
+                    // Same due-date read as the live observer, so the manual and
+                    // automatic paths cannot drift apart.
+                    let extraction = DueExtractor.bestEffort(title: title)
+                    if reminder.dueDateComponents == nil,
+                       let comps = extraction?.components, let due = DueExtractor.claimString(comps) {
+                        row["due"] = due
+                    }
+                    if reminder.priority == 0, let p = extraction?.priority {
+                        row["priority"] = Priority.label(p)
+                    }
                     if !dryRun {
                         guard let target = ek.reminderList(id: nil, name: v.winner) else {
                             throw ToolError("Destination `\(v.winner)` vanished mid-run.")
                         }
                         reminder.calendar = target
+                        try CallDeadline.check()
+                        let written = DueExtractor.apply(extraction, to: reminder)
                         try ek.store.save(reminder, commit: true)
                         state.claims[reminder.calendarItemIdentifier] = OrganizerState.Claim(
                             routedTo: v.winner, proposedList: nil, capturedIn: nil,
-                            markedLowPriority: false, dueSetTo: nil,
+                            markedLowPriority: false, dueSetTo: written.dueSetTo,
+                            prioritySetTo: written.prioritySetTo,
                             titleHash: OrganizerState.hash(title),
                             at: OrganizerState.iso(Date()),
                             confidence: Double(v.agreed) / Double(v.total), runnerUp: runnerUp)

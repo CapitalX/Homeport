@@ -44,7 +44,8 @@ enum RecordingClassifier {
     /// There are deliberately no built-in windows. A rule like "weekday X between
     /// HH:MM and HH:MM means something" describes one person's week, not a general
     /// truth, and belongs in their config rather than in this binary.
-    static func fromMetadata(date: Date, duration: TimeInterval, isQuickTimeAudio: Bool) -> (RecordingCategory, Double, String) {
+    static func fromMetadata(date: Date, duration: TimeInterval, isQuickTimeAudio: Bool,
+                             definitions: [CategoryDefinition] = Categories.all) -> (RecordingCategory, Double, String) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let parts = calendar.dateComponents([.weekday, .hour, .minute], from: date)
@@ -52,7 +53,7 @@ enum RecordingClassifier {
         let minutesIntoDay = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
         let minutes = Int(duration / 60)
 
-        for def in Categories.all {
+        for def in definitions {
             guard let w = def.window,
                   w.weekdays.contains(weekday),
                   minutesIntoDay >= w.startMinute, minutesIntoDay <= w.endMinute else { continue }
@@ -63,7 +64,11 @@ enum RecordingClassifier {
             return (def.category, w.confidence,
                     "\(clock(parts.hour ?? 0, parts.minute ?? 0)), \(minutes) min — \(def.name) window")
         }
-        return (.unknown, 0.0, Categories.all.isEmpty
+        if let fallback = definitions.first(where: { $0.metadataFallbackConfidence != nil }),
+           let confidence = fallback.metadataFallbackConfidence, (0...1).contains(confidence) {
+            return (fallback.category, confidence, "outside configured windows — configured fallback")
+        }
+        return (.unknown, 0.0, definitions.isEmpty
                 ? "no categories configured — see deploy/categories.example.json"
                 : "outside every configured window")
     }

@@ -169,8 +169,8 @@ bridge.
 | `notes_read` | Read one note's full body, plain text or HTML |
 | `notes_create` | Create a note in an existing folder, HTML body |
 | `notes_append` | Append HTML to an existing note |
-| `notes_move` | Move a note by id to an existing folder, without copying or deleting |
-| `notes_folder` | Create or rename a folder; folder moves/deletes are refused |
+| `notes_move` | Move one or many notes, with preview/count checks for whole folders |
+| `notes_folder` | Create nested paths, rename folders, or rebuild them at a new parent without deleting originals |
 
 Notes reads use a private, read-only copy of `NoteStore.sqlite` and its WAL/SHM files.
 The copy is refreshed when file timestamps or sizes change; unchanged reads reuse the
@@ -210,6 +210,7 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 ### Messages
 | Tool | Description |
 |---|---|
+| `messages_needs_reply` | Find unanswered direct iMessages and create reply reminders in a configured list |
 | `messages_query` | Read history newest-first, with tapbacks and group context |
 | `messages_send` | Send an iMessage — allowlisted recipients only |
 
@@ -528,3 +529,28 @@ The topology diagram was made with [Archify](https://github.com/tt-a1i/archify) 
 ---
 
 Built by Xavier Enahoro · [XTech Solutions](https://xtechsolutions.co)
+
+### Optional model and organizer settings
+
+Copy the relevant neutral examples from `deploy/` into `~/Library/Application Support/homeport/`:
+
+- `llm.json`: `backend` (`http`, `apple`, or `auto`), `url`, `model`, `budget`, and `extractDates`.
+  `HOMEPORT_LLM_{BACKEND,URL,MODEL,BUDGET}` wins over the file; missing settings keep the local HTTP defaults.
+  `apple` uses the on-device Foundation Model when supported; `auto` falls back to HTTP.
+  Budgets are `http`, `large`, and `on-device`. Routing can infer dates and priorities from titles,
+  but only validated dates and explicit priority words are applied; user-set values win.
+  Set `extractDates:false` or `HOMEPORT_EXTRACT_DATES=0` to disable extraction.
+- `circleback.json`: `remindersList` names the existing list for reply reminders.
+  Run `messages_needs_reply` with `dryRun:true` to inspect candidates or `seed:true` to mark
+  existing conversations as seen. Message text goes only to your configured model; results
+  contain names and counts. Use `bridge_job` for runs longer than the normal write deadline.
+- `routing.json`: `captureList` and `excludeLists`, shared by manual and automatic routing.
+- `categories.json`: vocabulary, prompts, destinations, confidentiality and time windows;
+  optional `metadataFallbackConfidence` chooses a category outside those windows. Without
+  configuration, classification remains `unknown`.
+
+Notes organization accepts paths such as `Projects/Ideas`. Whole-folder note moves require
+an `expectedCount` from a preview; folder moves leave old folders in place and report partial
+failures. Existing `noteId` + `folder` moves and `name` + `parent` folder creation still work.
+Note reads and creation receipts include a synchronized deep link when the database exposes
+one. The link can be absent until a new note has flushed to disk.

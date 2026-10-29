@@ -55,12 +55,22 @@ final class ReminderObserver {
     /// re-run after it, not discarded.
     private var rerunRequested = false
     private var pollTimer: DispatchSourceTimer?
-    /// What the capture list held (open reminders, id + title) at the end of
-    /// the last full pass. The poll compares against it and skips the full
-    /// pass when nothing there changed.
-    private var lastCaptureSignature: String?
 
-    init(captureList: String = "Inbox",
+    /// Outage backoff. The poll fires every 20s; with the model server down,
+    /// each pass used to time out on every candidate and log it -- thousands of
+    /// identical lines a day while the mini's LM Studio was gone. Now one probe
+    /// decides, a failed pass doubles the wait (capped), and recovery resets it.
+    private var lastCaptureSignature: String?
+    private var outageUntil: Date?
+    private var outageDelay: TimeInterval = 0
+    private let outageDelayCap: TimeInterval = 600
+
+    /// Titles the model answered unusably (not an outage). Retried after a
+    /// while rather than on every poll; in memory only, so a restart retries.
+    private var failedAt: [String: Date] = [:]
+    private let failureRetryAfter: TimeInterval = 1800
+
+    init(captureList: String = Router.config.captureList,
          margin: Double = Router.defaultMargin,
          debounceSeconds: TimeInterval = 4) {
         self.captureList = captureList
@@ -148,6 +158,7 @@ final class ReminderObserver {
         }
         lock.lock()
         let unchanged = signature != nil && signature == lastCaptureSignature
+            && outageUntil == nil && failedAt.isEmpty
         lock.unlock()
         if !unchanged { runPass() }
     }
@@ -205,9 +216,9 @@ final class ReminderObserver {
             try? state.save()
 
             lists = ek.reminderCalendars().map { $0.title }
-                .filter { $0 != captureList }.sorted()
+                .filter { $0 != captureList && !Router.config.excludeLists.contains($0) }.sorted()
             examples = Router.baseExamples(from: all,
-                                           excluding: [captureList])
+                                           excluding: Router.config.excludeLists.union([captureList]))
             candidates = all
                 .filter { !$0.isCompleted }
                 .filter { $0.calendar?.calendarIdentifier == source.calendarIdentifier }
@@ -222,20 +233,39 @@ final class ReminderObserver {
                 }
         }
 
+        candidates = candidates.filter { !recentlyFailed($0.id, title: $0.title) }
         guard !candidates.isEmpty, !lists.isEmpty else { return }
+        guard !inOutageBackoff() else { return }
+        if LocalLLM.backend == .http {
+            let reach = LocalLLM.probe()
+            guard reach.ok else {
+                enterOutage("model server unavailable (\(reach.detail))")
+                return
+            }
+        }
         Log.info("auto-route: \(candidates.count) new item(s) in \(captureList)")
 
         for candidate in candidates {
             // Model call: slow, framework-free, off the EventKit queue.
-            guard let vote = try? Router.classifyByVote(
-                title: candidate.title, lists: lists,
-                examples: examples + Router.correctionExamples(state, for: candidate.title))
-            else {
-                Log.warn("auto-route: could not classify \"\(candidate.title.prefix(40))\"")
-                // Let the next poll try again even though the list is unchanged.
-                lock.lock(); lastCaptureSignature = nil; lock.unlock()
+            let vote: Router.Vote
+            do {
+                vote = try Router.classifyByVote(
+                    title: candidate.title, lists: lists,
+                    examples: examples + Router.correctionExamples(state, for: candidate.title))
+            } catch {
+                if LocalLLM.isUnavailable(error) {
+                    // The rest of the batch would fail the same way; they are
+                    // still in the inbox for the pass after recovery.
+                    enterOutage((error as? ToolError)?.message ?? "\(error)")
+                    return
+                }
+                let reason = (error as? ToolError)?.message ?? error.localizedDescription
+                Log.warn("auto-route: could not classify \"\(candidate.title.prefix(40))\": "
+                    + "\(reason.prefix(200)) -- retrying in \(Int(failureRetryAfter / 60)) min")
+                markFailed(candidate.id, title: candidate.title)
                 continue
             }
+            leaveOutage()
             guard vote.unanimous else {
                 let spread = vote.tally.sorted { $0.value > $1.value }
                     .map { "\($0.key) x\($0.value)" }.joined(separator: ", ")
@@ -266,18 +296,23 @@ final class ReminderObserver {
                 }
                 continue
             }
+            // Due date from the title's own words: one more model call, off the
+            // EventKit queue. Failure just means the move happens without one.
+            let extraction = DueExtractor.bestEffort(title: candidate.title)
             // Write: fast, framework-bound, back on the EventKit queue.
             BridgeQueue.eventKit.sync {
                 let ek = EventKitStore.shared
                 guard let reminder = try? ek.reminder(byId: candidate.id),
                       let target = ek.reminderList(id: nil, name: vote.winner) else { return }
                 reminder.calendar = target
+                let written = DueExtractor.apply(extraction, to: reminder)
                 do {
                     try ek.store.save(reminder, commit: true)
                     var fresh = OrganizerState.load()
                     fresh.claims[candidate.id] = OrganizerState.Claim(
                         routedTo: vote.winner, proposedList: nil, capturedIn: nil,
-                        markedLowPriority: false, dueSetTo: nil,
+                        markedLowPriority: false, dueSetTo: written.dueSetTo,
+                        prioritySetTo: written.prioritySetTo,
                         titleHash: OrganizerState.hash(candidate.title),
                         at: OrganizerState.iso(Date()),
                         confidence: Double(vote.agreed) / Double(vote.total), runnerUp: nil)
@@ -286,7 +321,9 @@ final class ReminderObserver {
                     AuditLog.record(tool: "reminders_route", caller: nil, transport: "observer",
                                     outcome: "ok", ms: 0,
                                     detail: ["auto": true, "to": vote.winner,
-                                             "votes": "\(vote.agreed)/\(vote.total)"])
+                                             "votes": "\(vote.agreed)/\(vote.total)",
+                                             "dueSet": written.dueSetTo != nil,
+                                             "prioritySet": written.prioritySetTo != nil])
                     Log.info("auto-route: \(candidate.title.prefix(40)) → \(vote.winner) "
                         + "(\(vote.agreed)/\(vote.total))")
                 } catch {
@@ -294,6 +331,56 @@ final class ReminderObserver {
                 }
             }
         }
+    }
+
+    // MARK: - Outage backoff
+
+    func inOutageBackoff(now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let until = outageUntil else { return false }
+        return now < until
+    }
+
+    func enterOutage(_ reason: String, now: Date = Date()) {
+        lock.lock()
+        lastCaptureSignature = nil
+        let first = outageDelay == 0
+        outageDelay = first ? 30 : min(outageDelay * 2, outageDelayCap)
+        outageUntil = now.addingTimeInterval(outageDelay)
+        let delay = Int(outageDelay)
+        lock.unlock()
+        // One line when it starts, then only when the wait grows -- a steady
+        // outage at the cap stays quiet.
+        if first || delay < Int(outageDelayCap) {
+            Log.warn("auto-route: \(reason.prefix(200)); backing off \(delay)s")
+        }
+    }
+
+    func leaveOutage() {
+        lock.lock()
+        let was = outageDelay > 0
+        outageDelay = 0
+        outageUntil = nil
+        lock.unlock()
+        if was { Log.info("auto-route: model server is back") }
+    }
+
+    private func failureKey(_ id: String, _ title: String) -> String {
+        id + "|" + OrganizerState.hash(title)
+    }
+
+    func recentlyFailed(_ id: String, title: String, now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let at = failedAt[failureKey(id, title)] else { return false }
+        if now.timeIntervalSince(at) < failureRetryAfter { return true }
+        failedAt[failureKey(id, title)] = nil
+        return false
+    }
+
+    func markFailed(_ id: String, title: String, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        lastCaptureSignature = nil
+        failedAt[failureKey(id, title)] = now
     }
 
     private func remember(_ id: String) {

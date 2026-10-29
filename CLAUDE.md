@@ -96,7 +96,7 @@ the guarded idempotency cache, while the job retains the timeout result and reco
 Both transports use the shared dispatcher; handshake, discovery, ping and job controls bypass application queues.
 `Watchdog` (HTTP only) logs outstanding work after 60 s and `exit(70)`s after 20 minutes, allowing launchd to restart
 work that cannot be interrupted inside a framework. `KeepWarm` (automatic over HTTP, or requested by `warm:true`)
-runs one pass at a time at startup and every ten minutes. Notes and its read guard take the Notes lane;
+runs one pass at a time at startup and every ten minutes. Notes warm-up takes the Notes lane; its nonblocking read guard refreshes from database snapshots and fails closed while unavailable;
 EventKit/Contacts warm independently on their own queue, only for already-granted capabilities. Warm-up work is
 tracked by the same watchdog. Ping reports `warm` and `notesLane` without waiting for either framework.
 
@@ -213,6 +213,12 @@ the full account; the findings that will bite someone editing this file (measure
 
 | Path | What |
 |---|---|
+| `~/Library/Application Support/homeport/llm.json` | optional `backend` (`http`, `apple`, `auto`), `url`, `model`, `budget` (`http`, `large`, `on-device`), `extractDates`. Environment overrides file; file changes reload without restarting. `deploy/llm.example.json` shows neutral defaults. |
+| `~/Library/Application Support/homeport/circleback.json` | `remindersList`: existing destination for reply follow-ups; required for writes, no compiled-in personal list. |
+| `~/Library/Application Support/homeport/circleback-state.json` | reply-follow-up decisions and reminder ids; private, atomic, reusable across restarts. |
+| `~/Library/Application Support/homeport/routing.json` | optional `captureList` (default Inbox), `excludeLists` (default empty); shared by manual routing and the observer. |
+| `~/Library/Application Support/homeport/organizer-state.json` | routing/scheduling claims, due dates and extracted priorities, corrections and user overrides. |
+| `~/Library/Application Support/homeport/categories.json` | category names, strong/weak vocabulary, windows, optional `metadataFallbackConfidence`, confidentiality, Notes destination, extraction prompt and rendered sections. No file means only unknown. See `deploy/categories.example.json`. |
 | `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`, `allowedShortcuts`. Policy, not credentials. Missing/malformed ⇒ reject everything. |
 | `~/Library/Application Support/homeport/places.json` | optional saved places for location alarms: name → `{title?, latitude, longitude, radius?}`. Personal; never commit one. Missing ⇒ every place goes to the map search; malformed ⇒ place lookups error |
 | `~/Library/Application Support/homeport/voicememo-watch.py` | the *installed* copy of the watcher (`pipeline/install.sh` copies it; launchd cannot read the repo copy under some TCC-protected paths) |
@@ -224,7 +230,7 @@ the full account; the findings that will bite someone editing this file (measure
 
 `ContactsStore.allContacts()` is the one way to enumerate the address book: cached until Contacts posts a change, one of this server's own writes (`invalidateContacts()` after every `CNSaveRequest`), or 60 s. Use it rather than a fresh `CNContactFetchRequest`.
 
-Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
+Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_LLM_BACKEND`, `HOMEPORT_LLM_BUDGET`, `HOMEPORT_LLM_CONFIG` (optional settings-file override), `HOMEPORT_EXTRACT_DATES`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
 
 ## Host-specific paths
 
@@ -344,3 +350,22 @@ for l in sys.stdin:
 ```
 
 Must print `['unknown']`.
+
+### Reply follow-ups and Notes organization
+
+`messages_needs_reply` is a write tool with `dryRun` and `seed`. It reads a private copy of
+recent direct iMessage threads, considers only known contacts, waits two hours, and sends
+message text only to the configured model. It runs alongside summaries; Contacts and
+Reminders work hops to the EventKit lane with the caller's deadline. Use `bridge_job` for
+large runs. State saves after each decision so a later failure does not repeat earlier work.
+
+`notes_move` supports `id`/`ids` + `to`, `fromFolder` + `to` + `expectedCount`, and nested
+`moves`. Original `noteId` + `folder` calls remain valid. `notes_folder` adds path creation
+and safe folder rebuilding for moves; old empty folders remain for manual removal.
+Read-blocked sources, destinations, descendants and reserved folders remain guarded.
+macOS account-scoped Notes stores and known schema variants use private snapshots;
+unsupported bodies still fall back to the app. Title-only searches use stored snippets,
+and attachment-bearing body searches use decoded surrounding text, excluding embedded
+object contents. Full reads still ask Notes for embedded content. Deep links are added
+when the synchronized note identifier is available; a newly created note may need a later
+read after the database flushes.

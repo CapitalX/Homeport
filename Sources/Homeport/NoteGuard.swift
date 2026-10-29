@@ -2,8 +2,7 @@ import Foundation
 
 /// Read protection for named Notes folders.
 ///
-/// A configured folder can keep accepting WRITES (from an automation, say)
-/// while its contents are never handed to a client. This is a
+/// Configured folders can accept writes while their contents stay private. This is a
 /// guardrail, not a security boundary: anything running as this user can open
 /// Notes.app or read the CoreData store directly, and anything that can edit
 /// policy.json can lift the gate. What it buys is that no AI client — local or
@@ -27,91 +26,34 @@ import Foundation
 /// Neither alone is sufficient; together they fail safe in both directions.
 enum NoteGuard {
 
-    /// Rebuilt lazily. Short enough that an externally-added note is picked up
-    /// quickly, long enough that a burst of queries does not re-enumerate Notes
-    /// on every call — that enumeration is an AppleScript round trip.
-    private static let ttl: TimeInterval = 60
-
-    private static var protectedIds = Set<String>()
-    private static var builtAt: Date?
-    private static var lastBuildFailed = false
-    private static let lock = NSLock()
+    private static let cache = ProtectedNotesCache { folders in
+        // Privacy refresh must never issue Apple Events or reserve the Notes lane.
+        guard let snapshot = NotesDatabase.shared.available() else { return nil }
+        return Set(snapshot.notes.filter {
+            matches(folder: $0.folder.path, blocked: folders) || folders.contains($0.folder.id)
+        }.map(\.id))
+    }
 
     static var blockedFolders: [String] { Auth.policy().readBlockedNoteFolders }
     static var isActive: Bool { !blockedFolders.isEmpty }
 
-    // MARK: - The protected set
+    static func warm() { cache.refresh(blocked: blockedFolders) }
 
-    /// Note ids currently living in a blocked folder.
-    ///
-    /// Fails CLOSED: if the set cannot be built, every note is treated as
-    /// protected. A guard that silently opens up when Notes is unreachable
-    /// would be worse than no guard, because it fails at exactly the moment
-    /// nobody is watching.
-    private static func ensureFresh() {
-        lock.lock()
-        let fresh = builtAt.map { Date().timeIntervalSince($0) < ttl } == true && !lastBuildFailed
-        lock.unlock()
-        if fresh { return }
-        guard isActive else {
-            lock.lock(); defer { lock.unlock() }
-            protectedIds = []; builtAt = Date(); lastBuildFailed = false
-            return
-        }
-        // Never hold the cache lock across Apple Events: summary registration
-        // must not wait for a Notes enumeration that has outlived its deadline.
-
-        var ids = Set<String>()
-        var failed = false
-        for folder in blockedFolders {
-            do {
-                // ids only -- search() would read every note's plaintext to
-                // build snippets we immediately discard, which is slow enough
-                // to hit the AppleScript timeout on a large folder.
-                for id in try NotesStore.noteIds(inFolder: folder) { ids.insert(id) }
-            } catch {
-                // A folder that simply does not exist is not a failure.
-                if "\(error)".contains("No folder named") { continue }
-                Log.warn("noteguard: could not enumerate \(folder): \(error); failing closed")
-                failed = true
-            }
-        }
-        lock.lock(); defer { lock.unlock() }
-        // Keep anything already registered — a note created a moment ago must
-        // not lose protection because a later refresh partially failed.
-        protectedIds.formUnion(ids)
-        if !failed { protectedIds = protectedIds.union(ids) }
-        builtAt = Date()
-        lastBuildFailed = failed
-    }
-
-    /// Build the protected set ahead of the first request.
-    static func warm() {
-        guard isActive else { return }
-        ensureFresh()
-        lock.lock(); let n = protectedIds.count; lock.unlock()
-        Log.info("noteguard: protecting \(n) note(s) in \(blockedFolders.joined(separator: ", "))")
-    }
-
-    /// Protect a note the instant it is created, without waiting for a refresh.
-    /// This is what closes the create-then-read pivot: `notes_create` returns an
-    /// id that is immediately a valid `notes_read` key.
-    static func register(id: String) {
-        lock.lock(); defer { lock.unlock() }
-        protectedIds.insert(id)
-    }
+    static func register(id: String) { cache.register(id: id) }
 
     static func isBlocked(folder: String?) -> Bool {
         guard let folder else { return false }
-        return blockedFolders.contains(folder)
+        return matches(folder: folder, blocked: blockedFolders)
+    }
+
+    static func matches(folder: String, blocked: [String]) -> Bool {
+        blocked.contains { folder == $0 || folder.hasPrefix($0 + "/") }
+            || folder.split(separator: "/").contains { blocked.contains(String($0)) }
     }
 
     static func isProtected(id: String?) -> Bool {
         guard isActive, let id else { return false }
-        ensureFresh()
-        lock.lock(); defer { lock.unlock() }
-        if lastBuildFailed { return true }   // fail closed
-        return protectedIds.contains(id)
+        return cache.isProtected(id: id, blocked: blockedFolders)
     }
 
     /// True when a result should be withheld, by either rule.
@@ -137,7 +79,7 @@ enum NoteGuard {
                        isProtectedId: (String) -> Bool, registerId: (String) -> Void) -> Any {
         guard !blockedFolders.isEmpty else { return value }
         guard var out = value as? JSONObject else { return value }
-        func isBlocked(folder: String?) -> Bool { folder.map(blockedFolders.contains) ?? false }
+        func isBlocked(folder: String?) -> Bool { folder.map { matches(folder: $0, blocked: blockedFolders) } ?? false }
         func protected(_ row: JSONObject) -> Bool {
             // App fallback knows the leaf name only. A path policy cannot be
             // verified from that, so it must withhold content rather than guess.
@@ -194,7 +136,23 @@ enum NoteGuard {
                 registerId(id)
             }
 
-        case "notes_append", "notes_move":
+        case "notes_move":
+            if let moved = out["moved"] as? [JSONObject] {
+                out["moved"] = moved.map { row -> JSONObject in
+                    guard row.string("id").map(isProtectedId) == true
+                            || isBlocked(folder: row.string("from")) else { return row }
+                    var safe = row
+                    safe["title"] = nil
+                    safe["titleWithheld"] = true
+                    return safe
+                }
+            }
+            // Keep the original single-note receipt guarded too.
+            if var note = out["note"] as? JSONObject, protected(note) {
+                note["title"] = nil; note["titleWithheld"] = true; out["note"] = note
+            }
+
+        case "notes_append":
             // Both the fresh folder and retained ids protect write receipts:
             // appending by id must never reveal a blocked note's title.
             if let note = out["note"] as? JSONObject, protected(note) {
@@ -264,14 +222,75 @@ enum NoteGuard {
                            isProtectedId: (String) -> Bool) -> String {
         guard !blockedFolders.isEmpty,
               tool.hasPrefix("notes_") || tool == "voicememos_summarize" else { return message }
-        let namesBlockedFolder = args.string("folder").map(blockedFolders.contains) ?? false
-        let namesProtectedNote = [args.string("id"), args.string("noteId")]
-            .compactMap { $0 }
-            .contains(where: isProtectedId)
+        // Folder arguments may be paths ("A/B") and the organize tools take
+        // several (`to`, `fromFolder`, `parent`, `paths`, nested `moves`), so
+        // check every component of every folder-ish string.
+        let folderKeys = ["folder", "to", "fromFolder", "parent", "path", "name"]
+        var folderRefs = folderKeys.compactMap { args.string($0) } + (args.stringArray("paths") ?? [])
+        var noteIds = [args.string("id"), args.string("noteId")].compactMap { $0 } + (args.stringArray("ids") ?? [])
+        for case let entry as JSONObject in args.array("moves") ?? [] {
+            folderRefs += ["to", "fromFolder"].compactMap { entry.string($0) }
+            noteIds += entry.stringArray("ids") ?? []
+        }
+        let namesBlockedFolder = folderRefs.contains { ref in
+            matches(folder: ref, blocked: blockedFolders)
+        }
+        let namesProtectedNote = noteIds.contains(where: isProtectedId)
         // Fails safe: an error that so much as mentions a blocked folder by
         // name is withheld, even when the arguments did not point there.
         let mentionsBlockedFolder = blockedFolders.contains { message.contains($0) }
         guard namesBlockedFolder || namesProtectedNote || mentionsBlockedFolder else { return message }
         return withheldError
+    }
+}
+
+/// Nonblocking privacy cache. Unknown, expired and failed enumerations all deny
+/// reads. Retain registered/historical ids so moves cannot lift protection.
+final class ProtectedNotesCache {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "dev.homeport.bridge.note-privacy")
+    private let load: ([String]) -> Set<String>?
+    private let ttl: TimeInterval
+    private var ids = Set<String>()
+    private var policy: [String]?
+    private var builtAt: Date?
+    private var succeeded = false
+    private var refreshing = false
+
+    init(ttl: TimeInterval = 60, load: @escaping ([String]) -> Set<String>?) {
+        self.ttl = ttl
+        self.load = load
+    }
+
+    func refresh(blocked: [String]) {
+        guard !blocked.isEmpty else { return }
+        lock.lock()
+        let fresh = policy == blocked && builtAt.map { Date().timeIntervalSince($0) < ttl } == true
+        guard !fresh, !refreshing else { lock.unlock(); return }
+        refreshing = true
+        lock.unlock()
+        queue.async {
+            let result = self.load(blocked)
+            self.lock.lock(); defer { self.lock.unlock() }
+            if let result { self.ids.formUnion(result) }
+            self.policy = blocked
+            self.builtAt = Date()
+            self.succeeded = result != nil
+            self.refreshing = false
+        }
+    }
+
+    func register(id: String) {
+        lock.lock(); defer { lock.unlock() }
+        ids.insert(id)
+    }
+
+    func isProtected(id: String, blocked: [String]) -> Bool {
+        guard !blocked.isEmpty else { return false }
+        refresh(blocked: blocked)
+        lock.lock(); defer { lock.unlock() }
+        guard succeeded, policy == blocked,
+              builtAt.map({ Date().timeIntervalSince($0) < ttl }) == true else { return true }
+        return ids.contains(id)
     }
 }

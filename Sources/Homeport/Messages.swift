@@ -280,6 +280,84 @@ enum MessagesStore {
         return out
     }
 
+    // MARK: - 1:1 threads (Reply follow-up)
+
+    struct ThreadMessage {
+        let rowId: Int
+        let fromMe: Bool
+        let text: String
+        let date: Date
+    }
+
+    /// One direct conversation: exactly one other participant, never a group.
+    struct DirectThread {
+        let chatIdentifier: String      // the other party's phone/email, stable across runs
+        let handle: String
+        let messages: [ThreadMessage]   // newest first, tapbacks excluded
+        var last: ThreadMessage { messages[0] }
+    }
+
+    /// Recent 1:1 threads with their last `perThread` real messages.
+    ///
+    /// Groups are excluded in SQL (participant count must be exactly 1), and so
+    /// are tapbacks and system rows: "Loved 'ok'" is not something anyone
+    /// expects a reply to, and counting it as the last word would hide the real
+    /// last message.
+    static func recentDirectThreads(sinceDays: Int, perThread: Int = 6) throws -> [DirectThread] {
+        try ensureReadable()
+        return try withCopy { try recentDirectThreads($0, sinceDays: sinceDays, perThread: perThread) }
+    }
+
+    static func recentDirectThreads(_ db: OpaquePointer, sinceDays: Int, perThread: Int = 6) throws -> [DirectThread] {
+        let cutoff = Int64((Date().timeIntervalSince1970 - Double(sinceDays) * 86_400 - appleEpoch)
+                           * 1_000_000_000)
+        let sql = """
+        SELECT c.chat_identifier, h.id, m.ROWID, m.is_from_me, m.text, m.attributedBody, m.date
+        FROM message m
+        JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        JOIN chat c ON c.ROWID = cmj.chat_id
+        JOIN chat_handle_join chj ON chj.chat_id = c.ROWID
+        JOIN handle h ON h.ROWID = chj.handle_id
+        WHERE m.item_type = 0
+          AND m.associated_message_type = 0
+          AND m.service = 'iMessage'
+          AND m.date >= \(cutoff)
+          AND (SELECT COUNT(*) FROM chat_handle_join x WHERE x.chat_id = c.ROWID) = 1
+        ORDER BY c.chat_identifier, m.date DESC
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw ToolError("Could not query chat.db: \(String(cString: sqlite3_errmsg(db)))")
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var order: [String] = []
+        var handles: [String: String] = [:]
+        var byChat: [String: [ThreadMessage]] = [:]
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
+            defer { status = sqlite3_step(stmt) }
+            guard let chat = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+                  let handle = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }) else { continue }
+            if byChat[chat] == nil { order.append(chat); handles[chat] = handle }
+            guard (byChat[chat]?.count ?? 0) < perThread else { continue }
+            var body = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+            if body.isEmpty, let blob = sqlite3_column_blob(stmt, 5) {
+                body = decodeAttributedBody(Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 5)))) ?? ""
+            }
+            byChat[chat, default: []].append(ThreadMessage(
+                rowId: Int(sqlite3_column_int64(stmt, 2)),
+                fromMe: sqlite3_column_int(stmt, 3) == 1,
+                text: body,
+                date: date(fromRaw: sqlite3_column_int64(stmt, 6))))
+        }
+        guard status == SQLITE_DONE else { throw ToolError("Could not finish reading direct message threads.") }
+        return order.compactMap { chat in
+            guard let msgs = byChat[chat], !msgs.isEmpty, let handle = handles[chat] else { return nil }
+            return DirectThread(chatIdentifier: chat, handle: handle, messages: msgs)
+        }
+    }
+
     /// chat ROWID -> the handles taking part in it.
     private static func chatParticipants(_ db: OpaquePointer) -> [Int: [String]] {
         let sql = """

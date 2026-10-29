@@ -145,7 +145,7 @@ final class CallDispatcher {
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
         // Orchestration waits on child replies without occupying a framework lane.
         let queue = isNotes || tool.hasPrefix("bridge_") ? workers
-            : (tool == "voicememos_summarize" ? summaries : eventKit)
+            : ((tool == "voicememos_summarize" || tool == "messages_needs_reply") ? summaries : eventKit)
         queue.async {
             guard call.begin() else { return }
             call.withContext {

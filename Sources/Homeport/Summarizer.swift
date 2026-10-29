@@ -9,14 +9,15 @@ import Foundation
 /// model's context will take in one pass.
 enum Summarizer {
 
-    /// Chunk size in words. Small enough that chunk + prompt + output stays well
-    /// inside the model's context, large enough that a topic is not split across
-    /// three chunks.
-    private static let chunkWords = 2200
-    /// Carried between chunks so a sentence spanning a boundary is not lost.
-    private static let overlapWords = 120
-    /// Below this, one pass is both cheaper and better than map-reduce.
-    private static let singlePassLimit = 2800
+    /// Chunk sizes come from `LocalLLM.budget`, because they depend on which
+    /// model answers: ~2,200-word chunks suit Qwen3-14B, but would overflow the
+    /// on-device model's ~4K-token window three times over.
+    ///
+    /// A long recording condensed at the on-device budget still yields ~4,000
+    /// words of notes, too many for one final pass, so condensing repeats until
+    /// the notes fit. Guarded to a few rounds so a model that condenses badly
+    /// cannot loop forever.
+    private static let maxCondenseRounds = 3
 
     // MARK: - Prompts
 
@@ -36,39 +37,42 @@ enum Summarizer {
 
     // MARK: - Entry point
 
-    static func summarize(transcript: String, category: RecordingCategory) throws -> JSONObject {
-        let words = transcript.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        let condensed: String
+    static func summarize(transcript: String, category: RecordingCategory,
+                          budget: LocalLLM.Budget = LocalLLM.budget,
+                          complete: (String, String, Int) throws -> String = {
+                              try LocalLLM.complete(system: $0, user: $1, maxTokens: $2)
+                          }) throws -> JSONObject {
+        var condensed = transcript
         var chunkCount = 1
+        var round = 0
 
-        if words.count > singlePassLimit {
-            let chunks = chunk(words)
-            chunkCount = chunks.count
+        while true {
+            let words = condensed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard words.count > budget.singlePassLimit, round < maxCondenseRounds else { break }
+            round += 1
+            let chunks = chunk(words, budget: budget)
+            if round == 1 { chunkCount = chunks.count }
             var notes: [String] = []
             for (index, piece) in chunks.enumerated() {
-                let note = try LocalLLM.complete(
-                    system: systemPrompt,
-                    user: """
-                    This is part \(index + 1) of \(chunks.count) of a longer transcript. \
+                let note = try complete(
+                    systemPrompt, """
+                    This is part \(index + 1) of \(chunks.count) of a longer \(round == 1 ? "transcript" : "set of notes"). \
                     Condense it into dense factual notes: topics discussed, decisions, \
                     commitments, names, numbers, dates, and anything cited. Keep \
                     everything that a final summary would need. Plain prose, no JSON.
 
-                    TRANSCRIPT PART \(index + 1):
-                    \(piece)
+                    PART \(index + 1):
+                    \(piece.joined(separator: " "))
                     """,
-                    maxTokens: 900)
+                    budget.mapTokens)
                 notes.append("--- part \(index + 1) ---\n" + note.trimmingCharacters(in: .whitespacesAndNewlines))
             }
             condensed = notes.joined(separator: "\n\n")
-        } else {
-            condensed = transcript
         }
 
-        let raw = try LocalLLM.complete(
-            system: systemPrompt,
-            user: extractionPrompt(for: category) + "\n\nTRANSCRIPT:\n" + condensed,
-            maxTokens: 1800)
+        let raw = try complete(
+            systemPrompt, extractionPrompt(for: category) + "\n\nTRANSCRIPT:\n" + condensed,
+            budget.reduceTokens)
 
         guard var object = LocalLLM.extractJSON(raw) else {
             throw ToolError("The local model did not return usable JSON. First 200 characters: \(raw.prefix(200))")
@@ -77,14 +81,14 @@ enum Summarizer {
         return object
     }
 
-    private static func chunk(_ words: [String]) -> [[String].SubSequence] {
+    static func chunk(_ words: [String], budget: LocalLLM.Budget) -> [[String].SubSequence] {
         var out: [[String].SubSequence] = []
         var start = 0
         while start < words.count {
-            let end = min(start + chunkWords, words.count)
+            let end = min(start + budget.chunkWords, words.count)
             out.append(words[start..<end])
             if end == words.count { break }
-            start = end - overlapWords
+            start = end - budget.overlapWords
         }
         return out
     }

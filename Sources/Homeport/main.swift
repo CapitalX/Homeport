@@ -30,6 +30,7 @@ Disclaim.reexecIfNeeded()
 // survive it. Note the listener is created AFTER the re-exec above -- binding a
 // socket before it would leave it in the discarded first image.
 Log.info("starting homeport (pid \(getpid()))")
+BridgeQueue.background.async { NotesDatabase.sweepStaleCopies() }
 let server = MCPServer()
 
 let env = ProcessInfo.processInfo.environment

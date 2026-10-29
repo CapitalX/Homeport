@@ -31,7 +31,7 @@ final class MCPServer {
         self.dispatcher = dispatcher
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all + SummaryTools.all
-            + MessageTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all)
+            + MessageTools.all + CircleBackTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool.
         //
         // It was accepted from the start (stripped in handleToolCall before the
