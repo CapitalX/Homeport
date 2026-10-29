@@ -18,8 +18,8 @@ jobs:
     # `#available(macOS 26.0, *)` guards keep the binary running on macOS 14,
     # but they cannot make the symbols compile against an older SDK.
     #
-    # Runs on the Mac mini's own runner (the agents account), not a hosted macOS machine: hosted macOS minutes are
-    # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the mini's one-at-a-time
+    # Runs on a self-hosted macOS runner, not a hosted macOS machine: hosted macOS minutes are
+    # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the runner host's one-at-a-time
     # Xcode queue, so the timeout includes the wait.
     if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX"]'), github.event.pull_request.user.login)
     runs-on: [self-hosted, macOS, homeport]
