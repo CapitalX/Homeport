@@ -20,8 +20,7 @@ import Network
 ///   GET    /mcp  → 405 (the spec permits declining to offer SSE)
 ///   DELETE /mcp  → 204
 ///
-/// Connections are accepted concurrently but every dispatch hops onto one serial
-/// queue, preserving the single-request-at-a-time invariant `MCPServer` documents.
+/// Connections dispatch through the shared lane/deadline layer after authorization.
 final class HTTPTransport {
 
     private let server: MCPServer
@@ -30,10 +29,6 @@ final class HTTPTransport {
         case tcp(NWListener, NWEndpoint.Port)
         case unix(UnixSocketListener)
     }
-    /// The invariant. Everything that touches EventKit/Contacts runs here.
-    /// Shared with the background observer so both honour one invariant. See
-    /// `BridgeQueue`.
-    private let dispatchQueue = BridgeQueue.eventKit
     private let acceptQueue = DispatchQueue(label: "dev.homeport.bridge.accept")
 
     /// The socket listener. Throws (with a reason to log) rather than serve from
@@ -105,8 +100,8 @@ final class HTTPTransport {
     }
 
     /// The whole request (headers and body) must arrive within this, or the
-    /// connection gets a 408. It bounds receiving only: a slow tool call after
-    /// that (a Notes launch takes about a minute) is not cut off. (A var for tests.)
+    /// connection gets a 408. Complete calls then get their own execution budget.
+    /// (A var for tests.)
     static var receiveDeadline: TimeInterval = 30
 
     /// Accumulate until headers plus the full Content-Length body have arrived.
@@ -240,24 +235,10 @@ final class HTTPTransport {
         let toolName = (msg.object("params") ?? [:]).string("name")
         Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
 
-        // Serialize: this is where the single-threaded invariant is enforced.
-        //
-        // Except for what touches no framework. The handshake and discovery
-        // methods never do, and bridge_ping is built to answer while the queue
-        // is busy -- it reports what the queue is busy WITH -- so a client can
-        // tell a wedged bridge from a sleeping Mac. Everything else waits its turn.
-        let direct = method != "tools/call" || toolName == "bridge_ping"
-        (direct ? BridgeQueue.background : dispatchQueue).async { [weak self] in
-            guard let self else { return }
-            var reply: JSONObject?
-            let who = Auth.nodeName(for: caller) ?? caller.address
-            self.server.handle(msg, caller: who) { reply = $0 }
+        let who = Auth.nodeName(for: caller) ?? caller.address
+        server.dispatch(msg, caller: who) { [self] reply in
             // Notifications produce no reply; 202 is the spec's answer for those.
-            if let reply {
-                self.respond(conn, status: 200, json: reply)
-            } else {
-                self.respond(conn, status: 202, json: nil)
-            }
+            respond(conn, status: reply == nil ? 202 : 200, json: reply)
         }
     }
 

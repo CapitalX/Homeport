@@ -49,9 +49,17 @@ enum NoteGuard {
     /// would be worse than no guard, because it fails at exactly the moment
     /// nobody is watching.
     private static func ensureFresh() {
-        lock.lock(); defer { lock.unlock() }
-        if let builtAt, Date().timeIntervalSince(builtAt) < ttl, !lastBuildFailed { return }
-        guard isActive else { protectedIds = []; builtAt = Date(); lastBuildFailed = false; return }
+        lock.lock()
+        let fresh = builtAt.map { Date().timeIntervalSince($0) < ttl } == true && !lastBuildFailed
+        lock.unlock()
+        if fresh { return }
+        guard isActive else {
+            lock.lock(); defer { lock.unlock() }
+            protectedIds = []; builtAt = Date(); lastBuildFailed = false
+            return
+        }
+        // Never hold the cache lock across Apple Events: summary registration
+        // must not wait for a Notes enumeration that has outlived its deadline.
 
         var ids = Set<String>()
         var failed = false
@@ -68,6 +76,7 @@ enum NoteGuard {
                 failed = true
             }
         }
+        lock.lock(); defer { lock.unlock() }
         // Keep anything already registered — a note created a moment ago must
         // not lose protection because a later refresh partially failed.
         protectedIds.formUnion(ids)
@@ -235,6 +244,8 @@ enum NoteGuard {
     /// itself safely, any Notes-touching call that involves a protected note or
     /// folder has its error replaced wholesale.
     static func scrubError(tool: String, args: JSONObject, message: String) -> String {
+        // This fixed, content-free refusal must never enumerate Notes for an id.
+        guard message != NotesLane.busyMessage else { return message }
         guard isActive else { return message }
         let out = scrubError(tool: tool, args: args, message: message,
                              blockedFolders: blockedFolders,

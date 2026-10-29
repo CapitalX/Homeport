@@ -80,23 +80,25 @@ Order inside `handleToolCall`: strip `idempotencyKey` → idempotency replay (ca
 name just before the handler call), because a nested call needs the caller's identity and the chokepoint, and only the
 server has both. `MCPServer.callTool` runs one nested call through `handleToolCall` and returns the content text plus
 `isError`, so a nested call is a direct call in every respect: argument check, guards, audit line, idempotency slot.
-`BridgeTools` holds only the schemas and the `JobStore`. A job is dispatched onto `BridgeQueue.eventKit` with
-`async` — the same serial queue, so it runs in turn, never beside a request — and both transports now put requests on
-that queue (stdio with `sync` from its read loop), which is what makes jobs work over stdio too. Jobs are owned by the
-caller slot (`BridgeTools.owner`, same shape as `Idempotency`'s), kept an hour, in memory only. A stored job result
-was filtered by `NoteGuard` when it was produced and is not re-filtered on read, unlike an idempotency replay; the
-hour of retention is the window. Nesting is one level: a batch may not contain a batch or a job; a job may run a batch.
+`BridgeTools` holds only the schemas and the `JobStore`. Batches coordinate on background workers and dispatch
+children onto their domain lanes, preserving order and inheriting the batch's remaining deadline. A batch with any
+mutating child gets the write budget. Jobs use the same dispatcher with an independent 20-minute background budget (the watchdog ceiling), inherited
+by their batch children, so long model/shortcut work can finish. They can be cancelled until their lane admits them. Job status/result/list/cancel never wait behind application work.
+Jobs are owned by the caller slot (`BridgeTools.owner`, same shape as `Idempotency`'s), kept an hour, in memory only.
+A stored job result was filtered by `NoteGuard` when produced and is not re-filtered on read, unlike an idempotency
+replay; the hour of retention is the window. Nesting is one level: a batch may not contain a batch or a job; a job
+may run a batch. A job timeout, like a direct timeout, does not cancel running work; late write successes still enter
+the guarded idempotency cache, while the job retains the timeout result and reconciliation guidance.
 
-**What the serial queue is doing is observable.** `MCPServer.handle` wraps every `tools/call` except `bridge_ping` in
-`BridgeLoad.track`, and a running job marks itself the same way, so `BridgeLoad.inFlight` names the call everyone is
-waiting behind. `HTTPTransport.handle` answers the handshake, discovery and `bridge_ping` on the background queue
-instead of the serial one — ping touches no framework instance (authorization statuses are class methods; Notes has its
-own lock) — so a wedged bridge still answers and says what it is wedged on (`load.inFlight`). Do not route anything
-that touches an Apple framework instance past the serial queue. `Watchdog` (HTTP only) logs a call after 60 s and
-`exit(70)`s the process after 20 minutes — above `LocalLLM.complete`'s 900 s wait and `shortcuts_run`'s 300 s cap —
-because nothing can interrupt a thread blocked inside a framework and `KeepAlive` restarts only a process that has
-exited. `KeepWarm` (HTTP only) launches Notes, builds the `NoteGuard` set and touches EventKit/Contacts at start and
-every ten minutes, never prompting (only capabilities already granted), and `bridge_ping` reports the last pass as `warm`.
+**Outstanding work is observable.** `MCPServer.handle` wraps every `tools/call` except `bridge_ping` in
+`BridgeLoad.track`. Each call owns a token until the underlying work returns, even after its reply times out.
+`load.inFlight` reports the oldest outstanding call, so a faster lane cannot hide a stuck one from the watchdog.
+Both transports use the shared dispatcher; handshake, discovery, ping and job controls bypass application queues.
+`Watchdog` (HTTP only) logs outstanding work after 60 s and `exit(70)`s after 20 minutes, allowing launchd to restart
+work that cannot be interrupted inside a framework. `KeepWarm` (automatic over HTTP, or requested by `warm:true`)
+runs one pass at a time at startup and every ten minutes. Notes and its read guard take the Notes lane;
+EventKit/Contacts warm independently on their own queue, only for already-granted capabilities. Warm-up work is
+tracked by the same watchdog. Ping reports `warm` and `notesLane` without waiting for either framework.
 
 ### The security layers, and what each one actually is
 
@@ -136,7 +138,7 @@ the other turns into a red build rather than a field the bulk path rejects as un
 
 - **stdout is the JSON-RPC stream.** All diagnostics go to stderr via `Log` (prefix `[homeport]`).
 - **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story. Nothing shells out to a JSON tool either; parsing is `JSONSerialization` throughout. **The one exception is `/usr/bin/shortcuts`**, which has no in-process equivalent: it is spawned only from `ShortcutsTools.runCLI`, always with a hard deadline. Do not add a second call site, and do not use that one as precedent for anything touching a TCC-guarded domain.
-- **One request at a time.** HTTP accepts concurrently but every dispatch hops onto one serial queue. Handlers may assume no concurrency.
+- **Domain lanes and deadlines.** Both transports enter `MCPServer.dispatch` / `CallDispatcher`: reads get 15 seconds and writes 45 seconds, including queue time. EventKit and Contacts stay on `BridgeQueue.eventKit`; Notes handlers, warm-up and Apple Events use `BridgeQueue.notes`, rejecting contention immediately. Summaries have their own serial queue and hop to EventKit for reminders. `bridge_ping` bypasses application queues and never probes Notes or the model synchronously. Shared mutable state must be locked. A transport timeout cannot cancel an Apple Event: retain its lane until it returns, suppress late replies, and still cache guarded late successes for idempotency replay. Only fixed, content-free deadline/busy messages use `respondTool`'s unavailable outcome, which must never enumerate Notes for error scrubbing.
 - **No version bumps; add a change note.** A pull request never edits `server.json`'s `version`, `Version.current` or `CHANGELOG.md`: it adds `changes/<topic>.md` with `./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"`, and main's release step writes the version and the changelog (a feature makes a minor release, fixes a patch). CI checks this on every pull request (`scripts/change-notes check`); a change users won't notice gets the `no-release-note` label instead. `Version.payload` is not the release version: raise it in the pull request that changes a response shape. `scripts/change-notes` is a copy of a shared tool: don't edit it here.
 - **Read-only against Voice Memos.** `CloudRecordings.db` is copied (with `-wal`/`-shm`) to a temp dir and read there; never opened in place.
 - **Summaries in a confidential category never return to the caller.** They are written straight into Notes. `confirmMayLeaveMachine: true` is the deliberate escape hatch. This rule is enforced in code — do not "helpfully" return the text.

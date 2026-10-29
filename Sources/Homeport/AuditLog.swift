@@ -41,7 +41,9 @@ enum AuditLog {
                        transport: String,
                        outcome: String,
                        ms: Int,
-                       detail: [String: Any] = [:]) {
+                       detail: [String: Any] = [:],
+                       to url: URL = AuditLog.url) {
+        lock.lock(); defer { lock.unlock() }
         var entry: [String: Any] = [
             "ts": stamp.string(from: Date()),
             "transport": transport,
@@ -57,9 +59,8 @@ enum AuditLog {
         var line = data
         line.append(0x0A)
 
-        lock.lock(); defer { lock.unlock() }
         do {
-            try rotateIfNeeded()
+            try rotateIfNeeded(at: url)
             let fm = FileManager.default
             if !fm.fileExists(atPath: url.path) {
                 try fm.createDirectory(at: url.deletingLastPathComponent(),
@@ -83,7 +84,7 @@ enum AuditLog {
     /// Size rather than date because the write rate here is driven by how much
     /// the bridge is used, not by the calendar — a daily file would be empty for
     /// weeks and then truncate a busy afternoon.
-    private static func rotateIfNeeded() throws {
+    private static func rotateIfNeeded(at url: URL) throws {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int, size >= maxBytes else { return }

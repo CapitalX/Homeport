@@ -9,15 +9,14 @@ typealias Responder = (JSONObject) -> Void
 /// Minimal, dependency-free MCP server (JSON-RPC 2.0). Transport-agnostic: see
 /// `StdioTransport` and `HTTPTransport` for the two ways in.
 ///
-/// One request is handled at a time — EventKit/Contacts calls are cheap and this
-/// is a single-user tool, so there is no need for concurrency. HTTP accepts
-/// connections in parallel but funnels every dispatch through one serial queue,
-/// which preserves this invariant exactly.
+/// Transports enter through dispatch(), which owns lane selection and deadlines.
+/// handle() is synchronous within a lane; shared caches protect their own state.
 final class MCPServer {
     private let protocolVersionDefault = "2025-06-18"
     private let tools: [Tool]
     private let toolIndex: [String: Tool]
     private let prompts: [PromptTemplate]
+    private let dispatcher: CallDispatcher
 
     /// Exposed for bridge_ping, so the advertised count comes from the real
     /// registry rather than a hand-maintained constant that can drift.
@@ -28,10 +27,11 @@ final class MCPServer {
     /// would drift, and the drift is exactly what the test exists to catch.
     static private(set) var registeredToolNames: [String] = []
 
-    init() {
-        let raw = ReminderTools.all + CalendarTools.all + ContactTools.all
+    init(tools override: [Tool]? = nil, dispatcher: CallDispatcher = .shared) {
+        self.dispatcher = dispatcher
+        let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all + SummaryTools.all
-            + MessageTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all
+            + MessageTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool.
         //
         // It was accepted from the start (stripped in handleToolCall before the
@@ -41,7 +41,8 @@ final class MCPServer {
         // one. Injected here rather than hand-added to 15 schemas so it cannot
         // drift as tools are added.
         let all = raw.map { tool -> Tool in
-            guard Auth.requiredScope(forTool: tool.name) != .read else { return tool }
+            guard Auth.requiredScope(forTool: tool.name) != .read
+                    || Auth.actionScopes[tool.name] != nil else { return tool }
             var schema = tool.inputSchema
             var props = schema.object("properties") ?? [:]
             props["idempotencyKey"] = Schema.string(
@@ -55,29 +56,74 @@ final class MCPServer {
         self.tools = all
         self.toolIndex = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
         self.prompts = PromptTemplate.all
-        MCPServer.registeredToolCount = all.count
-        MCPServer.registeredToolNames = all.map { $0.name }
+        if override == nil {
+            MCPServer.registeredToolCount = all.count
+            MCPServer.registeredToolNames = all.map { $0.name }
+        }
     }
 
     /// Parse one raw JSON-RPC line and dispatch it. Shared by every transport so
     /// the parse-error behavior stays identical across them.
-    func handleRawLine(_ raw: String, respondWith send: Responder) {
+    func handleRawLine(_ raw: String, respondWith send: @escaping Responder,
+                       completed: @escaping () -> Void = {}) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return }
+        if trimmed.isEmpty { completed(); return }
         guard let data = trimmed.data(using: .utf8),
               let msg = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             emitParseError(trimmed, respondWith: send)
+            completed()
             return
         }
-        handle(msg, respondWith: send)
+        dispatch(msg) { reply in
+            if let reply { send(reply) }
+            completed()
+        }
+    }
+
+    /// Some clients double-encode arguments; budgets and handlers must agree.
+    static func arguments(in params: JSONObject) -> JSONObject {
+        let args = params.object("arguments") ?? [:]
+        if args.isEmpty, let raw = params.string("arguments"),
+           let data = raw.data(using: .utf8),
+           let decoded = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject {
+            return decoded
+        }
+        return args
     }
 
     // MARK: - Dispatch
 
+    func dispatch(_ msg: JSONObject, caller: String? = nil,
+                  dispatcher: CallDispatcher? = nil, job: String? = nil,
+                  beforeStart: @escaping () -> Bool = { true },
+                  completion: @escaping (JSONObject?) -> Void) {
+        let started = Date()
+        (dispatcher ?? self.dispatcher).submit(msg, work: {
+            var reply: JSONObject?
+            self.handle(msg, caller: caller, job: job) { reply = $0 }
+            return reply
+        }, backgroundJob: job != nil, beforeStart: beforeStart, unavailable: { notes, didStart in
+            let params = msg.object("params") ?? [:]
+            let name = params.string("name") ?? ""
+            let mutating = Auth.requiredScopes(forTool: name, arguments: Self.arguments(in: params)) != [.read]
+            var message = notes ? NotesLane.busyMessage
+                : "TIMEOUT: Call exceeded its deadline. Try again in a moment."
+            if didStart && mutating {
+                message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
+            } else if !didStart {
+                message += " This call did not start."
+            }
+            var reply: JSONObject = [:]
+            self.respondTool(msg["id"], tool: name, args: Self.arguments(in: params),
+                             caller: caller, started: started, outcome: .unavailable(message)) { reply = $0 }
+            return reply
+        }, completion: completion)
+    }
+
     /// `caller` is the enrolled node name when the request arrived over HTTP.
     /// stdio leaves it nil and audits as "local", which is accurate: reaching
     /// stdio already means being able to run this binary as the user.
-    func handle(_ msg: JSONObject, caller: String? = nil, respondWith send: Responder) {
+    func handle(_ msg: JSONObject, caller: String? = nil, job: String? = nil, respondWith send: Responder) {
         let method = msg.string("method") ?? ""
         let id = msg["id"]                       // nil for notifications
         let hasId = id != nil && !(id is NSNull)
@@ -97,12 +143,11 @@ final class MCPServer {
 
         case "tools/call":
             let params = msg.object("params") ?? [:]
-            // Marked as the call in flight, except bridge_ping: it is answered
-            // off the serial queue precisely so it can report what is on it.
+            // Keep tracking actual work even after its transport deadline.
             guard params.string("name") != "bridge_ping" else {
                 return handleToolCall(id, params: params, caller: caller, send)
             }
-            let reply = BridgeLoad.track(msg, caller: caller) {
+            let reply = BridgeLoad.track(msg, caller: caller, job: job) {
                 var out: JSONObject?
                 handleToolCall(id, params: params, caller: caller) { out = $0 }
                 return out
@@ -152,15 +197,7 @@ final class MCPServer {
                                 _ send: Responder) {
         let started = Date()
         let name = params.string("name") ?? ""
-        var args = params.object("arguments") ?? [:]
-        // Defensive: some clients double-encode `arguments` as a JSON string
-        // instead of an object. Decode it rather than treating every field as
-        // missing.
-        if args.isEmpty, let raw = params.string("arguments"),
-           let data = raw.data(using: .utf8),
-           let decoded = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject {
-            args = decoded
-        }
+        var args = Self.arguments(in: params)
         guard let tool = toolIndex[name] else {
             respondError(id, code: -32602, message: "Unknown tool: \(name)", send)
             return
@@ -172,7 +209,17 @@ final class MCPServer {
         // should never see it.
         let idempotencyKey = args.string("idempotencyKey")
         args.removeValue(forKey: "idempotencyKey")
-        let mutating = Auth.requiredScope(forTool: name) != .read
+        let mutating = Auth.requiredScope(forTool: name, arguments: args) != .read
+
+        if let idempotencyKey, mutating,
+           !Idempotency.begin(key: idempotencyKey, caller: caller) {
+            respondTool(id, tool: name, args: args, caller: caller, started: started,
+                        outcome: .unavailable("BUSY: A call with this idempotencyKey is still running. Try again in a moment."), send)
+            return
+        }
+        defer {
+            if let idempotencyKey, mutating { Idempotency.end(key: idempotencyKey, caller: caller) }
+        }
 
         if let idempotencyKey, mutating {
             switch Idempotency.replay(key: idempotencyKey, tool: name, caller: caller, args: args) {
@@ -248,16 +295,23 @@ final class MCPServer {
     /// what a direct caller would have seen -- the content text and whether it
     /// was an error -- so a batch or job result can carry it verbatim.
     func callTool(_ name: String, arguments: JSONObject, caller: String?) -> (text: String, isError: Bool) {
+        let done = DispatchSemaphore(value: 0)
         var out = (text: "Error: no response", isError: true)
-        handleToolCall(nil, params: ["name": name, "arguments": arguments], caller: caller) { reply in
-            if let error = reply.object("error") {
-                out = ("Error: " + (error.string("message") ?? "unknown error"), true)
-            } else if let result = reply.object("result") {
-                let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
-                out = (text, result.bool("isError") ?? false)
-            }
+        dispatch(["method": "tools/call", "params": ["name": name, "arguments": arguments]], caller: caller) { reply in
+            out = Self.toolResult(reply)
+            done.signal()
         }
+        done.wait()
         return out
+    }
+
+    private static func toolResult(_ reply: JSONObject?) -> (text: String, isError: Bool) {
+        if let error = reply?.object("error") {
+            return ("Error: " + (error.string("message") ?? "unknown error"), true)
+        }
+        guard let result = reply?.object("result") else { return ("Error: no response", true) }
+        return ((result["content"] as? [JSONObject])?.first?.string("text") ?? "",
+                result.bool("isError") ?? false)
     }
 
     private func batch(_ args: JSONObject, caller: String?) throws -> Any {
@@ -275,6 +329,8 @@ final class MCPServer {
         var results: [JSONObject] = []
         var failed = 0, skipped = 0
         for (index, call) in calls.enumerated() {
+            // A timed-out batch must never start a later write.
+            try CallDeadline.check()
             if stopOnError && failed > 0 {
                 results.append(["index": index, "tool": call.tool, "skipped": true])
                 skipped += 1
@@ -312,14 +368,14 @@ final class MCPServer {
             }
             let arguments = args.object("arguments") ?? [:]
             let (job, queuedAhead) = try store.create(tool: tool, owner: owner)
-            // The same serial queue as every direct call, behind whatever is
-            // already waiting: a job is a deferred call, not a concurrent one.
-            BridgeQueue.eventKit.async { [weak self] in
-                guard let self, store.markRunning(job.id) else { return }
-                BridgeLoad.begin(tool: tool, caller: caller, job: job.id)
-                let (text, isError) = self.callTool(tool, arguments: arguments, caller: caller)
-                BridgeLoad.end(isError: isError)
-                store.finish(job.id, text: text, isError: isError)
+            // The job has its own budget, independent of the short start request.
+            BridgeQueue.background.async {
+                self.dispatch(["method": "tools/call", "params": ["name": tool, "arguments": arguments]],
+                              caller: caller, job: job.id, beforeStart: { store.markRunning(job.id) }) { reply in
+                    guard let reply else { return } // cancelled before admission
+                    let (text, isError) = Self.toolResult(reply)
+                    store.finish(job.id, text: text, isError: isError)
+                }
             }
             return [
                 "jobId": job.id, "tool": tool, "state": JobStore.State.queued.rawValue,
@@ -379,6 +435,8 @@ final class MCPServer {
         case replayed(Any)
         /// An error message, without the "Error: " prefix.
         case failure(String)
+        /// Fixed server text only: must not ask a busy Notes app to scrub a deadline.
+        case unavailable(String)
     }
 
     /// The one place a tool's output reaches a caller, and the only place the
@@ -426,6 +484,9 @@ final class MCPServer {
                 text = JSON.pretty(value)
             }
             isError = false
+        case .unavailable(let message):
+            text = "Error: " + message
+            isError = true
         case .failure(let message):
             text = "Error: " + NoteGuard.scrubError(tool: tool, args: args, message: message)
             isError = true

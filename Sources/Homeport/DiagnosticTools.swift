@@ -22,14 +22,11 @@ enum DiagnosticTools {
         Health check. No side effects, no writes. Returns server version, tool count, and the \\
         live authorization status of each capability (calendar, reminders, contacts, notes, \\
         messages, voicememos) so a failure can be attributed to a missing grant rather than to \\
-        bad arguments or an unreachable Mac. Answers even while another call has the bridge \\
-        busy: `load` says what is running now and for how long (`inFlight`), how many background \\
-        jobs are queued, and the call and error counts since start; `warm` is the last keep-warm \\
-        pass (Notes, EventKit and Contacts are pre-launched at start and every ten minutes over \\
-        HTTP). Set `warm` true to also probe the Notes AppleScript path now (slower, once).
+        bad arguments or an unreachable Mac. Reports Notes lane state, load, and the last keep-warm pass. \
+        Set `warm` true to request a background keep-warm pass; the probe always returns immediately.
         """,
         inputSchema: Schema.object([
-            "warm": Schema.boolean("Also warm the Notes/AppleScript path (slower, but only once)")
+            "warm": Schema.boolean("Request a background keep-warm pass without waiting")
         ]),
         handler: { args in
             var capabilities: JSONObject = [
@@ -38,22 +35,12 @@ enum DiagnosticTools {
                 "contacts": describeContacts(CNContactStore.authorizationStatus(for: .contacts)),
             ]
 
-            // Notes and Messages have no status API -- automation is only
-            // observable by trying it, so report what a probe actually found
-            // rather than guessing.
             if args.bool("warm") == true {
-                let started = Date()
-                do {
-                    _ = try NotesStore.folders()
-                    capabilities["notes"] = "ok (warmed in \(String(format: "%.1f", Date().timeIntervalSince(started)))s)"
-                } catch let e as ToolError {
-                    capabilities["notes"] = "unavailable: \(e.message.prefix(120))"
-                } catch {
-                    capabilities["notes"] = "unavailable: \(error.localizedDescription)"
+                BridgeQueue.background.async {
+                    KeepWarm.pass()
                 }
-            } else {
-                capabilities["notes"] = "not probed (pass warm:true)"
             }
+            capabilities["notes"] = "not probed (warm:true requests background warm-up)"
 
             // Full Disk Access, which gates Voice Memos and Messages history.
             let fdaOK = (try? MessagesStore.ensureReadable()) != nil
@@ -61,9 +48,8 @@ enum DiagnosticTools {
             capabilities["voicememos"] = FileManager.default.isReadableFile(
                 atPath: VoiceMemoStore.recordingsURL.path) ? "ok" : "unavailable: Full Disk Access not granted"
 
-            // The only capability that depends on something outside this Mac.
-            // Reported here so "why did summarize hang" is one call to answer.
-            capabilities["localModel"] = LocalLLM.reachabilitySummary()
+            // A network probe here would make the immediate health check wait.
+            capabilities["localModel"] = "not probed (health checks never wait on the model)"
 
             return [
                 "ok": true,
@@ -75,6 +61,7 @@ enum DiagnosticTools {
                 "time": ISO8601DateFormatter().string(from: Date()),
                 "capabilities": capabilities,
                 "idempotencyKeysCached": Idempotency.count,
+                "notesLane": BridgeQueue.notes.status,
                 "load": BridgeLoad.snapshot(),
                 "warm": KeepWarm.last
             ]
@@ -119,6 +106,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 6
+    static let payload = 7
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

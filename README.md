@@ -117,8 +117,8 @@ only written to Notes. That privacy rule is configuration, enforced in the
 bridge.
 
 > ⚠️ `voicememos_summarize` and `reminders_route` need an OpenAI-compatible model
-> endpoint, which may run on this Mac or elsewhere; `shortcuts_fetch` reads from iCloud. `bridge_ping` reports the model endpoint as a
-> capability, so an unreachable one shows up as a diagnosis rather than a hang.
+> endpoint, which may run on this Mac or elsewhere; `shortcuts_fetch` reads from iCloud.
+> `bridge_ping` does not probe the model endpoint, so health checks stay immediate.
 
 ---
 
@@ -242,11 +242,14 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 
 A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
 `idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
-of the tool it runs, so a read-only node can batch reads and nothing else. Jobs run in turn on the same
-one-at-a-time queue as direct calls (a job is a deferred call, not a concurrent one), belong to the caller that
-started them, live in memory only, and are kept for an hour after finishing. Use a job for anything a client will
-not wait for: `voicememos_transcribe`, `voicememos_summarize`, `shortcuts_run`, `reminders_route`, or a batch of
-many writes.
+of the tool it runs, so a read-only node can batch reads and nothing else. Each nested call uses its domain's lane;
+Notes jobs cannot block Calendar or job status checks. Batches run in order and share a 15-second read or 45-second
+write deadline; a batch with any mutating call gets the write budget. Job work has a separate 20-minute budget, including lane queue time, shared with its batch children; this lets
+long model and shortcut work finish while the start/status requests still obey the normal transport deadlines.
+Jobs can be cancelled before admission.
+Jobs belong to their caller, live in memory only, and are kept for an hour after finishing. A timed-out job retains
+the timeout result; running writes may still complete, so check the result and reuse the nested call's
+`idempotencyKey` when retrying. Late successful writes remain available through that key.
 
 ```json
 {"name": "bridge_batch", "arguments": {"calls": [
@@ -464,9 +467,11 @@ codesign -d --entitlements - bin/Homeport.app
 
 **One capability works, a new one silently fails.** An existing grant short-circuits the request and masks a missing entitlement on a *different* capability. Check each independently with `bridge_ping`.
 
-**Everything hangs for about a minute after a restart.** The first Apple Event has to launch Notes.app. Over HTTP, Homeport launches Notes and connects to EventKit and Contacts in the background at startup and again every ten minutes (so a quit Notes.app is relaunched before anyone needs it); `bridge_ping` reports the last pass as `warm`. A Notes call made in the first minute may still wait. The stdio transport does not pre-warm.
+**Notes is busy after a restart.** The first Apple Event has to launch Notes.app. HTTP warms Notes and EventKit/Contacts independently at startup and every ten minutes; `bridge_ping` with `warm:true` requests the same background pass and reports its progress as `warm`. Other tools keep answering. `bridge_ping.notesLane` reports `state` (`idle` or `busy`), `busySince` (ISO timestamp or null), and `lastCallMs` (last completed lane reservation, or null before the first one).
 
-**Every call times out, but the Mac is up.** Ask `bridge_ping`: it answers even while another call has the bridge busy, and `load.inFlight` names that call and how long it has run. A call stuck past 20 minutes — longer than any tool is allowed — ends the process on purpose (`watchdog-exit` in the audit log) and launchd restarts it within seconds; a shorter stall is logged after a minute in `homeport.err.log`.
+**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. Notes returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event keeps its lane busy until the HTTP watchdog restarts the process, but cannot hold up the other domains.
+
+**Every call times out, but the Mac is up.** Ask `bridge_ping`: it answers even while another call has the bridge busy, and `load.inFlight` names the oldest outstanding call (including warm-up) and how long it has run, even after its reply times out. A call stuck past 20 minutes — longer than any tool is allowed — ends the process on purpose (`watchdog-exit` in the audit log) and launchd restarts it within seconds; a shorter stall is logged after a minute in `homeport.err.log`.
 
 **`Not sent. Recipient is not enrolled.`** Working as designed — add the handle to `allowedRecipients` in `policy.json` and restart.
 
@@ -478,7 +483,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
 
-**One request at a time.** HTTP accepts connections in parallel, but every tool call funnels through one serial queue, so handlers may assume no concurrency. Background jobs run on that same queue, in turn. Only the handshake, discovery and `bridge_ping` answer off it, which is what lets a client tell a wedged bridge from a sleeping Mac; a watchdog ends a process whose current call has run for 20 minutes so launchd brings back a working one.
+**Separate Notes lane.** Both transports share a dispatcher. EventKit, Contacts and ordinary tools keep the serial EventKit queue shared with the reminder observer. Notes handlers, warm-up and Apple Events share a separate reservation; summaries run on their own serial queue and hop onto EventKit only to create reminders. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs.
 
 **One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a read-blocked folder or note are replaced with a generic refusal, since an AppleScript error can echo a note's title back.
 

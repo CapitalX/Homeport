@@ -80,8 +80,20 @@ final class BridgeToolsTests: XCTestCase {
 
     // MARK: - bridge_job
 
-    /// Everything queued on the serial queue so far has run once this returns.
-    private func drainQueue() { BridgeQueue.eventKit.sync {} }
+    private func waitForJob(_ id: String) throws {
+        let finished = expectation(description: "job completed")
+        DispatchQueue.global().async {
+            let end = Date().addingTimeInterval(2)
+            while Date() < end {
+                if (try? JobStore.shared.get(id, owner: BridgeTools.owner("laptop")))?.state.isFinished == true {
+                    finished.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        wait(for: [finished], timeout: 3)
+    }
 
     func testJobRunsInTurnAndItsResultIsReadableByItsOwnerOnly() throws {
         let server = MCPServer()
@@ -89,7 +101,7 @@ final class BridgeToolsTests: XCTestCase {
                                            ["action": "start", "tool": "bridge_ping"]))
         let id = try XCTUnwrap(started.string("jobId"))
         XCTAssertEqual(started.string("state"), "queued")
-        drainQueue()
+        try waitForJob(id)
 
         let status = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "status", "jobId": id]))
         XCTAssertEqual(status.string("state"), "done")
@@ -118,7 +130,7 @@ final class BridgeToolsTests: XCTestCase {
                                            ["action": "start", "tool": "reminders_query",
                                             "arguments": ["bogus": 1] as JSONObject]))
         let id = try XCTUnwrap(started.string("jobId"))
-        drainQueue()
+        try waitForJob(id)
         let result = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
         XCTAssertEqual(result.string("state"), "failed")
         XCTAssertEqual(result.bool("isError"), true)
@@ -133,7 +145,7 @@ final class BridgeToolsTests: XCTestCase {
         defer { gate.signal() }
 
         let started = try payload(try call(server, caller: "laptop", "bridge_job",
-                                           ["action": "start", "tool": "bridge_ping"]))
+                                           ["action": "start", "tool": "reminders_query", "arguments": ["bogus": 1] as JSONObject]))
         let id = try XCTUnwrap(started.string("jobId"))
         let before = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
         XCTAssertEqual(before.string("state"), "queued")
@@ -142,7 +154,7 @@ final class BridgeToolsTests: XCTestCase {
         let cancelled = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "cancel", "jobId": id]))
         XCTAssertEqual(cancelled.string("state"), "cancelled")
         gate.signal()
-        drainQueue()
+        try waitForJob(id)
         let after = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "status", "jobId": id]))
         XCTAssertEqual(after.string("state"), "cancelled")
         XCTAssertNil(after["startedAt"], "a cancelled job must not have run")

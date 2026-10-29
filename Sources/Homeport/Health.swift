@@ -2,16 +2,8 @@ import Contacts
 import EventKit
 import Foundation
 
-/// What the one serial queue is doing right now.
-///
-/// Every tool call runs on `BridgeQueue.eventKit`, one at a time, so a call that
-/// never returns (Notes stuck behind a dialog, a shortcut waiting for input past
-/// its own deadline, an EventKit fetch that never answers) stalls every client
-/// behind it with nothing to tell them why: from outside, a wedged bridge and a
-/// sleeping Mac look the same. The transports mark the call they are about to
-/// run and clear it after; `bridge_ping` answers OFF the queue and reports it,
-/// and `Watchdog` ends a process stuck longer than any legitimate call so
-/// launchd's KeepAlive brings a fresh one back.
+/// Actual work across all lanes, retained until it returns even after a timeout.
+/// The oldest outstanding call drives the watchdog; another lane cannot clear it.
 enum BridgeLoad {
     struct InFlight {
         let tool: String
@@ -22,20 +14,23 @@ enum BridgeLoad {
     }
 
     private static let lock = NSLock()
-    private static var current: InFlight?
+    private static var current: [UUID: InFlight] = [:]
     private static var calls = 0
     private static var errors = 0
     private static let startedAt = Date()
 
-    static func begin(tool: String, caller: String?, job: String? = nil) {
+    @discardableResult
+    static func begin(tool: String, caller: String?, job: String? = nil) -> UUID {
         lock.lock(); defer { lock.unlock() }
-        current = InFlight(tool: tool, caller: caller, started: Date(), job: job)
+        let token = UUID()
+        current[token] = InFlight(tool: tool, caller: caller, started: Date(), job: job)
         calls += 1
+        return token
     }
 
-    static func end(isError: Bool) {
+    static func end(_ token: UUID, isError: Bool) {
         lock.lock(); defer { lock.unlock() }
-        current = nil
+        current.removeValue(forKey: token)
         if isError { errors += 1 }
     }
 
@@ -51,20 +46,20 @@ enum BridgeLoad {
     /// tracked: the handshake and discovery methods touch no framework and are
     /// never what a client is stuck behind.
     @discardableResult
-    static func track(_ msg: JSONObject, caller: String?, _ body: () -> JSONObject?) -> JSONObject? {
+    static func track(_ msg: JSONObject, caller: String?, job: String? = nil, _ body: () -> JSONObject?) -> JSONObject? {
         guard msg.string("method") == "tools/call" else { return body() }
-        begin(tool: (msg.object("params") ?? [:]).string("name") ?? "?", caller: caller)
+        let token = begin(tool: (msg.object("params") ?? [:]).string("name") ?? "?", caller: caller, job: job)
         let reply = body()
-        end(isError: isError(reply))
+        end(token, isError: isError(reply))
         return reply
     }
 
-    static var inFlight: InFlight? { lock.lock(); defer { lock.unlock() }; return current }
+    static var inFlight: InFlight? { lock.lock(); defer { lock.unlock() }; return current.values.min { $0.started < $1.started } }
 
     /// The `load` object `bridge_ping` reports.
     static func snapshot(now: Date = Date()) -> JSONObject {
         lock.lock()
-        let running = current, callCount = calls, errorCount = errors
+        let running = current.values.min { $0.started < $1.started }, callCount = calls, errorCount = errors
         lock.unlock()
         var out: JSONObject = [
             "calls": callCount,
@@ -130,7 +125,7 @@ enum Watchdog {
             guard warnedFor != call.started else { return }
             warnedFor = call.started
             Log.warn("watchdog: \(call.tool) (\(call.caller ?? "local")) has run for \(Int(age)) s; "
-                     + "every other call is waiting behind it")
+                     + "its lane remains occupied")
         case .exit:
             Log.error("watchdog: \(call.tool) (\(call.caller ?? "local")) has run for \(Int(age)) s, past the "
                       + "\(Int(ceiling)) s ceiling; exiting so launchd restarts the bridge")
@@ -177,59 +172,73 @@ enum KeepWarm {
         timer = t
     }
 
-    /// Notes first, off the serial queue: it serialises against Notes via its
-    /// own lock, so a slow launch delays only other Notes work -- not reminder
-    /// routing, not calendar queries, not the tailnet endpoint. Then the
-    /// frameworks, on the queue they belong to, queued rather than waited for so
-    /// a wedged queue never also wedges the timer. A pass that is still running
-    /// when the next is due is skipped, never doubled.
-    static func pass() {
+    /// Warm each framework on its own lane; a Notes stall cannot delay EventKit.
+    /// One pass at a time, with actual work visible to the watchdog until it ends.
+    static func pass(notesWork: @escaping () throws -> Void = {
+        try NotesStore.ping()
+        NoteGuard.warm()
+    }, frameworkWork: @escaping () -> [String] = warmFrameworks) {
         lock.lock()
         guard !running else { lock.unlock(); return }
         running = true
+        lastReport = ["state": "running"]
         lock.unlock()
 
         let started = Date()
+        let pending = DispatchGroup()
+        let reportLock = NSLock()
         var notes = "ok"
-        do {
-            // Launch only. Enumerating folders here cost minutes and bought
-            // nothing the first real query would not do anyway.
-            try NotesStore.ping()
-        } catch {
-            notes = "error: " + String(((error as? ToolError)?.message ?? "\(error)").prefix(120))
+        var frameworks: [String] = []
+        pending.enter()
+        BridgeQueue.background.async {
+            let token = BridgeLoad.begin(tool: "keepwarm_notes", caller: nil)
+            var failed = false
+            do { try BridgeQueue.notes.perform(notesWork) }
+            catch {
+                failed = true
+                // Keep health output content-free even when an Apple Event fails.
+                reportLock.lock()
+                notes = "unavailable"
+                reportLock.unlock()
+            }
+            BridgeLoad.end(token, isError: failed)
+            pending.leave()
         }
-        // Build the read-guard's protected-id set here too. Otherwise the first
-        // notes call pays for it, and it lands as a SECOND AppleScript right
-        // after the query's own -- the back-to-back pattern that fails with
-        // -1712 about one time in three.
-        NoteGuard.warm()
-
+        pending.enter()
         BridgeQueue.eventKit.async {
-            // Only what is already granted. A warm-up must never raise a prompt
-            // -- the daemon has no GUI session to show one in.
-            var frameworks: [String] = []
-            let ek = EventKitStore.shared
-            for (entity, name) in [(EKEntityType.event, "calendar"), (EKEntityType.reminder, "reminders")]
-            where EKEventStore.authorizationStatus(for: entity) == .fullAccess {
-                _ = ek.store.calendars(for: entity)
-                frameworks.append(name)
-            }
-            if CNContactStore.authorizationStatus(for: .contacts) == .authorized {
-                _ = ContactsStore.shared.store.defaultContainerIdentifier()
-                frameworks.append("contacts")
-            }
+            let token = BridgeLoad.begin(tool: "keepwarm_frameworks", caller: nil)
+            let warmed = frameworkWork()
+            reportLock.lock()
+            frameworks = warmed
+            reportLock.unlock()
+            BridgeLoad.end(token, isError: false)
+            pending.leave()
+        }
+        pending.notify(queue: BridgeQueue.background) {
+            reportLock.lock(); defer { reportLock.unlock() }
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             Log.info("warm: notes \(notes); \(frameworks.joined(separator: ", ")) in \(ms) ms")
-            lock.lock()
-            lastReport = [
-                "state": notes == "ok" ? "ok" : "degraded",
-                "at": stamp.string(from: started),
-                "ms": ms,
-                "notes": notes,
-                "frameworks": frameworks
-            ]
+            lock.lock(); defer { lock.unlock() }
+            lastReport = ["state": notes == "ok" ? "ok" : "degraded",
+                          "at": stamp.string(from: started), "ms": ms,
+                          "notes": notes, "frameworks": frameworks]
             running = false
-            lock.unlock()
         }
+    }
+
+    private static func warmFrameworks() -> [String] {
+        // Warm only granted frameworks, without raising permission prompts.
+        var frameworks: [String] = []
+        let ek = EventKitStore.shared
+        for (entity, name) in [(EKEntityType.event, "calendar"), (EKEntityType.reminder, "reminders")]
+        where EKEventStore.authorizationStatus(for: entity) == .fullAccess {
+            _ = ek.store.calendars(for: entity)
+            frameworks.append(name)
+        }
+        if CNContactStore.authorizationStatus(for: .contacts) == .authorized {
+            _ = ContactsStore.shared.store.defaultContainerIdentifier()
+            frameworks.append("contacts")
+        }
+        return frameworks
     }
 }

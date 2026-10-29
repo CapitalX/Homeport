@@ -4,44 +4,9 @@ import Foundation
 /// through Notes.app so its sync and validation rules remain authoritative.
 enum NotesStore {
 
-    /// Apple Events failures are opaque by default (`-1743` is just "not
-    /// authorized"), so translate the ones users actually hit.
-    /// Run an Apple Event against Notes.
-    ///
-    /// `retryOnTimeout` is opt-in and must ONLY be set for reads. A
-    /// notes_query immediately followed by a notes_read fails with -1712 about
-    /// one time in three -- Notes does not reliably accept a second script right
-    /// after the first -- and retrying a read is free because it is idempotent.
-    /// Retrying a CREATE on a timeout would risk writing the note twice, since a
-    /// timed-out write may well have landed. That is the whole reason
-    /// idempotencyKey exists, and it is not something to paper over here.
-    /// Serialises Apple Events to Notes against each other — and ONLY against
-    /// each other.
-    ///
-    /// These calls used to be ordered by the one shared dispatch queue, which
-    /// also orders every EventKit read. That coupling is what made a slow Notes
-    /// call a whole-service outage: the first event after a daemon start times
-    /// out at 45s and retries twice, so warming Notes blocked reminder and
-    /// calendar queries for up to three minutes even though they touch a
-    /// completely different subsystem. Notes needs to be serial with Notes;
-    /// it has no business serialising with EventKit.
-    private static let appleEventLock = NSLock()
-
-    private static func run(_ source: String, retryOnTimeout: Bool = false) throws -> NSAppleEventDescriptor {
-        appleEventLock.lock(); defer { appleEventLock.unlock() }
-        do {
-            return try runOnce(source)
-        } catch let error as ToolError where retryOnTimeout && error.message.contains("Timed out") {
-            // Reads are idempotent, so retrying costs nothing but time. Writes
-            // deliberately never reach here: retrying a create after a timeout
-            // is the duplication risk idempotencyKey exists to prevent.
-            Log.warn("notes: timed out, retrying (read is idempotent)")
-            for attempt in 1...2 {
-                Thread.sleep(forTimeInterval: 0.5 * Double(attempt))
-                if let ok = try? runOnce(source) { return ok }
-            }
-            throw error
-        }
+    private static func run(_ source: String) throws -> NSAppleEventDescriptor {
+        try CallDeadline.check()
+        return try BridgeQueue.notes.perform { try runOnce(source) }
     }
 
     /// Notes does not reliably accept a second Apple Event fired immediately
@@ -60,16 +25,8 @@ enum NotesStore {
             if since < minimumGap { Thread.sleep(forTimeInterval: minimumGap - since) }
         }
         defer { lastCallEnded = Date() }
-        // Bound every Apple Event to Notes.
-        //
-        // NSAppleScript blocks the calling thread until the event returns, and
-        // the HTTP transport runs every tool call on ONE serial queue -- so a
-        // Notes call that never comes back wedges the whole daemon for every
-        // device, not just its own request. This is not hypothetical: the first
-        // notes_folders after a reboot has to launch Notes.app and exceeded a
-        // 120s client timeout, while the same call takes ~1.2s once Notes is
-        // running. AppleScript's own default is two minutes; 45s is generous
-        // enough for a cold launch and bounded enough to fail loudly instead.
+        try CallDeadline.check()
+        // AppleScript's timeout is per event; the transport bounds the whole call.
         let bounded = """
         with timeout of 45 seconds
         \(source)
@@ -212,7 +169,7 @@ enum NotesStore {
             return out
         end tell
         """
-        return try split(run(source, retryOnTimeout: true)).compactMap { fields in
+        return try split(run(source)).compactMap { fields in
             guard fields.count >= 7 else { return nil }
             return [
                 "id": fields[0],
@@ -262,7 +219,7 @@ enum NotesStore {
             return out
         end tell
         """
-        return try run(source, retryOnTimeout: true).stringValue?
+        return try run(source).stringValue?
             .components(separatedBy: recordSeparator)
             .filter { !$0.isEmpty } ?? []
     }
@@ -298,7 +255,7 @@ enum NotesStore {
             return t & \(quote(separator)) & fname & \(quote(separator)) & m & \(quote(separator)) & b
         end tell
         """
-        let raw = try run(source, retryOnTimeout: true).stringValue ?? ""
+        let raw = try run(source).stringValue ?? ""
         let parts = raw.components(separatedBy: separator)
         guard parts.count >= 4 else {
             throw ToolError("Note not found for id: \(id). Use notes_query to get a valid id.")
@@ -325,7 +282,7 @@ enum NotesStore {
         // Deliberately no retry. A warm-up that spends 135s across three
         // timeouts has stopped being an optimisation; if the first attempt does
         // not land, the first real caller can pay for one instead.
-        _ = try run("tell application \"Notes\" to get name", retryOnTimeout: false)
+        _ = try run("tell application \"Notes\" to get name")
     }
 
     static func folders() throws -> [JSONObject] {
@@ -341,7 +298,7 @@ enum NotesStore {
             return out
         end tell
         """
-        return try split(run(source, retryOnTimeout: true)).compactMap { fields in
+        return try split(run(source)).compactMap { fields in
             guard fields.count >= 2 else { return nil }
             return ["account": fields[0], "folder": fields[1], "noteCount": NSNull(),
                     "noteCountUnavailable": true]

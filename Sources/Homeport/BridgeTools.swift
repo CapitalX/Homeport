@@ -75,7 +75,7 @@ enum BridgeTools {
         description: """
         Run several tool calls in ONE request, in order, and get every result back together: one \
         round trip over the tailnet instead of one per call, and related calls (create, then \
-        append) kept together. Each entry is {tool, arguments} and runs exactly as a direct call \
+        append) run in order. Each entry is {tool, arguments} and runs exactly as a direct call \
         would -- same checks, same audit record, its own `idempotencyKey` if given -- so a batch is \
         never a way around anything. Results come back per entry as {index, tool, isError, result}, \
         in order, `result` being the text a direct call would have returned. By default every entry \
@@ -99,11 +99,13 @@ enum BridgeTools {
         name: "bridge_job",
         description: """
         Run a tool in the background and collect the result later, for calls that take longer than \
-        a client will wait: voicememos_transcribe and voicememos_summarize (a local model can take \
-        minutes), shortcuts_run, reminders_route, or a bridge_batch of many writes. `action: start` \
+        a client will wait: voicememos_transcribe, voicememos_summarize, shortcuts_run, reminders_route, \
+        or a bridge_batch. `action: start` \
         with `tool` and `arguments` queues the call and returns a `jobId` at once; the call then \
-        runs in turn on the same one-at-a-time queue as every direct call, with the same checks \
-        and audit record. Poll with `action: status`; read the outcome with `action: result` (the \
+        runs on its domain lane with the same checks and audit record. Background work has a \
+        20-minute deadline including queue time, shared with any batch children; start/status \
+        requests keep their normal transport deadlines. Poll with `action: status`; read the \
+        outcome with `action: result` (the \
         tool's result or error text, exactly as a direct call would have returned it); see your \
         jobs with `action: list`; drop one that has not started with `action: cancel` (a running \
         job cannot be interrupted). Jobs belong to the caller that started them, live in memory \
@@ -207,7 +209,7 @@ final class JobStore {
 
     func finish(_ id: String, text: String, isError: Bool) {
         lock.lock(); defer { lock.unlock() }
-        guard var job = jobs[id] else { return }
+        guard var job = jobs[id], !job.state.isFinished else { return }
         job.state = isError ? .failed : .done
         job.finished = Date()
         job.text = text

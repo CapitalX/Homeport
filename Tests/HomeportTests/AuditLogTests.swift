@@ -52,13 +52,13 @@ final class AuditLogTests: XCTestCase {
     }
 
     func testRecordWritesOneParseableJSONLine() throws {
-        let before = (try? String(contentsOf: AuditLog.url, encoding: .utf8))?
-            .split(separator: "\n").count ?? 0
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
         AuditLog.record(tool: "bridge_ping", caller: "unit-test", transport: "stdio",
-                        outcome: "ok", ms: 1)
-        let lines = try String(contentsOf: AuditLog.url, encoding: .utf8)
+                        outcome: "ok", ms: 1, to: url)
+        let lines = try String(contentsOf: url, encoding: .utf8)
             .split(separator: "\n")
-        XCTAssertEqual(lines.count, before + 1)
+        XCTAssertEqual(lines.count, 1)
 
         let obj = try JSONSerialization.jsonObject(with: Data(lines.last!.utf8)) as? [String: Any]
         XCTAssertEqual(obj?["tool"] as? String, "bridge_ping")
@@ -67,9 +67,27 @@ final class AuditLogTests: XCTestCase {
         XCTAssertNotNil(obj?["ts"])
     }
 
+    func testConcurrentLanesWriteWholeAuditRecords() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        DispatchQueue.concurrentPerform(iterations: 20) { index in
+            AuditLog.record(tool: "bridge_ping", caller: "test-\(index)", transport: "stdio",
+                            outcome: "ok", ms: index, to: url)
+        }
+        let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 20)
+        let callers = try lines.map { line -> String in
+            let row = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! JSONObject
+            return try XCTUnwrap(row.string("caller"))
+        }
+        XCTAssertEqual(Set(callers).count, 20)
+    }
+
     func testStdioCallsAreAttributedRatherThanDropped() {
-        AuditLog.record(tool: "notes_read", caller: nil, transport: "stdio", outcome: "ok", ms: 2)
-        let last = (try? String(contentsOf: AuditLog.url, encoding: .utf8))?
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        AuditLog.record(tool: "notes_read", caller: nil, transport: "stdio", outcome: "ok", ms: 2, to: url)
+        let last = (try? String(contentsOf: url, encoding: .utf8))?
             .split(separator: "\n").last.map(String.init) ?? ""
         XCTAssertTrue(last.contains("\"caller\":\"local\""),
                       "an unidentified stdio caller is 'local', never absent")
