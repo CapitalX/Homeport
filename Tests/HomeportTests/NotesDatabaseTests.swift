@@ -148,6 +148,21 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNil(store.available())
     }
 
+    func testMissingHiddenContainerFlagRejectsSnapshotAndCachedData() throws {
+        let fixture = try Fixture()
+        try fixture.note(100, folder: 10)
+        try fixture.note(101, folder: 15)
+        let store = NotesDatabase(source: fixture.url)
+        XCTAssertEqual(try store.snapshot().notes.map(\.id), [id(100)])
+
+        try fixture.sql("ALTER TABLE ZICCLOUDSYNCINGOBJECT DROP COLUMN ZISHIDDENNOTECONTAINER")
+        XCTAssertThrowsError(try store.snapshot()) { error in
+            XCTAssertTrue(String(describing: error).contains("ZISHIDDENNOTECONTAINER"))
+        }
+        XCTAssertNil(store.available(), "Unknown visibility must not return folders, notes or cached data")
+        XCTAssertNil(NotesDatabase(source: fixture.url).available(), "A fresh reader must also refuse the schema")
+    }
+
     func testDecoderRejectsCorruptTruncatedEncryptedAndEmbeddedBodies() throws {
         XCTAssertEqual(NotesBody.decode(try Self.gzip(Self.protobuf("Text\nCafé 🌿"))), "Text\nCafé 🌿")
         XCTAssertEqual(NotesBody.decode(try Self.gzip(Self.protobuf(""))), "")
@@ -452,9 +467,11 @@ final class NotesDatabaseTests: XCTestCase {
             try fixture.note(101, folder: 14)
             try fixture.note(102, folder: 10, deleted: true)
             try fixture.note(103, folder: 10, locked: true)
+            try fixture.note(104, folder: 15)
             for (old, new) in [("ZOWNER", owner), ("ZTITLE1", "ZTITLE"), ("ZTITLE2", "ZTITLE3"),
                                ("ZFOLDER", "ZFOLDER2"), ("ZPARENT", "ZPARENT1"),
                                ("ZMARKEDFORDELETION", "ZMARKEDFORDELETION2"),
+                               ("ZISHIDDENNOTECONTAINER", owner == "ZACCOUNT2" ? "ZISHIDDENNOTECONTAINER1" : "ZISHIDDENNOTECONTAINER2"),
                                ("ZMODIFICATIONDATE1", "ZMODIFICATIONDATE"),
                                ("ZISPASSWORDPROTECTED", "ZISPASSWORDPROTECTED1")] {
                 try fixture.sql("ALTER TABLE ZICCLOUDSYNCINGOBJECT RENAME COLUMN \(old) TO \(new)")

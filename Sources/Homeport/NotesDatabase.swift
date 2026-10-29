@@ -405,7 +405,7 @@ final class NotesDatabase {
         let folder = field(["ZFOLDER", "ZFOLDER1"], alias: "n.")
         let deleted = field(["ZMARKEDFORDELETION", "ZMARKEDFORDELETION1"], safetyFlag: true)
         let noteDeleted = field(["ZMARKEDFORDELETION", "ZMARKEDFORDELETION1"], alias: "n.", safetyFlag: true)
-        let hidden = field(["ZISHIDDENNOTECONTAINER", "ZISHIDDENNOTECONTAINER1"], required: false, safetyFlag: true)
+        let hidden = field(["ZISHIDDENNOTECONTAINER", "ZISHIDDENNOTECONTAINER1"], safetyFlag: true)
         let folderType = field(["ZFOLDERTYPE", "ZFOLDERTYPE1"], safetyFlag: true, equals: 1)
         let identifier = field(["ZIDENTIFIER", "ZIDENTIFIER1"])
         let noteIdentifier = field(["ZIDENTIFIER", "ZIDENTIFIER1"], alias: "n.")
