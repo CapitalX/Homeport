@@ -22,9 +22,11 @@ enum DiagnosticTools {
         Health check. No side effects, no writes. Returns server version, tool count, and the \\
         live authorization status of each capability (calendar, reminders, contacts, notes, \\
         messages, voicememos) so a failure can be attributed to a missing grant rather than to \\
-        bad arguments or an unreachable Mac. Set `warm` true to also pre-launch the Notes \\
-        AppleScript path — the first Notes call after a daemon restart takes ~50s while Notes.app \\
-        launches, and warming it here keeps that cost off a real request.
+        bad arguments or an unreachable Mac. Answers even while another call has the bridge \\
+        busy: `load` says what is running now and for how long (`inFlight`), how many background \\
+        jobs are queued, and the call and error counts since start; `warm` is the last keep-warm \\
+        pass (Notes, EventKit and Contacts are pre-launched at start and every ten minutes over \\
+        HTTP). Set `warm` true to also probe the Notes AppleScript path now (slower, once).
         """,
         inputSchema: Schema.object([
             "warm": Schema.boolean("Also warm the Notes/AppleScript path (slower, but only once)")
@@ -72,7 +74,9 @@ enum DiagnosticTools {
                 "transport": Self.transportName(ProcessInfo.processInfo.environment),
                 "time": ISO8601DateFormatter().string(from: Date()),
                 "capabilities": capabilities,
-                "idempotencyKeysCached": Idempotency.count
+                "idempotencyKeysCached": Idempotency.count,
+                "load": BridgeLoad.snapshot(),
+                "warm": KeepWarm.last
             ]
         }
     )
@@ -115,6 +119,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 5
+    static let payload = 6
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

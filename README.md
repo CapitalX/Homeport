@@ -124,7 +124,7 @@ bridge.
 
 ## 🛠️ Available Tools
 
-**39 tools** (`bridge_ping` reports the live count as `toolCount`). Every one is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored.
+**41 tools** (`bridge_ping` reports the live count as `toolCount`). Every one is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored.
 
 ### Calendar
 | Tool | Description |
@@ -232,7 +232,31 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 ### Diagnostics
 | Tool | Description |
 |---|---|
-| `bridge_ping` | Health check — version, tool count, live permission status |
+| `bridge_ping` | Health check — version, tool count, live permission status, what the bridge is busy with |
+
+### Batches and background jobs
+| Tool | Description |
+|---|---|
+| `bridge_batch` | Run up to 25 tool calls in one request, in order; per-call results |
+| `bridge_job` | Start a tool in the background; poll `status`, read `result`, `list`, `cancel` |
+
+A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
+`idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
+of the tool it runs, so a read-only node can batch reads and nothing else. Jobs run in turn on the same
+one-at-a-time queue as direct calls (a job is a deferred call, not a concurrent one), belong to the caller that
+started them, live in memory only, and are kept for an hour after finishing. Use a job for anything a client will
+not wait for: `voicememos_transcribe`, `voicememos_summarize`, `shortcuts_run`, `reminders_route`, or a batch of
+many writes.
+
+```json
+{"name": "bridge_batch", "arguments": {"calls": [
+  {"tool": "reminders_create", "arguments": {"title": "Book flights", "list": "Travel", "idempotencyKey": "k1"}},
+  {"tool": "notes_append", "arguments": {"title": "Trip", "html": "<p>Flights: booking</p>"}}
+], "stopOnError": true}}
+
+{"name": "bridge_job", "arguments": {"action": "start", "tool": "voicememos_summarize", "arguments": {"id": "…"}}}
+{"name": "bridge_job", "arguments": {"action": "result", "jobId": "…"}}
+```
 
 **Prompts:** `daily-agenda`, `weekly-planning`, `capture-reminder`, `inbox-triage`.
 
@@ -440,7 +464,9 @@ codesign -d --entitlements - bin/Homeport.app
 
 **One capability works, a new one silently fails.** An existing grant short-circuits the request and masks a missing entitlement on a *different* capability. Check each independently with `bridge_ping`.
 
-**Everything hangs for about a minute after a restart.** The first Apple Event has to launch Notes.app. Over HTTP, Homeport starts that launch in the background at startup, so it usually lands before the first request; a Notes call made in the first minute may still wait. The stdio transport does not pre-warm.
+**Everything hangs for about a minute after a restart.** The first Apple Event has to launch Notes.app. Over HTTP, Homeport launches Notes and connects to EventKit and Contacts in the background at startup and again every ten minutes (so a quit Notes.app is relaunched before anyone needs it); `bridge_ping` reports the last pass as `warm`. A Notes call made in the first minute may still wait. The stdio transport does not pre-warm.
+
+**Every call times out, but the Mac is up.** Ask `bridge_ping`: it answers even while another call has the bridge busy, and `load.inFlight` names that call and how long it has run. A call stuck past 20 minutes — longer than any tool is allowed — ends the process on purpose (`watchdog-exit` in the audit log) and launchd restarts it within seconds; a shorter stall is logged after a minute in `homeport.err.log`.
 
 **`Not sent. Recipient is not enrolled.`** Working as designed — add the handle to `allowedRecipients` in `policy.json` and restart.
 
@@ -452,7 +478,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
 
-**One request at a time.** HTTP accepts connections in parallel, but every dispatch funnels through one serial queue, so handlers may assume no concurrency.
+**One request at a time.** HTTP accepts connections in parallel, but every tool call funnels through one serial queue, so handlers may assume no concurrency. Background jobs run on that same queue, in turn. Only the handshake, discovery and `bridge_ping` answer off it, which is what lets a client tell a wedged bridge from a sleeping Mac; a watchdog ends a process whose current call has run for 20 minutes so launchd brings back a working one.
 
 **One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a read-blocked folder or note are replaced with a generic refusal, since an AppleScript error can echo a note's title back.
 
@@ -460,7 +486,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Environment:** `HOMEPORT_HTTP_SOCKET` (selects the HTTP transport on that Unix socket; `HOMEPORT_PEER_UIDS` lists the uids it serves, default `0` for tailscaled), `HOMEPORT_HTTP_PORT` + `HOMEPORT_ALLOW_INSECURE_TCP=1` (loopback TCP instead; any local user can forge identity there), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_RAW` (suppress the untrusted envelope, for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (route reminders as they land; off by default).
 
-**Tests:** `swift test` covers the classifier and categories, trust table, handle normalization, audit redaction, bulk and organizer logic, scheduler interval arithmetic and policy, Shortcuts path and host confinement, and tailnet identity resolution. No TCC grant needed; a few tests use temporary files.
+**Tests:** `swift test` covers the classifier and categories, trust table, handle normalization, audit redaction, bulk and organizer logic, batches and jobs, scheduler interval arithmetic and policy, Shortcuts path and host confinement, and tailnet identity resolution. No TCC grant needed; a few tests use temporary files. The suite itself runs in a few seconds; most of `swift test`'s wall time is compiling, so CI builds the tests in its build step and keeps that build incremental between runs.
 
 ---
 

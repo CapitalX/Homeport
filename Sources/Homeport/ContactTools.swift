@@ -38,12 +38,7 @@ enum ContactTools {
             // Always enumerate and filter in-process rather than using
             // predicateForContacts(matchingName:), which cannot see phone or
             // email at all.
-            var all: [CNContact] = []
-            let request = CNContactFetchRequest(keysToFetch: ContactsStore.keys)
-            request.sortOrder = .givenName
-            try cs.store.enumerateContacts(with: request) { contact, _ in
-                all.append(contact)
-            }
+            let all = try cs.allContacts()
 
             let matched = (search?.isEmpty == false)
                 ? all.filter { ContactMatching.matches($0, query: search!) }
@@ -110,6 +105,7 @@ enum ContactTools {
             let save = CNSaveRequest()
             save.add(contact, toContainerWithIdentifier: nil)
             try cs.store.execute(save)
+            cs.invalidateContacts()
             return ["created": contactJSON(contact)]
         }
     )
@@ -198,6 +194,7 @@ enum ContactTools {
             let save = CNSaveRequest()
             save.update(mutable)
             try cs.store.execute(save)
+            cs.invalidateContacts()
             return ["updated": contactJSON(mutable)]
         }
     )
@@ -237,6 +234,7 @@ enum ContactTools {
             let save = CNSaveRequest()
             save.delete(mutable)
             try cs.store.execute(save)
+            cs.invalidateContacts()
             return ["deleted": ["id": id, "name": name]]
         }
     )
@@ -260,10 +258,7 @@ enum ContactTools {
             let includeNameOnly = args.bool("includeNameOnly") ?? false
             let limit = max(1, args.int("limit") ?? 50)
 
-            var all: [CNContact] = []
-            let request = CNContactFetchRequest(keysToFetch: ContactsStore.keys)
-            request.sortOrder = .givenName
-            try cs.store.enumerateContacts(with: request) { c, _ in all.append(c) }
+            let all = try cs.allContacts()
 
             let groups = ContactMatching.duplicates(in: all, includeNameOnly: includeNameOnly)
             let shown = Array(groups.prefix(limit))
@@ -385,6 +380,7 @@ enum ContactTools {
                 save.delete(m)
             }
             try cs.store.execute(save)
+            cs.invalidateContacts()
             return [
                 "merged": true,
                 "kept": contactJSON(merged),

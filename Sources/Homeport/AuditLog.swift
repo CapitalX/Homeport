@@ -194,6 +194,22 @@ enum AuditLog {
         case "notes_folder":
             return args.string("action").map { ["action": $0] } ?? [:]
 
+        case "bridge_batch":
+            // Each nested call writes its own line; this one says what the
+            // batch was made of. Tool names only, never their arguments.
+            let calls = args.array("calls") ?? []
+            var d: [String: Any] = ["calls": calls.count]
+            let tools = Set(calls.compactMap { ($0 as? JSONObject)?.string("tool") }).sorted()
+            if !tools.isEmpty { d["tools"] = tools }
+            if args.bool("stopOnError") == true { d["stopOnError"] = true }
+            return d
+
+        case "bridge_job":
+            var d: [String: Any] = ["action": args.string("action") ?? ""]
+            if let tool = args.string("tool") { d["jobTool"] = tool }
+            if let id = args.string("jobId") { d["jobId"] = id }
+            return d
+
         default:
             return [:]
         }

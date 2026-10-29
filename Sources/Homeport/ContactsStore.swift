@@ -9,7 +9,56 @@ final class ContactsStore {
     static let shared = ContactsStore()
     let store = CNContactStore()
 
-    private init() {}
+    private init() {
+        // Contacts posts this for every change, this process's own included.
+        // `queue: nil`: the daemon's main thread runs no run loop (see
+        // ReminderObserver), so a main-queue delivery would never arrive.
+        NotificationCenter.default.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: nil) {
+            [weak self] _ in self?.invalidateContacts()
+        }
+    }
+
+    // MARK: - The address book, cached
+
+    private let cacheLock = NSLock()
+    private var cachedContacts: [CNContact]?
+    private var cachedAt = Date.distantPast
+    /// The backstop for a change notification that never arrives: a stale read
+    /// costs at most a minute, and never follows a write made here.
+    static let cacheTTL: TimeInterval = 60
+
+    /// Every contact, with `keys`, sorted by given name.
+    ///
+    /// Enumerating the whole address book is the slow part of every Contacts
+    /// read -- `contacts_query` has to see phones and emails, which the name
+    /// predicate cannot -- and a model that asks three questions in a row used
+    /// to enumerate it three times. Cached until Contacts reports a change,
+    /// one of this server's own writes, or a minute passes.
+    func allContacts() throws -> [CNContact] {
+        cacheLock.lock()
+        if let cachedContacts, Date().timeIntervalSince(cachedAt) < Self.cacheTTL {
+            cacheLock.unlock()
+            return cachedContacts
+        }
+        cacheLock.unlock()
+
+        var all: [CNContact] = []
+        let request = CNContactFetchRequest(keysToFetch: ContactsStore.keys)
+        request.sortOrder = .givenName
+        try store.enumerateContacts(with: request) { contact, _ in all.append(contact) }
+
+        cacheLock.lock()
+        cachedContacts = all
+        cachedAt = Date()
+        cacheLock.unlock()
+        return all
+    }
+
+    /// After a write here, or a change reported by Contacts.
+    func invalidateContacts() {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        cachedContacts = nil
+    }
 
     /// Keys we fetch/read. Deliberately excludes `CNContactNoteKey`, which
     /// requires the special `com.apple.developer.contacts.notes` entitlement and
