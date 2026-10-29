@@ -31,7 +31,7 @@ final class MCPServer {
     init() {
         let raw = ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all + SummaryTools.all
-            + MessageTools.all + ShortcutsTools.all + DiagnosticTools.all
+            + MessageTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all
         // Advertise `idempotencyKey` on every mutating tool.
         //
         // It was accepted from the start (stripped in handleToolCall before the
@@ -96,7 +96,18 @@ final class MCPServer {
             respond(id, result: ["tools": tools.map { $0.advertised }], send)
 
         case "tools/call":
-            handleToolCall(id, params: msg.object("params") ?? [:], caller: caller, send)
+            let params = msg.object("params") ?? [:]
+            // Marked as the call in flight, except bridge_ping: it is answered
+            // off the serial queue precisely so it can report what is on it.
+            guard params.string("name") != "bridge_ping" else {
+                return handleToolCall(id, params: params, caller: caller, send)
+            }
+            let reply = BridgeLoad.track(msg, caller: caller) {
+                var out: JSONObject?
+                handleToolCall(id, params: params, caller: caller) { out = $0 }
+                return out
+            }
+            if let reply { send(reply) }
 
         case "prompts/list":
             respond(id, result: ["prompts": prompts.map { $0.advertised }], send)
@@ -195,7 +206,14 @@ final class MCPServer {
         }
 
         do {
-            let raw = try tool.handler(args)
+            let raw: Any
+            switch name {
+            // Run here, not in a handler: a nested call needs the caller's
+            // identity and the chokepoint, which only the server has.
+            case "bridge_batch": raw = try batch(args, caller: caller)
+            case "bridge_job": raw = try job(args, caller: caller)
+            default: raw = try tool.handler(args)
+            }
             respondTool(id, tool: name, args: args, caller: caller, started: started,
                         outcome: .result(raw),
                         recordAs: mutating ? idempotencyKey : nil, send)
@@ -221,6 +239,116 @@ final class MCPServer {
         return "Unknown \(plural) for \(tool.name): \(unknown.joined(separator: ", ")). "
             + (accepted.isEmpty ? "This tool takes no arguments."
                                 : "Accepted arguments: \(accepted).")
+    }
+
+    // MARK: - Batches and jobs
+
+    /// One nested call, through the chokepoint: the same argument check, the
+    /// same guards, its own audit record and idempotency slot. Returns exactly
+    /// what a direct caller would have seen -- the content text and whether it
+    /// was an error -- so a batch or job result can carry it verbatim.
+    func callTool(_ name: String, arguments: JSONObject, caller: String?) -> (text: String, isError: Bool) {
+        var out = (text: "Error: no response", isError: true)
+        handleToolCall(nil, params: ["name": name, "arguments": arguments], caller: caller) { reply in
+            if let error = reply.object("error") {
+                out = ("Error: " + (error.string("message") ?? "unknown error"), true)
+            } else if let result = reply.object("result") {
+                let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
+                out = (text, result.bool("isError") ?? false)
+            }
+        }
+        return out
+    }
+
+    private func batch(_ args: JSONObject, caller: String?) throws -> Any {
+        guard let raw = args.array("calls"), !raw.isEmpty else {
+            throw ToolError("`calls` must be a non-empty array of {tool, arguments}.")
+        }
+        guard raw.count <= BridgeTools.maxBatchCalls else {
+            throw ToolError("A batch holds at most \(BridgeTools.maxBatchCalls) calls; got \(raw.count). Split it.")
+        }
+        // Every entry is checked before the first one runs, so a typo in call
+        // 12 is reported while nothing has been written yet.
+        let calls = try BridgeTools.validate(calls: raw, known: Set(toolIndex.keys))
+        let stopOnError = args.bool("stopOnError") ?? false
+
+        var results: [JSONObject] = []
+        var failed = 0, skipped = 0
+        for (index, call) in calls.enumerated() {
+            if stopOnError && failed > 0 {
+                results.append(["index": index, "tool": call.tool, "skipped": true])
+                skipped += 1
+                continue
+            }
+            let (text, isError) = callTool(call.tool, arguments: call.arguments, caller: caller)
+            results.append(["index": index, "tool": call.tool, "isError": isError, "result": text])
+            if isError { failed += 1 }
+        }
+        var out: JSONObject = [
+            "count": calls.count,
+            "succeeded": calls.count - failed - skipped,
+            "failed": failed,
+            "results": results
+        ]
+        if skipped > 0 {
+            out["skipped"] = skipped
+            out["note"] = "Stopped at the first failure (stopOnError); the skipped calls did not run."
+        }
+        return out
+    }
+
+    private func job(_ args: JSONObject, caller: String?) throws -> Any {
+        let owner = BridgeTools.owner(caller)
+        let store = JobStore.shared
+        func jobId() throws -> String { try requireString(args, "jobId", "the id that start returned") }
+
+        switch args.string("action") ?? "" {
+        case "start":
+            let tool = try requireString(args, "tool", "the tool to run")
+            guard toolIndex[tool] != nil else { throw ToolError("Unknown tool: \(tool)") }
+            guard tool != "bridge_job" else { throw ToolError("A job cannot start another job.") }
+            if args["arguments"] != nil, args.object("arguments") == nil {
+                throw ToolError("`arguments` must be an object.")
+            }
+            let arguments = args.object("arguments") ?? [:]
+            let (job, queuedAhead) = try store.create(tool: tool, owner: owner)
+            // The same serial queue as every direct call, behind whatever is
+            // already waiting: a job is a deferred call, not a concurrent one.
+            BridgeQueue.eventKit.async { [weak self] in
+                guard let self, store.markRunning(job.id) else { return }
+                BridgeLoad.begin(tool: tool, caller: caller, job: job.id)
+                let (text, isError) = self.callTool(tool, arguments: arguments, caller: caller)
+                BridgeLoad.end(isError: isError)
+                store.finish(job.id, text: text, isError: isError)
+            }
+            return [
+                "jobId": job.id, "tool": tool, "state": JobStore.State.queued.rawValue,
+                "queuedAhead": queuedAhead,
+                "note": "Poll with action: status, then read the outcome with action: result."
+            ] as JSONObject
+
+        case "status":
+            return try store.get(jobId(), owner: owner).json(withResult: false)
+
+        case "result":
+            let job = try store.get(jobId(), owner: owner)
+            guard job.state.isFinished else {
+                var out = job.json(withResult: false)
+                out["note"] = "Not finished yet; poll action: status."
+                return out
+            }
+            return job.json(withResult: true)
+
+        case "list":
+            let jobs = store.list(owner: owner)
+            return ["count": jobs.count, "jobs": jobs.map { $0.json(withResult: false) }] as JSONObject
+
+        case "cancel":
+            return try store.cancel(jobId(), owner: owner).json(withResult: false)
+
+        default:
+            throw ToolError("`action` must be one of start, status, result, list, cancel.")
+        }
     }
 
     private func handlePromptGet(_ id: Any?, params: JSONObject, _ send: Responder) {

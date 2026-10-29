@@ -68,34 +68,14 @@ final class HTTPTransport {
 
     func run() -> Never {
         start()
-        // Warm Notes.app before anyone asks for it.
-        //
-        // The first Apple Event after a daemon start has to LAUNCH Notes.app,
-        // which can take about a minute, versus about a second once it is running. Because
-        // every tool call shares one serial dispatch queue, that first caller
-        // blocks every other device for a minute. AppleScript's `with timeout`
-        // does not help: it bounds individual events, not the app launch.
-        //
-        // Queueing the warm-up as the FIRST item on the dispatch queue means it
-        // runs before any request rather than in the middle of one, and it
-        // respects the same serialization as everything else. Failure is
-        // deliberately ignored -- this is an optimization, and Notes may simply
-        // not be set up on a given machine.
-        // Off the shared queue. Notes now serialises against Notes via its own
-        // lock, so a slow warm-up delays only other Notes work -- not reminder
-        // routing, not calendar queries, not the tailnet endpoint.
-        BridgeQueue.background.async {
-            let started = Date()
-            // Launch only. Enumerating folders here cost minutes and bought
-            // nothing the first real query would not do anyway.
-            try? NotesStore.ping()
-            // Build the read-guard's protected-id set here too. Otherwise the
-            // first notes call pays for it, and it lands as a SECOND AppleScript
-            // immediately after the query's own -- the back-to-back pattern that
-            // fails with -1712 about one time in three.
-            NoteGuard.warm()
-            Log.info("http: warmed Notes in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
-        }
+        // A broken policy used to surface on the first request, as a 403 with
+        // the reason in the log. Load it now so the log says so at boot.
+        _ = Auth.policy()
+        // Notes, EventKit and Contacts before anyone asks for them, and again
+        // every ten minutes; a call stuck past every deadline ends the process
+        // so launchd restarts it. See `KeepWarm` and `Watchdog`.
+        KeepWarm.start()
+        Watchdog.start()
 
         dispatchMain()
     }
@@ -261,7 +241,13 @@ final class HTTPTransport {
         Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
 
         // Serialize: this is where the single-threaded invariant is enforced.
-        dispatchQueue.async { [weak self] in
+        //
+        // Except for what touches no framework. The handshake and discovery
+        // methods never do, and bridge_ping is built to answer while the queue
+        // is busy -- it reports what the queue is busy WITH -- so a client can
+        // tell a wedged bridge from a sleeping Mac. Everything else waits its turn.
+        let direct = method != "tools/call" || toolName == "bridge_ping"
+        (direct ? BridgeQueue.background : dispatchQueue).async { [weak self] in
             guard let self else { return }
             var reply: JSONObject?
             let who = Auth.nodeName(for: caller) ?? caller.address

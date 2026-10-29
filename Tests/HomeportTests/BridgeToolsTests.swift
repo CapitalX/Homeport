@@ -1,0 +1,247 @@
+import XCTest
+@testable import Homeport
+
+/// `bridge_batch` and `bridge_job` run OTHER tools, so what matters is that a
+/// nested call is exactly a direct call: same checks, same guards, same scope
+/// cost over the tailnet, and no way to reach a result from another caller.
+/// Pure: the nested calls here are refused before any framework is touched,
+/// or are `bridge_ping`, which needs no grant.
+final class BridgeToolsTests: XCTestCase {
+
+    private func call(_ server: MCPServer, caller: String?, _ name: String, _ args: JSONObject) throws -> JSONObject {
+        var out: JSONObject?
+        server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": ["name": name, "arguments": args] as JSONObject],
+                      caller: caller) { out = $0 }
+        return try XCTUnwrap(try XCTUnwrap(out).object("result"), "no result")
+    }
+
+    /// The tool text, with the untrusted fence stripped back to its JSON.
+    private func payload(_ result: JSONObject) throws -> JSONObject {
+        let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
+        return try XCTUnwrap(LocalLLM.extractJSON(text), text)
+    }
+
+    private func text(_ result: JSONObject) -> String {
+        (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
+    }
+
+    /// A call refused by the argument check, before any framework access.
+    private let refused: JSONObject = ["tool": "reminders_query", "arguments": ["bogus": 1] as JSONObject]
+    private let ping: JSONObject = ["tool": "bridge_ping"]
+
+    // MARK: - bridge_batch
+
+    func testBatchRunsEveryCallAndReportsEachOutcome() throws {
+        let server = MCPServer()
+        let result = try call(server, caller: nil, "bridge_batch", ["calls": [ping, refused]])
+        XCTAssertEqual(result.bool("isError"), false)
+        let out = try payload(result)
+        XCTAssertEqual(out.int("count"), 2)
+        XCTAssertEqual(out.int("succeeded"), 1)
+        XCTAssertEqual(out.int("failed"), 1)
+        let results = try XCTUnwrap(out["results"] as? [JSONObject])
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[0].bool("isError"), false)
+        XCTAssertTrue(results[0].string("result")?.contains("toolCount") == true, "\(results[0])")
+        XCTAssertEqual(results[1].bool("isError"), true)
+        XCTAssertTrue(results[1].string("result")?.contains("Unknown argument") == true, "\(results[1])")
+        XCTAssertNil(out["skipped"], "every call ran")
+    }
+
+    func testBatchStopsAtTheFirstFailureWhenAsked() throws {
+        let server = MCPServer()
+        let out = try payload(try call(server, caller: nil, "bridge_batch",
+                                       ["calls": [refused, ping], "stopOnError": true]))
+        XCTAssertEqual(out.int("failed"), 1)
+        XCTAssertEqual(out.int("skipped"), 1)
+        XCTAssertEqual(out.int("succeeded"), 0)
+        let results = try XCTUnwrap(out["results"] as? [JSONObject])
+        XCTAssertEqual(results[1].bool("skipped"), true)
+        XCTAssertNil(results[1]["result"], "a skipped call never ran")
+    }
+
+    func testBatchIsCheckedWholeBeforeAnythingRuns() throws {
+        let server = MCPServer()
+        func complaint(_ calls: Any) throws -> String {
+            let result = try call(server, caller: nil, "bridge_batch", ["calls": calls])
+            XCTAssertEqual(result.bool("isError"), true)
+            return text(result)
+        }
+        XCTAssertTrue(try complaint([ping, ["tool": "bridge_batch"]]).contains("calls[1]: bridge_batch cannot run"))
+        XCTAssertTrue(try complaint([["tool": "bridge_job", "arguments": ["action": "list"]]]).contains("cannot run inside"))
+        XCTAssertTrue(try complaint([["tool": "no_such_tool"]]).contains("calls[0]: unknown tool"))
+        XCTAssertTrue(try complaint([["tool": "bridge_ping", "extra": 1]]).contains("unknown field"))
+        XCTAssertTrue(try complaint([["tool": "bridge_ping", "arguments": "x"]]).contains("must be an object"))
+        XCTAssertTrue(try complaint(["not an object"]).contains("calls[0] must be an object"))
+        XCTAssertTrue(try complaint([Any]()).contains("non-empty"))
+        XCTAssertTrue(try complaint(Array(repeating: ping, count: BridgeTools.maxBatchCalls + 1)).contains("at most"))
+    }
+
+    // MARK: - bridge_job
+
+    /// Everything queued on the serial queue so far has run once this returns.
+    private func drainQueue() { BridgeQueue.eventKit.sync {} }
+
+    func testJobRunsInTurnAndItsResultIsReadableByItsOwnerOnly() throws {
+        let server = MCPServer()
+        let started = try payload(try call(server, caller: "laptop", "bridge_job",
+                                           ["action": "start", "tool": "bridge_ping"]))
+        let id = try XCTUnwrap(started.string("jobId"))
+        XCTAssertEqual(started.string("state"), "queued")
+        drainQueue()
+
+        let status = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "status", "jobId": id]))
+        XCTAssertEqual(status.string("state"), "done")
+        XCTAssertNil(status["result"], "status never carries the result")
+
+        let result = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
+        XCTAssertEqual(result.bool("isError"), false)
+        XCTAssertTrue(result.string("result")?.contains("toolCount") == true, "\(result)")
+
+        // Another node, and stdio, asking for the same id get nothing.
+        for other in ["phone", nil] {
+            let denied = try call(server, caller: other, "bridge_job", ["action": "result", "jobId": id])
+            XCTAssertEqual(denied.bool("isError"), true, other ?? "stdio")
+            XCTAssertTrue(text(denied).contains("No job"), text(denied))
+        }
+        let listed = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "list"]))
+        XCTAssertTrue((listed["jobs"] as? [JSONObject])?.contains { $0.string("jobId") == id } == true)
+
+        let late = try call(server, caller: "laptop", "bridge_job", ["action": "cancel", "jobId": id])
+        XCTAssertTrue(text(late).contains("already finished"), text(late))
+    }
+
+    func testAFailedJobReportsTheToolsErrorText() throws {
+        let server = MCPServer()
+        let started = try payload(try call(server, caller: "laptop", "bridge_job",
+                                           ["action": "start", "tool": "reminders_query",
+                                            "arguments": ["bogus": 1] as JSONObject]))
+        let id = try XCTUnwrap(started.string("jobId"))
+        drainQueue()
+        let result = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
+        XCTAssertEqual(result.string("state"), "failed")
+        XCTAssertEqual(result.bool("isError"), true)
+        XCTAssertTrue(result.string("result")?.contains("Unknown argument") == true, "\(result)")
+    }
+
+    func testACancelledJobNeverRuns() throws {
+        let server = MCPServer()
+        // Hold the queue so the job stays queued until we have cancelled it.
+        let gate = DispatchSemaphore(value: 0)
+        BridgeQueue.eventKit.async { gate.wait() }
+        defer { gate.signal() }
+
+        let started = try payload(try call(server, caller: "laptop", "bridge_job",
+                                           ["action": "start", "tool": "bridge_ping"]))
+        let id = try XCTUnwrap(started.string("jobId"))
+        let before = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
+        XCTAssertEqual(before.string("state"), "queued")
+        XCTAssertTrue(before.string("note")?.contains("Not finished") == true)
+
+        let cancelled = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "cancel", "jobId": id]))
+        XCTAssertEqual(cancelled.string("state"), "cancelled")
+        gate.signal()
+        drainQueue()
+        let after = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "status", "jobId": id]))
+        XCTAssertEqual(after.string("state"), "cancelled")
+        XCTAssertNil(after["startedAt"], "a cancelled job must not have run")
+    }
+
+    func testJobRefusesWhatCannotBeQueued() throws {
+        let server = MCPServer()
+        let cases: [(JSONObject, String)] = [
+            (["action": "start", "tool": "bridge_job"], "cannot start another job"),
+            (["action": "start", "tool": "no_such_tool"], "Unknown tool"),
+            (["action": "start"], "`tool` is required"),
+            (["action": "start", "tool": "bridge_ping", "arguments": "x"], "must be an object"),
+            (["action": "status"], "`jobId` is required"),
+            (["action": "purge"], "must be one of"),
+        ]
+        for (args, expected) in cases {
+            let result = try call(server, caller: "laptop", "bridge_job", args)
+            XCTAssertEqual(result.bool("isError"), true, expected)
+            XCTAssertTrue(text(result).contains(expected), text(result))
+        }
+    }
+
+    // MARK: - Scopes
+
+    private func scopes(_ tool: String, _ args: JSONObject) -> Set<Auth.Scope> {
+        Auth.requiredScopes(forTool: tool, arguments: args)
+    }
+
+    func testABatchCostsTheScopeOfEveryCallInIt() {
+        XCTAssertEqual(scopes("bridge_batch", ["calls": [["tool": "reminders_query"], ["tool": "calendar_query"]]]),
+                       [.read])
+        XCTAssertEqual(scopes("bridge_batch", ["calls": [["tool": "reminders_query"], ["tool": "reminders_create"]]]),
+                       [.read, .write])
+        XCTAssertEqual(scopes("bridge_batch", ["calls": [["tool": "contacts_merge"],
+                                                         ["tool": "reminders_lists", "arguments": ["action": "delete"]]]]),
+                       [.read, .destroy])
+        // Malformed entries fail closed: an unnamed tool costs write.
+        XCTAssertEqual(scopes("bridge_batch", ["calls": ["junk"]]), [.read, .write])
+    }
+
+    func testStartingAJobCostsTheScopeOfTheToolItRuns() {
+        XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "shortcuts_run"]), [.read, .run])
+        XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "messages_send"]), [.read, .message])
+        XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "bridge_batch",
+                                             "arguments": ["calls": [["tool": "notes_create"]]] as JSONObject]),
+                       [.read, .write], "a job running a batch costs what the batch costs")
+        for action in ["status", "result", "list", "cancel"] {
+            XCTAssertEqual(scopes("bridge_job", ["action": action, "jobId": "x"]), [.read], action)
+        }
+    }
+
+    func testAReadOnlyNodeCanBatchReadsAndNothingElse() {
+        let caller = TailnetIdentity.Caller(address: "100.100.100.100", userLogin: "owner@example")
+        let policy = Auth.parsePolicy([
+            "allowedUsers": ["owner@example"],
+            "nodes": ["phone": ["address": "100.100.100.100", "scopes": ["read"]]],
+        ])
+        func allowed(_ calls: [JSONObject]) -> Bool {
+            let msg: JSONObject = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": ["name": "bridge_batch", "arguments": ["calls": calls]] as JSONObject]
+            return (try? Auth.authorize(msg, as: caller, policy: policy)) != nil
+        }
+        XCTAssertTrue(allowed([["tool": "reminders_query"], ["tool": "bridge_ping"]]))
+        XCTAssertFalse(allowed([["tool": "reminders_query"], ["tool": "reminders_create"]]))
+        XCTAssertFalse(allowed([["tool": "bridge_job", "arguments": ["action": "start", "tool": "shortcuts_run"]]]))
+    }
+
+    // MARK: - Load and watchdog
+
+    func testTheCallInFlightIsVisibleWhileItRunsAndClearedAfter() {
+        let msg: JSONObject = ["method": "tools/call", "params": ["name": "notes_read"] as JSONObject]
+        let errorsBefore = BridgeLoad.snapshot().int("errors") ?? 0
+        BridgeLoad.track(msg, caller: "laptop") {
+            XCTAssertEqual(BridgeLoad.inFlight?.tool, "notes_read")
+            XCTAssertEqual(BridgeLoad.inFlight?.caller, "laptop")
+            XCTAssertEqual(BridgeLoad.snapshot().object("inFlight")?.string("tool"), "notes_read")
+            return ["result": ["isError": true] as JSONObject]
+        }
+        XCTAssertNil(BridgeLoad.inFlight)
+        XCTAssertEqual(BridgeLoad.snapshot().int("errors"), errorsBefore + 1)
+        // Not a tool call: nothing to track.
+        BridgeLoad.track(["method": "tools/list"], caller: nil) {
+            XCTAssertNil(BridgeLoad.inFlight)
+            return nil
+        }
+    }
+
+    func testWatchdogWarnsLongBeforeItExits() {
+        XCTAssertEqual(Watchdog.verdict(age: 5), .fine)
+        XCTAssertEqual(Watchdog.verdict(age: Watchdog.warnAfter), .warn)
+        XCTAssertEqual(Watchdog.verdict(age: 15 * 60), .warn, "a 15-minute model call is legitimate")
+        XCTAssertEqual(Watchdog.verdict(age: Watchdog.ceiling), .exit)
+    }
+
+    func testPingReportsLoadAndWarmth() throws {
+        let server = MCPServer()
+        let ping = try payload(try call(server, caller: nil, "bridge_ping", [:]))
+        XCTAssertNotNil(ping.object("load")?.int("calls"))
+        XCTAssertNotNil(ping.object("load")?.object("jobs"))
+        XCTAssertEqual(ping.object("warm")?.string("state"), "never", "stdio never warms")
+    }
+}

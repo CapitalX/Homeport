@@ -16,8 +16,13 @@ enum StdioTransport {
             out.write(data)
         }
 
+        // On the same serial queue the HTTP transport uses, so a background job
+        // (`bridge_job`) runs between requests and never beside one. The main
+        // thread waits for each line's turn, which is the one-at-a-time rule.
         while let line = readLine(strippingNewline: true) {
-            server.handleRawLine(line, respondWith: send)
+            BridgeQueue.eventKit.sync {
+                server.handleRawLine(line, respondWith: send)
+            }
         }
         Log.info("stdin closed; exiting")
     }
