@@ -12,6 +12,7 @@
     "  confidential   true means the summary is written to Notes and NEVER returned to the",
     "                 caller. Default is true. Only set false for things you are happy for a",
     "                 remote model to read back.",
+    "  metadataFallbackConfidence: optional 0..1; use this category outside every window.",
     "  sections       how the filed note is laid out: heading plus the JSON key it renders."
   ],
   "categories": [
@@ -32,6 +33,7 @@
     },
     {
       "name": "idea",
+      "metadataFallbackConfidence": 0.5,
       "strong": ["prototype", "concept", "brainstorm", "hypothesis"],
       "weak": ["maybe", "experiment", "sketch", "rough", "explore", "what if"],
       "confidential": true,

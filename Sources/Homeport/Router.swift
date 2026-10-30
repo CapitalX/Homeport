@@ -21,6 +21,29 @@ import Foundation
 /// `marginThreshold` argument still parses; nothing gates on them.
 enum Router {
 
+    struct Config: Decodable {
+        var captureList = "Inbox"
+        var excludeLists: Set<String> = []
+
+        static func parse(_ data: Data) throws -> Config {
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? JSONObject else {
+                throw ToolError("routing.json must be an object.")
+            }
+            var config = Config()
+            if let name = obj.string("captureList"), !name.isEmpty { config.captureList = name }
+            if let excluded = obj["excludeLists"] as? [String] { config.excludeLists = Set(excluded) }
+            return config
+        }
+    }
+
+    static var config: Config {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/homeport/routing.json")
+        guard let data = try? Data(contentsOf: url), let config = try? Config.parse(data) else { return Config() }
+        return config
+    }
+
+
     struct Decision {
         let first: String
         let p1: Double
@@ -111,6 +134,9 @@ enum Router {
                                      temperature: temperature)
                 tally[d.first, default: 0] += 1
             } catch {
+                // An outage is not a bad sample: the next two would wait out
+                // the same timeout. Let the caller back off instead.
+                if LocalLLM.isUnavailable(error) { throw error }
                 // One bad sample must not sink the vote; it just lowers the
                 // ceiling, and a vote that cannot reach unanimity will hold.
                 if firstError == nil { firstError = error }

@@ -1,0 +1,7 @@
+{
+  "backend": "http",
+  "url": "http://localhost:1234/v1/chat/completions",
+  "model": "qwen/qwen3-14b",
+  "budget": "http",
+  "extractDates": true
+}

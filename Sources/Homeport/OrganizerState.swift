@@ -45,6 +45,9 @@ struct OrganizerState: Codable {
         /// betrayal of exactly the kind that makes people switch a tool off.
         var markedLowPriority: Bool = false
         var dueSetTo: String?        // ISO8601 due we wrote
+        /// Priority we wrote from the title's own words ("urgent"), EventKit
+        /// scale. Distinct from `markedLowPriority`, which is the "unsure" flag.
+        var prioritySetTo: Int?
         var titleHash: String        // title at the time
         var at: String               // when we acted
         var confidence: Double?
@@ -93,14 +96,12 @@ struct OrganizerState: Codable {
 
     /// tmp + rename. A torn write here would read back as "no claims", and the
     /// next pass would re-route everything the user had already corrected.
-    func save() throws {
-        let dir = Self.url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    func save(to url: URL = Self.url) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let tmp = Self.url.appendingPathExtension("tmp")
-        try encoder.encode(self).write(to: tmp, options: .atomic)
-        _ = try FileManager.default.replaceItemAt(Self.url, withItemAt: tmp)
+        try encoder.encode(self).write(to: url, options: .atomic)
     }
 
     // MARK: - Fingerprints
@@ -182,6 +183,16 @@ struct OrganizerState: Codable {
                 corrections.append(correction)
                 found.append(Divergence(id: id, kind: "routing",
                                         detail: "\(routedTo) → \(nowList)", correction: correction))
+                continue
+            }
+            if let prioritySetTo = claim.prioritySetTo, reminder.priority != prioritySetTo {
+                var pinnedClaim = claim
+                pinnedClaim.pinned = true
+                pinnedClaim.pinnedReason = "you changed its priority"
+                claims[id] = pinnedClaim
+                found.append(Divergence(id: id, kind: "priority",
+                                        detail: "\(Priority.label(prioritySetTo)) → \(Priority.label(reminder.priority))",
+                                        correction: nil))
                 continue
             }
             if let dueSetTo = claim.dueSetTo {

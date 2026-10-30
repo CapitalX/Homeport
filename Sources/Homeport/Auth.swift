@@ -68,6 +68,7 @@ enum Auth {
         "voicememos_list": .read,      "voicememos_transcript": .read,
         "voicememos_transcribe": .write, "voicememos_summarize": .write,
 
+        "messages_needs_reply": .write,
         "messages_query": .read,       "messages_send": .message,
 
         // shortcuts_fetch is .read despite being able to write files: with
@@ -92,7 +93,7 @@ enum Auth {
     /// `destroy`: the handlers reject unknown actions anyway, and this keeps a
     /// new one from being reachable by a read-only node.
     static let actionScopes: [String: [String: Scope]] = [
-        "notes_folder": ["create": .write, "rename": .write],
+        "notes_folder": ["create": .write, "rename": .write, "move": .write],
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
                             "merge": .destroy, "delete": .destroy],
@@ -183,7 +184,7 @@ enum Auth {
         // everything" -- an empty allowlist rejects every request instead.
         guard let data = try? Data(contentsOf: policyURL),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
-            Log.warn("auth: no readable policy at \(policyURL.path); rejecting all HTTP requests")
+            Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
                           allowedRecipients: [], allowedShortcuts: [])
         }
@@ -204,7 +205,7 @@ enum Auth {
         let shortcuts = Set((root["allowedShortcuts"] as? [String] ?? [])
             .map(normalizeShortcut).filter { !$0.isEmpty })
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
-            + (blocked.isEmpty ? "" : ", read-blocked notes folders: \(blocked.joined(separator: ", "))")
+            + ", \(blocked.count) read-blocked notes folder(s)"
             + ", \(recipients.count) allowed message recipient(s)"
             + ", \(shortcuts.count) allowed shortcut(s)")
         return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,

@@ -74,7 +74,7 @@ enum AuditLog {
         } catch {
             if !warned {
                 warned = true
-                Log.warn("audit: cannot write \(url.path) — \(error.localizedDescription)")
+                Log.warn("audit: write failed")
             }
         }
     }
@@ -109,6 +109,9 @@ enum AuditLog {
     /// would leak the first time someone adds a parameter.
     static func detail(tool: String, args: JSONObject) -> [String: Any] {
         switch tool {
+        case "messages_needs_reply":
+            return ["dryRun": args.bool("dryRun") ?? false, "seed": args.bool("seed") ?? false]
+
         case "messages_send":
             var d: [String: Any] = ["confirmed": args.bool("confirmSend") == true]
             if let to = args.string("to") { d["to"] = Auth.normalizeHandle(to) }

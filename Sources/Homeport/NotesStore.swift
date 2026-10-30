@@ -1,12 +1,11 @@
 import Foundation
 
-/// Database reads with an in-process AppleScript fallback. Writes always go
-/// through Notes.app so its sync and validation rules remain authoritative.
+/// Database reads, with in-process Apple Events for writes and fallback.
 enum NotesStore {
 
-    private static func run(_ source: String) throws -> NSAppleEventDescriptor {
+    static func run(_ source: String, timeout: Int = 45) throws -> NSAppleEventDescriptor {
         try CallDeadline.check()
-        return try BridgeQueue.notes.perform { try runOnce(source) }
+        return try BridgeQueue.notes.perform { try runOnce(source, timeout: timeout) }
     }
 
     /// Notes does not reliably accept a second Apple Event fired immediately
@@ -19,16 +18,15 @@ enum NotesStore {
     private static var lastCallEnded: Date?
     private static let minimumGap: TimeInterval = 0.15
 
-    private static func runOnce(_ source: String) throws -> NSAppleEventDescriptor {
+    private static func runOnce(_ source: String, timeout: Int = 45) throws -> NSAppleEventDescriptor {
         if let last = lastCallEnded {
             let since = Date().timeIntervalSince(last)
             if since < minimumGap { Thread.sleep(forTimeInterval: minimumGap - since) }
         }
         defer { lastCallEnded = Date() }
         try CallDeadline.check()
-        // AppleScript's timeout is per event; the transport bounds the whole call.
         let bounded = """
-        with timeout of 45 seconds
+        with timeout of \(timeout) seconds
         \(source)
         end timeout
         """
@@ -79,10 +77,10 @@ enum NotesStore {
     /// Records are returned as newline-separated fields with a sentinel
     /// separator, which survives titles containing commas far better than
     /// AppleScript's own list coercion.
-    private static let separator = "\u{001F}"
-    private static let recordSeparator = "\u{001E}"
+    static let separator = "\u{001F}"
+    static let recordSeparator = "\u{001E}"
 
-    private static func split(_ descriptor: NSAppleEventDescriptor) -> [[String]] {
+    static func split(_ descriptor: NSAppleEventDescriptor) -> [[String]] {
         guard let raw = descriptor.stringValue, !raw.isEmpty else { return [] }
         return raw.components(separatedBy: recordSeparator)
             .filter { !$0.isEmpty }
@@ -91,11 +89,9 @@ enum NotesStore {
 
     // MARK: - Reads
 
-    /// Preserve the old path only when the database is unavailable. A body
-    /// decoding failure falls back for that note, never for the whole library.
-    static func search(query: String?, folder: String?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
+    static func search(query: String?, folder: NoteFolder?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
         if let snapshot = NotesDatabase.shared.available() {
-            return try search(snapshot: snapshot, query: query, folder: folder, limit: limit,
+            return try search(snapshot: snapshot, query: query, folder: folder?.id, limit: limit,
                               searchBody: searchBody, readBody: { try bodyUsingApp(id: $0, html: false) })
         }
         return try searchUsingApp(query: query, folder: folder, limit: limit, searchBody: searchBody)
@@ -111,6 +107,10 @@ enum NotesStore {
             let text: String
             var fallback: JSONObject?
             if let decoded = note.text { text = decoded }
+            // Title-only search never needs the full body: the stored snippet
+            // stands in, so an undecodable body never costs a trip to Notes.
+            else if !searchBody { text = note.snippet }
+            else if let lossy = note.searchText { text = lossy }
             else {
                 let body = try readBody(note.id)
                 guard let plain = body.string("body"), body.string("folder") != nil, body.string("title") != nil else {
@@ -135,14 +135,17 @@ enum NotesStore {
         return results
     }
 
-    private static func searchUsingApp(query: String?, folder: String?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
+    private static func searchUsingApp(query: String?, folder: NoteFolder?, limit: Int, searchBody: Bool) throws -> [JSONObject] {
         // PARENTHESES ARE LOad-BEARING. Written as
         // `folders whose name is "X" of acct`, AppleScript parses the `of acct`
         // as belonging to the STRING -- `name is ("X" of acct)` -- and fails
         // with -1723 "Can't get \"X\" of acct. Access not allowed.", which reads
         // like a permissions problem and is not one. The collection has to be
         // bound first: `(folders of acct) whose name is "X"`.
-        let folderFilter = folder.map { "(folders of acct) whose name is \(quote($0))" }
+        // A named folder is targeted by id: `whose name is` only sees the top
+        // level, and an id is unambiguous at any depth.
+        let accountFilter = folder.map { "{account \(quote($0.account))}" } ?? "accounts"
+        let folderFilter = folder.map { "{folder id \(quote($0.id))}" }
             ?? "(folders of acct)"
         // Let Notes do the filtering when we can.
         let noteSelector = noteSelector(query: query, searchBody: searchBody)
@@ -151,16 +154,16 @@ enum NotesStore {
         tell application "Notes"
             set out to ""
             set matched to 0
-            repeat with acct in accounts
+            repeat with acct in \(accountFilter)
                 repeat with f in (\(folderFilter))
                     repeat with n in (\(noteSelector))
                         if matched >= \(limit) then exit repeat
                         set t to name of n
                         set b to plaintext of n
-                        set snip to b
-                        if (count of snip) > 160 then set snip to (text 1 thru 160 of snip)
-                        set out to out & (id of n) & \(quote(separator)) & t & \(quote(separator)) & (name of f) & \(quote(separator)) & (name of acct) & \(quote(separator)) & ((modification date of n) as string) & \(quote(separator)) & (count of b) & \(quote(separator)) & snip & \(quote(recordSeparator))
-                        set matched to matched + 1
+                            set snip to b
+                            if (count of snip) > 160 then set snip to (text 1 thru 160 of snip)
+                            set out to out & (id of n) & \(quote(separator)) & t & \(quote(separator)) & (name of f) & \(quote(separator)) & (name of acct) & \(quote(separator)) & ((modification date of n) as string) & \(quote(separator)) & (count of b) & \(quote(separator)) & snip & \(quote(recordSeparator))
+                            set matched to matched + 1
                     end repeat
                     if matched >= \(limit) then exit repeat
                 end repeat
@@ -201,27 +204,12 @@ enum NotesStore {
     /// Without a database, the fallback asks for ids in one app collection.
     static func noteIds(inFolder folder: String) throws -> [String] {
         if let snapshot = NotesDatabase.shared.available() {
-            return snapshot.notes.filter { $0.folder.matches(folder) }.map(\.id)
+            return snapshot.notes.filter { NoteGuard.matches(folder: $0.folder.path, blocked: [folder]) || $0.folder.id == folder }.map(\.id)
         }
         try requireLeafPolicyForFallback(folder)
-        let source = """
-        tell application "Notes"
-            set out to ""
-            repeat with acct in accounts
-                repeat with f in ((folders of acct) whose name is \(quote(folder)))
-                    -- One Apple Event for every id in the folder, not one per note.
-                    set ids to id of notes of f
-                    repeat with i in ids
-                        set out to out & (contents of i) & \(quote(recordSeparator))
-                    end repeat
-                end repeat
-            end repeat
-            return out
-        end tell
-        """
-        return try run(source).stringValue?
-            .components(separatedBy: recordSeparator)
-            .filter { !$0.isEmpty } ?? []
+        // Resolve the tree so a blocked parent protects nested notes too.
+        let folders = try NoteFolders.all().filter { NoteGuard.matches(folder: $0.path, blocked: [folder]) }
+        return try folders.flatMap { try NotesOrganize.noteIds(in: $0) }
     }
 
     /// Full body of one note, as plain text or HTML.
@@ -236,7 +224,7 @@ enum NotesStore {
             guard let note = snapshot.notes.first(where: { $0.id == id }) else {
                 throw ToolError("Note not found. Use notes_query to get a current id.")
             }
-            if !html, let text = note.text { return note.body(text: text) }
+            if !html, let text = note.text { return NoteLinks.annotate(note.body(text: text)) }
             return try bodyUsingApp(id: id, html: html)
         }
         return try bodyUsingApp(id: id, html: html)
@@ -260,7 +248,7 @@ enum NotesStore {
         guard parts.count >= 4 else {
             throw ToolError("Note not found for id: \(id). Use notes_query to get a valid id.")
         }
-        return [
+        return NoteLinks.annotate([
             "id": id,
             "title": parts[0],
             "folder": parts[1],
@@ -268,14 +256,14 @@ enum NotesStore {
             "format": html ? "html" : "plaintext",
             // The body itself may contain the separator; rejoin the remainder.
             "body": parts[3...].joined(separator: separator)
-        ]
+        ])
     }
 
     /// Cheapest possible Apple Event: launches Notes.app and returns.
     ///
     /// The warm-up used to call `folders()`, which asks for `count of notes` in
-    /// every folder of every account — an O(folders x notes) round trip,
-    /// which can take minutes even with Notes.app ALREADY RUNNING. The point of
+    /// every folder of every account — an O(folders x notes) round trip that
+    /// can take minutes even with Notes.app ALREADY RUNNING. The point of
     /// warming was only ever to pay the app-launch cost off the critical path,
     /// and launching does not require reading anything.
     static func ping() throws {
@@ -286,23 +274,7 @@ enum NotesStore {
     }
 
     static func folders() throws -> [JSONObject] {
-        if let snapshot = NotesDatabase.shared.available() { return snapshot.folderMetadata }
-        let source = """
-        tell application "Notes"
-            set out to ""
-            repeat with acct in accounts
-                repeat with f in folders of acct
-                    set out to out & (name of acct) & \(quote(separator)) & (name of f) & \(quote(separator)) & \(quote(recordSeparator))
-                end repeat
-            end repeat
-            return out
-        end tell
-        """
-        return try split(run(source)).compactMap { fields in
-            guard fields.count >= 2 else { return nil }
-            return ["account": fields[0], "folder": fields[1], "noteCount": NSNull(),
-                    "noteCountUnavailable": true]
-        }
+        try NoteFolders.enumerate().map(\.json)
     }
 
     // MARK: - Writes
@@ -312,20 +284,22 @@ enum NotesStore {
     /// the `name` property alone (which Notes overwrites from the body).
     static func create(folder: String, account: String?, title: String, bodyHTML: String) throws -> JSONObject {
         let html = "<h1>\(title)</h1>" + bodyHTML
-        let resolved = try NotesDatabase.shared.available()?.resolveFolder(folder, account: account)
-        let target = resolved.map { "folder id \(quote($0.id))" }
-            ?? (account.map { "folder \(quote(folder)) of account \(quote($0))" } ?? "folder \(quote(folder))")
-        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        defer { invalidateAfterWrite() }
+        // Resolved to an id so a nested folder (or a path) works, and a name
+        // used at two depths is an error instead of a guess.
+        let resolved = try NoteFolders.resolve(folder, account: account)
+        let target = "folder id \(quote(resolved.id))"
 
-        // Report the account the note actually landed in. With both an iCloud
-        // and a local "On My Mac" account, a folder-name collision could silently file notes somewhere that never
+        // Report the account the note actually landed in. With one account this
+        // is always iCloud, but if a local "On My Mac" account is ever added, a
+        // folder-name collision could silently file notes somewhere that never
         // syncs to iPhone -- and a note that quietly stops syncing is a failure
         // you would otherwise only notice weeks later.
         let source = """
         tell application "Notes"
             set theFolder to \(target)
             set newNote to make new note at theFolder with properties {body:\(quote(html))}
-            \(resolved.map { "set acctName to \(quote($0.account.name))" } ?? "set acct to container of theFolder\nset acctName to name of acct")
+            set acctName to \(quote(resolved.account))
             set noteId to id of newNote
             set noteName to name of newNote
             return noteId & \(quote(separator)) & noteName & \(quote(separator)) & acctName
@@ -335,18 +309,19 @@ enum NotesStore {
         guard fields.count >= 2 else {
             throw ToolError("Notes did not return the created note. Check that folder \"\(folder)\" exists.")
         }
-        var created: JSONObject = ["id": fields[0], "title": fields[1], "folder": resolved?.name ?? folder]
-        if let resolved { created["folderPath"] = resolved.path }
+        var created: JSONObject = ["id": fields[0], "title": fields[1], "folder": resolved.name,
+                                   "path": resolved.path, "folderPath": resolved.path]
         if fields.count >= 3 {
             created["account"] = fields[2]
             created["syncsToOtherDevices"] = fields[2] == "iCloud"
         }
-        return created
+        NotesDatabase.shared.invalidate(afterWrite: true)
+        return NoteLinks.annotate(created, retries: 5)
     }
 
     /// Appends HTML to an existing note, found by id or by exact title.
     static func append(noteId: String?, title: String?, folder: String?, account: String?, html: String) throws -> JSONObject {
-        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        defer { invalidateAfterWrite() }
         let snapshot = NotesDatabase.shared.available()
         let locator: String
         if let noteId, !noteId.isEmpty {
@@ -368,8 +343,8 @@ enum NotesStore {
                         + "read-blocked by policy: matching a title would reveal whether that "
                         + "title exists. Use `noteId` instead, or notes_create.")
                 }
-                let target = account.map { "folder \(quote(folder)) of account \(quote($0))" }
-                    ?? "folder \(quote(folder))"
+                let resolved = try NoteFolders.resolve(folder, account: account)
+                let target = "folder id \(quote(resolved.id))"
                 locator = """
                 set matches to (every note of \(target) whose name is \(quote(title)))
                     if (count of matches) is 0 then error "No matching note."
@@ -419,52 +394,25 @@ enum NotesStore {
         }
         var result: JSONObject = ["id": fields[0], "title": fields[1], "appended": true]
         if fields.count >= 3 { result["folder"] = fields[2] }
-        return result
+        return NoteLinks.annotate(result)
     }
 
     static func appendTarget(snapshot: NotesDatabase.Snapshot, title: String, folder: String?, account: String?,
                              blockedFolders: [String], isProtected: (String) -> Bool) throws -> NotesDatabase.Note {
         let target = try folder.flatMap { $0.isEmpty ? nil : try snapshot.resolveFolder($0, account: account) }
-        if let target, blockedFolders.contains(target.name) || blockedFolders.contains(target.path) {
+        if let target, NoteGuard.matches(folder: target.path, blocked: blockedFolders) {
             throw ToolError("Appending by title is unavailable in a read-blocked folder. Use noteId or notes_create.")
         }
         let matches = snapshot.notes.filter {
             $0.title == title && (target == nil || $0.folder.id == target?.id)
                 && (account == nil || $0.folder.account.name == account)
-                && !blockedFolders.contains($0.folder.name) && !blockedFolders.contains($0.folder.path)
+                && !NoteGuard.matches(folder: $0.folder.path, blocked: blockedFolders)
                 && !isProtected($0.id)
         }
         guard matches.count == 1, let note = matches.first else {
             throw ToolError("No unique readable note matches that title. Use noteId from notes_query.")
         }
         return note
-    }
-
-    /// A move is Notes' move command, never copy-then-delete.
-    static func move(noteId: String, folder: String, account: String?) throws -> JSONObject {
-        let snapshot = NotesDatabase.shared.available()
-        guard snapshot != nil || !NoteGuard.isActive else {
-            throw ToolError("Cannot safely move notes while read-blocked folder policy cannot be resolved.")
-        }
-        let destination = try snapshot?.resolveFolder(folder, account: account)
-        let target = destination.map { "folder id \(quote($0.id))" }
-            ?? (account.map { "folder \(quote(folder)) of account \(quote($0))" } ?? "folder \(quote(folder))")
-        if let snapshot, !snapshot.notes.contains(where: { $0.id == noteId }) {
-            throw ToolError("Note not found. Use notes_query to get a current id.")
-        }
-        // Remember source protection before changing its folder, including on a
-        // timeout where the move may already have succeeded.
-        let sourceFolder = snapshot?.notes.first(where: { $0.id == noteId })?.folder
-        if NoteGuard.isProtected(id: noteId) || NoteGuard.isBlocked(folder: sourceFolder?.name)
-            || NoteGuard.isBlocked(folder: sourceFolder?.path) || NoteGuard.isBlocked(folder: destination?.name ?? folder)
-            || NoteGuard.isBlocked(folder: destination?.path) {
-            NoteGuard.register(id: noteId)
-        }
-        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
-        _ = try run("tell application \"Notes\" to move note id \(quote(noteId)) to \(target)")
-        var result: JSONObject = ["id": noteId, "folder": destination?.name ?? folder, "moved": true]
-        if let destination { result["folderPath"] = destination.path }
-        return result
     }
 
     /// Create or rename only. Notes does not safely script folder moves/deletes.
@@ -498,7 +446,7 @@ enum NotesStore {
             }
             source = "set f to make new folder at \(target) with properties {name:\(quote(name))}\nreturn id of f"
         }
-        defer { NotesDatabase.shared.invalidate(afterWrite: true) }
+        defer { invalidateAfterWrite() }
         let id = try run("tell application \"Notes\"\n\(source)\nend tell").stringValue ?? ""
         guard !id.isEmpty else { throw ToolError("Notes did not return the folder id.") }
         return ["id": id, "folder": name, "action": action]
@@ -510,6 +458,10 @@ enum NotesStore {
         }
     }
 
+    static func invalidateAfterWrite() {
+        NotesDatabase.shared.invalidate(afterWrite: true)
+        NoteFolders.invalidate()
+    }
     static func validateFolderRename(resolved: NotesDatabase.Folder?, requested: String, blockedFolders: [String]) throws {
         guard !blockedFolders.isEmpty else { return }
         guard let resolved else { throw ToolError("Cannot safely rename folders while Notes policy cannot be resolved.") }

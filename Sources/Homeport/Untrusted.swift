@@ -50,6 +50,7 @@ enum Untrusted {
         // Echoes back the `to`/`body` the caller just supplied. Nothing is read
         // from the message store on this path.
         "messages_send": .trusted,
+        "messages_needs_reply": .untrusted,
 
         // Highest exposure: an unbounded body from anyone who knows the number,
         // plus group names and reaction strings any participant can set.

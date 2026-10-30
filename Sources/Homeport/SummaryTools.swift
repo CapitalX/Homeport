@@ -84,7 +84,7 @@ enum SummaryTools {
                 "title": title,
                 "wordCount": transcript.wordCount,
                 "chunks": summary["_chunks"] ?? 1,
-                "summarizedBy": "local:\(LocalLLM.model)",
+                "summarizedBy": LocalLLM.lastUsed,
                 "leftThisMachine": false
             ]
 

@@ -31,6 +31,7 @@ struct CategoryDefinition {
     let strong: Set<String>
     let weak: Set<String>
     let window: Window?
+    var metadataFallbackConfidence: Double? = nil
     /// When true, a summary of this category is written straight to Notes and
     /// NEVER returned to the caller. This is the privacy rule, expressed as
     /// configuration rather than compiled in.
@@ -101,7 +102,7 @@ enum Categories {
         return parsed
     }
 
-    private static func parseOne(_ o: JSONObject) -> CategoryDefinition? {
+    static func parseOne(_ o: JSONObject) -> CategoryDefinition? {
         guard let name = o.string("name"), !name.isEmpty,
               name != RecordingCategory.unknown.rawValue else { return nil }
 
@@ -125,6 +126,7 @@ enum Categories {
             strong: Set(((o["strong"] as? [String]) ?? []).map { $0.lowercased() }),
             weak: Set(((o["weak"] as? [String]) ?? []).map { $0.lowercased() }),
             window: window,
+            metadataFallbackConfidence: o.double("metadataFallbackConfidence"),
             confidential: (o["confidential"] as? Bool) ?? true,
             folder: o.string("folder"),
             createReminders: (o["createReminders"] as? Bool) ?? false,
