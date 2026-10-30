@@ -405,8 +405,18 @@ final class NotesDatabase {
         let folder = field(["ZFOLDER", "ZFOLDER1"], alias: "n.")
         let deleted = field(["ZMARKEDFORDELETION", "ZMARKEDFORDELETION1"], safetyFlag: true)
         let noteDeleted = field(["ZMARKEDFORDELETION", "ZMARKEDFORDELETION1"], alias: "n.", safetyFlag: true)
-        let hidden = field(["ZISHIDDENNOTECONTAINER", "ZISHIDDENNOTECONTAINER1"], safetyFlag: true)
-        let folderType = field(["ZFOLDERTYPE", "ZFOLDERTYPE1"], safetyFlag: true, equals: 1)
+        let folderVisibility: String
+        if variants(["ZISHIDDENNOTECONTAINER", "ZISHIDDENNOTECONTAINER1"]).isEmpty {
+            // macOS 27 has no hidden flag: only explicitly ordinary, non-smart folders qualify.
+            let folderType = field(["ZFOLDERTYPE", "ZFOLDERTYPE1"])
+            let otherType = field(["ZFOLDERTYPE", "ZFOLDERTYPE1"], safetyFlag: true)
+            let smartQuery = field(["ZSMARTFOLDERQUERYJSON", "ZSMARTFOLDERQUERYJSON1"])
+            folderVisibility = "\(folderType) = 0 AND \(otherType) = 0 AND \(smartQuery) IS NULL"
+        } else {
+            let hidden = field(["ZISHIDDENNOTECONTAINER", "ZISHIDDENNOTECONTAINER1"], safetyFlag: true)
+            let folderType = field(["ZFOLDERTYPE", "ZFOLDERTYPE1"], safetyFlag: true, equals: 1)
+            folderVisibility = "COALESCE(\(folderType), 0) != 1 AND COALESCE(\(hidden), 0) = 0"
+        }
         let identifier = field(["ZIDENTIFIER", "ZIDENTIFIER1"])
         let noteIdentifier = field(["ZIDENTIFIER", "ZIDENTIFIER1"], alias: "n.")
         let locked = field(["ZISPASSWORDPROTECTED", "ZISPASSWORDPROTECTED1"], alias: "n.", safetyFlag: true)
@@ -436,7 +446,7 @@ final class NotesDatabase {
         try rows("""
             SELECT Z_PK, \(folderTitle), \(owner), \(parent) FROM ZICCLOUDSYNCINGOBJECT
             WHERE Z_ENT = \(folderEntity) AND COALESCE(\(deleted), 0) = 0
-                AND COALESCE(\(folderType), 0) != 1 AND COALESCE(\(hidden), 0) = 0
+                AND \(folderVisibility)
                 AND COALESCE(\(identifier), '') NOT LIKE 'TrashFolder-%'
             """) { row in
             if let name = string(row, 1) {
