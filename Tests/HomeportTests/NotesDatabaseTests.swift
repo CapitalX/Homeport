@@ -11,7 +11,91 @@ final class NotesDatabaseTests: XCTestCase {
         let directory: URL
         let url: URL
         let db: OpaquePointer
-        init() throws {
+        // Column names and types only from the macOS 27 schema; all rows below are synthetic.
+        private static let macOS27Schema = """
+            CREATE TABLE ZICCLOUDSYNCINGOBJECT (
+                Z_PK INTEGER, Z_ENT INTEGER, Z_OPT INTEGER,
+                ZCRYPTOITERATIONCOUNT INTEGER, ZHASMISSINGKEYCHAINITEM INTEGER, ZISPASSWORDPROTECTED INTEGER,
+                ZISRECOVERINGFROMTRASH INTEGER, ZISSHAREDIRTY INTEGER, ZMARKEDFORDELETION INTEGER,
+                ZMINIMUMSUPPORTEDNOTESVERSION INTEGER, ZNEEDSINITIALFETCHFROMCLOUD INTEGER, ZNEEDSTOBEFETCHEDFROMCLOUD INTEGER,
+                ZNEEDSTOFETCHUSERSPECIFICRECORDASSETS INTEGER, ZNEEDSTOSAVEUSERSPECIFICRECORD INTEGER, ZNEEDSTOUPDATEUSERSPECIFICRECORDREFERENCEACTIONS INTEGER,
+                ZCLOUDSTATE INTEGER, ZINVITATION INTEGER, ZLOCKEDNOTESMODE INTEGER,
+                ZSUPPORTSV1NEO INTEGER, ZACCOUNT INTEGER, ZCHECKEDFORLOCATION INTEGER,
+                ZDIDRUNPAPERFORMDETECTION INTEGER, ZFILESIZE INTEGER, ZHANDWRITINGSUMMARYVERSION INTEGER,
+                ZHASMARKUPDATA INTEGER, ZHASPAPERFORM INTEGER, ZIMAGECLASSIFICATIONSUMMARYVERSION INTEGER,
+                ZIMAGEFILTERTYPE INTEGER, ZNEEDSINITIALRELATIONSHIPSETUP INTEGER, ZNEEDSTRANSCRIPTION INTEGER,
+                ZOCRSUMMARYVERSION INTEGER, ZORIENTATION INTEGER, ZSECTION INTEGER,
+                ZURLEXPIRED INTEGER, ZACCOUNT1 INTEGER, ZLOCATION INTEGER,
+                ZMEDIA INTEGER, ZNOTE INTEGER, ZNOTEUSINGTITLEFORNOTETITLE INTEGER,
+                ZPARENTATTACHMENT INTEGER, ZAPPEARANCETYPE INTEGER, ZSCALEWHENDRAWING INTEGER,
+                ZVERSION INTEGER, ZVERSIONOUTOFDATE INTEGER, ZATTACHMENT INTEGER,
+                ZSTATE INTEGER, ZACCOUNT2 INTEGER, ZACCOUNT3 INTEGER,
+                ZMENTIONNOTIFICATIONATTEMPTCOUNT INTEGER, ZMENTIONNOTIFICATIONSTATE INTEGER, ZACCOUNT4 INTEGER,
+                ZNOTE1 INTEGER, ZPARENTATTACHMENT1 INTEGER, ZTYPE INTEGER,
+                ZACCOUNT5 INTEGER, ZACCOUNT6 INTEGER, ZATTACHMENT1 INTEGER,
+                ZATTACHMENTVIEWTYPE INTEGER, ZHASCHECKLIST INTEGER, ZHASCHECKLISTINPROGRESS INTEGER,
+                ZHASEMPHASIS INTEGER, ZHASSYSTEMTEXTATTACHMENTS INTEGER, ZISPINNED INTEGER,
+                ZISSYSTEMPAPER INTEGER, ZLEGACYNOTEWASPLAINTEXT INTEGER, ZNOTEHASCHANGES INTEGER,
+                ZPAPERSTYLETYPE INTEGER, ZPREFERREDBACKGROUNDTYPE INTEGER, ZACCOUNT7 INTEGER,
+                ZFOLDER INTEGER, ZNOTEDATA INTEGER, ZTITLESOURCEATTACHMENT INTEGER,
+                ZDATEHEADERSTYPE INTEGER, ZSORTORDER INTEGER, ZOWNER INTEGER,
+                ZACCOUNTTYPE INTEGER, ZDIDCHOOSETOMIGRATE INTEGER, ZDIDFINISHMIGRATION INTEGER,
+                ZDIDMIGRATEONMAC INTEGER, ZSERVERSIDEUPDATETASKFAILURECOUNT INTEGER, ZSTOREDATASEPARATELY INTEGER,
+                ZACCOUNTDATA INTEGER, ZCUSTOMNOTESORTTYPEVALUE INTEGER, ZFOLDERTYPE INTEGER,
+                ZIMPORTEDFROMLEGACY INTEGER, ZACCOUNT8 INTEGER, ZPARENT INTEGER,
+                ZCREATIONDATE TIMESTAMP, ZCROPPINGQUADBOTTOMLEFTX FLOAT, ZCROPPINGQUADBOTTOMLEFTY FLOAT,
+                ZCROPPINGQUADBOTTOMRIGHTX FLOAT, ZCROPPINGQUADBOTTOMRIGHTY FLOAT, ZCROPPINGQUADTOPLEFTX FLOAT,
+                ZCROPPINGQUADTOPLEFTY FLOAT, ZCROPPINGQUADTOPRIGHTX FLOAT, ZCROPPINGQUADTOPRIGHTY FLOAT,
+                ZDURATION FLOAT, ZMODIFICATIONDATE TIMESTAMP, ZORIGINX FLOAT,
+                ZORIGINY FLOAT, ZPREVIEWUPDATEDATE TIMESTAMP, ZSIZEHEIGHT FLOAT,
+                ZSIZEWIDTH FLOAT, ZHEIGHT FLOAT, ZMODIFIEDDATE TIMESTAMP,
+                ZSCALE FLOAT, ZWIDTH FLOAT, ZSTATEMODIFICATIONDATE TIMESTAMP,
+                ZCREATIONDATE1 TIMESTAMP, ZCREATIONDATE2 TIMESTAMP, ZMODIFICATIONDATEATIMPORT TIMESTAMP,
+                ZCREATIONDATE3 TIMESTAMP, ZFOLDERMODIFICATIONDATE TIMESTAMP, ZLASTACTIVITYRECENTUPDATESVIEWEDDATE TIMESTAMP,
+                ZLASTACTIVITYSUMMARYVIEWEDDATE TIMESTAMP, ZLASTATTRIBUTIONSVIEWEDDATE TIMESTAMP, ZLASTNOTIFIEDDATE TIMESTAMP,
+                ZLASTOPENEDDATE TIMESTAMP, ZLASTVIEWEDMODIFICATIONDATE TIMESTAMP, ZLEGACYMODIFICATIONDATEATIMPORT TIMESTAMP,
+                ZMODIFICATIONDATE1 TIMESTAMP, ZLASTSYNCDATE TIMESTAMP, ZCUSTOMNOTESORTTYPEMODIFICATIONDATE TIMESTAMP,
+                ZDATEFORLASTTITLEMODIFICATION TIMESTAMP, ZPARENTMODIFICATIONDATE TIMESTAMP, ZIDENTIFIER VARCHAR,
+                ZPASSWORDHINT VARCHAR, ZZONEOWNERNAME VARCHAR, ZADDITIONALINDEXABLETEXT VARCHAR,
+                ZFALLBACKIMAGEGENERATION VARCHAR, ZFALLBACKPDFGENERATION VARCHAR, ZFALLBACKSUBTITLEIOS VARCHAR,
+                ZFALLBACKSUBTITLEMAC VARCHAR, ZFALLBACKTITLE VARCHAR, ZHANDWRITINGSUMMARY VARCHAR,
+                ZIMAGECLASSIFICATIONSUMMARY VARCHAR, ZOCRSUMMARY VARCHAR, ZPAPERBUNDLEGENERATION VARCHAR,
+                ZREMOTEFILEURLSTRING VARCHAR, ZSUMMARY VARCHAR, ZTITLE VARCHAR,
+                ZTYPEUTI VARCHAR, ZURLSTRING VARCHAR, ZUSERTITLE VARCHAR,
+                ZGENERATION VARCHAR, ZDEVICEIDENTIFIER VARCHAR, ZDISPLAYTEXT VARCHAR,
+                ZSTANDARDIZEDCONTENT VARCHAR, ZALTTEXT VARCHAR, ZTOKENCONTENTIDENTIFIER VARCHAR,
+                ZTYPEUTI1 VARCHAR, ZCONTENTHASHATIMPORT VARCHAR, ZFILENAME VARCHAR,
+                ZGENERATION1 VARCHAR, ZHOSTAPPLICATIONIDENTIFIER VARCHAR, ZLEGACYCONTENTHASHATIMPORT VARCHAR,
+                ZLEGACYIMPORTDEVICEIDENTIFIER VARCHAR, ZLEGACYMANAGEDOBJECTIDURIREPRESENTATION VARCHAR, ZSELECTEDINKCOLORSTRING VARCHAR,
+                ZSELECTEDINKIDENTIFIER VARCHAR, ZSNIPPET VARCHAR, ZTHUMBNAILATTACHMENTIDENTIFIER VARCHAR,
+                ZTITLE1 VARCHAR, ZWIDGETSNIPPET VARCHAR, ZACCOUNTNAMEFORACCOUNTLISTSORTING VARCHAR,
+                ZNESTEDTITLEFORSORTING VARCHAR, ZNAME VARCHAR, ZSERVERSIDEUPDATETASKLASTATTEMPTEDBUILD VARCHAR,
+                ZSERVERSIDEUPDATETASKLASTATTEMPTEDVERSION VARCHAR, ZSERVERSIDEUPDATETASKLASTCOMPLETEDBUILD VARCHAR, ZSERVERSIDEUPDATETASKLASTCOMPLETEDVERSION VARCHAR,
+                ZUSERRECORDNAME VARCHAR, ZSMARTFOLDERQUERYJSON VARCHAR, ZTITLE2 VARCHAR,
+                ZATTRIBUTEDSNIPPET BLOB, ZATTRIBUTEDTITLE BLOB, ZREPLICAIDTOBUNDLEIDENTIFIER BLOB,
+                ZACTIVITYEVENTSDATA BLOB, ZASSETCRYPTOINITIALIZATIONVECTOR BLOB, ZASSETCRYPTOTAG BLOB,
+                ZCRYPTOINITIALIZATIONVECTOR BLOB, ZCRYPTOSALT BLOB, ZCRYPTOTAG BLOB,
+                ZCRYPTOWRAPPEDKEY BLOB, ZENCRYPTEDVALUESJSON BLOB, ZREPLICAIDTONOTESVERSIONDATA BLOB,
+                ZSERVERRECORDDATA BLOB, ZSERVERSHAREDATA BLOB, ZUNAPPLIEDENCRYPTEDRECORDDATA BLOB,
+                ZUSERSPECIFICSERVERRECORDDATA BLOB, ZCRYPTOPASSPHRASEVERIFIER BLOB, ZMERGEABLEDATA BLOB,
+                ZFALLBACKIMAGECRYPTOINITIALIZATIONVECTOR BLOB, ZFALLBACKIMAGECRYPTOTAG BLOB, ZFALLBACKPDFCRYPTOINITIALIZATIONVECTOR BLOB,
+                ZFALLBACKPDFCRYPTOTAG BLOB, ZLINKPRESENTATIONARCHIVEDMETADATA BLOB, ZMARKUPMODELDATA BLOB,
+                ZMERGEABLEDATA1 BLOB, ZMERGEABLEPREFERREDVIEWSIZE BLOB, ZMETADATADATA BLOB,
+                ZSYNAPSEDATA BLOB, ZTEMPORARYTRANSCRIPTDATA BLOB, ZCRYPTOMETADATAINITIALIZATIONVECTOR BLOB,
+                ZCRYPTOMETADATATAG BLOB, ZENCRYPTEDMETADATA BLOB, ZMETADATA BLOB,
+                ZLASTNOTIFIEDTIMESTAMPDATA BLOB, ZLASTVIEWEDTIMESTAMPDATA BLOB, ZOUTLINESTATEDATA BLOB,
+                ZREPLICAIDTOUSERIDDICTDATA BLOB, ZCRYPTOVERIFIER BLOB, ZSERVERSIDEUPDATETASKCONTINUATIONTOKEN BLOB,
+                ZMERGEABLEDATA2 BLOB, ZORIGINALCLOUDIDENTIFIER VARCHAR);
+            CREATE TABLE ZICNOTEDATA (
+                Z_PK INTEGER, Z_ENT INTEGER, Z_OPT INTEGER,
+                ZNOTE INTEGER, ZCRYPTOINITIALIZATIONVECTOR BLOB, ZCRYPTOTAG BLOB,
+                ZDATA BLOB);
+            CREATE TABLE Z_PRIMARYKEY (
+                Z_ENT INTEGER, Z_NAME VARCHAR, Z_SUPER INTEGER,
+                Z_MAX INTEGER);
+            """
+
+        init(macOS27: Bool = false) throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("notes-test-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             url = directory.appendingPathComponent("NoteStore.sqlite")
@@ -23,24 +107,31 @@ final class NotesDatabaseTests: XCTestCase {
                 PRAGMA wal_autocheckpoint=0;
                 CREATE TABLE Z_METADATA (Z_UUID TEXT);
                 INSERT INTO Z_METADATA VALUES ('11111111-2222-3333-4444-555555555555');
+                """)
+            try sql(macOS27 ? Self.macOS27Schema : """
                 CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER, Z_NAME TEXT);
-                INSERT INTO Z_PRIMARYKEY VALUES (17,'ICAccount'),(42,'ICFolder'),(91,'ICNote'),(99,'ICShare');
                 CREATE TABLE ZICCLOUDSYNCINGOBJECT (
                     Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZNAME TEXT, ZTITLE1 TEXT, ZTITLE2 TEXT,
                     ZOWNER INTEGER, ZPARENT INTEGER, ZFOLDER INTEGER, ZFOLDERTYPE INTEGER,
                     ZMARKEDFORDELETION INTEGER, ZISHIDDENNOTECONTAINER INTEGER, ZIDENTIFIER TEXT,
                     ZISPASSWORDPROTECTED INTEGER, ZMODIFICATIONDATE1 REAL, ZSNIPPET TEXT);
                 CREATE TABLE ZICNOTEDATA (Z_PK INTEGER PRIMARY KEY, ZNOTE INTEGER, ZDATA BLOB);
+                """)
+            try sql("""
+                INSERT INTO Z_PRIMARYKEY (Z_ENT,Z_NAME) VALUES (17,'ICAccount'),(42,'ICFolder'),(91,'ICNote'),(99,'ICShare');
                 INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZNAME) VALUES (1,17,'Cloud'),(2,17,'Local');
-                INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZPARENT,ZFOLDERTYPE,ZISHIDDENNOTECONTAINER)
-                    VALUES (10,42,'Ideas',1,NULL,0,0),(11,42,'Drafts',1,10,0,0),
-                           (12,42,'Private',1,NULL,0,0),(13,42,'Ideas',2,NULL,0,0),
-                           (14,42,'Trash',1,NULL,1,0),(15,42,'Hidden',1,NULL,0,1),
-                           (16,42,'Orphan',NULL,NULL,0,0),(17,42,'Cycle',1,17,0,0),
-                           (18,42,'Child of trash',1,14,0,0),(19,42,'Child without owner',NULL,10,0,0);
+                INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZPARENT,ZFOLDERTYPE)
+                    VALUES (10,42,'Ideas',1,NULL,0),(11,42,'Drafts',1,10,0),
+                           (12,42,'Private',1,NULL,0),(13,42,'Ideas',2,NULL,0),
+                           (14,42,'Trash',1,NULL,1),(15,42,'Hidden',1,NULL,0),
+                           (16,42,'Orphan',NULL,NULL,0),(17,42,'Cycle',1,17,0),
+                           (18,42,'Child of trash',1,14,0),(19,42,'Child without owner',NULL,10,0);
                 INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZMARKEDFORDELETION)
                     VALUES (20,42,'Deleted folder',1,1);
                 """)
+            if !macOS27 {
+                try sql("UPDATE ZICCLOUDSYNCINGOBJECT SET ZISHIDDENNOTECONTAINER=CASE WHEN Z_PK=15 THEN 1 ELSE 0 END WHERE Z_ENT=42 AND Z_PK!=20")
+            }
         }
         deinit { sqlite3_close(db); try? FileManager.default.removeItem(at: directory) }
         func sql(_ value: String) throws {
@@ -148,19 +239,84 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNil(store.available())
     }
 
-    func testMissingHiddenContainerFlagRejectsSnapshotAndCachedData() throws {
+    func testMissingVisibilityColumnsRejectSnapshotAndCachedData() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 10)
         try fixture.note(101, folder: 15)
         let store = NotesDatabase(source: fixture.url)
         XCTAssertEqual(try store.snapshot().notes.map(\.id), [id(100)])
 
-        try fixture.sql("ALTER TABLE ZICCLOUDSYNCINGOBJECT DROP COLUMN ZISHIDDENNOTECONTAINER")
+        try fixture.sql("""
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT DROP COLUMN ZISHIDDENNOTECONTAINER;
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT DROP COLUMN ZFOLDERTYPE;
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZSMARTFOLDERQUERYJSON TEXT;
+            """)
         XCTAssertThrowsError(try store.snapshot()) { error in
-            XCTAssertTrue(String(describing: error).contains("ZISHIDDENNOTECONTAINER"))
+            XCTAssertTrue(String(describing: error).contains("ZFOLDERTYPE"))
         }
         XCTAssertNil(store.available(), "Unknown visibility must not return folders, notes or cached data")
         XCTAssertNil(NotesDatabase(source: fixture.url).available(), "A fresh reader must also refuse the schema")
+    }
+
+    func testMacOS27SnapshotAllowsOnlyOrdinaryFoldersAndPreservesNoteGuard() throws {
+        let fixture = try Fixture(macOS27: true)
+        try fixture.sql("""
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZSMARTFOLDERQUERYJSON='{}' WHERE Z_PK=15;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDERTYPE=0 WHERE Z_PK=20;
+            INSERT INTO ZICCLOUDSYNCINGOBJECT (Z_PK,Z_ENT,ZTITLE2,ZOWNER,ZPARENT,ZFOLDERTYPE,ZIDENTIFIER)
+                VALUES (21,42,'Unknown type',1,NULL,2,NULL),
+                       (22,42,'Missing type',1,NULL,NULL,NULL),
+                       (23,42,'Negative type',1,NULL,-1,NULL),
+                       (24,42,'Trash identifier',1,NULL,0,'TrashFolder-fixture'),
+                       (25,42,'Smart child',1,15,0,NULL),
+                       (26,42,'Unknown child',1,21,0,NULL),
+                       (27,42,'Deleted child',1,20,0,NULL);
+            """)
+        for folder in 10...27 { try fixture.note(100 + folder, folder: folder) }
+        try fixture.note(200, folder: 10, deleted: true)
+        try fixture.note(201, folder: 10, locked: true)
+        var logs: [String] = []
+        let snapshot = try XCTUnwrap(NotesDatabase(source: fixture.url, log: { logs.append($0) }).available())
+        XCTAssertTrue(logs.isEmpty, "The macOS 27 layout must use the database without fallback")
+        XCTAssertEqual(Set(snapshot.folders.map(\.id)), Set([10,11,12,13,19].map { "x-coredata://\(uuid)/ICFolder/p\($0)" }))
+        XCTAssertEqual(Set(snapshot.notes.map(\.id)), Set([110,111,112,113,119,201].map(id)))
+        XCTAssertEqual(snapshot.notes.first { $0.id == id(110) }?.text, "A note\nHello 🌿")
+        XCTAssertNil(snapshot.notes.first { $0.id == id(201) }?.text)
+        XCTAssertEqual(snapshot.notes.first { $0.id == id(201) }?.snippet, "")
+        let descendant = try XCTUnwrap(snapshot.notes.first { $0.id == id(111) })
+        let filtered = NoteGuard.filter(tool: "notes_read", args: [:], value: descendant.body(text: "private"),
+            blockedFolders: ["Ideas"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+        XCTAssertEqual(filtered.bool("denied"), true)
+    }
+
+    func testMacOS27ConflictingFolderVariantsFailClosed() throws {
+        let fixture = try Fixture(macOS27: true)
+        try fixture.sql("""
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZFOLDERTYPE1 INTEGER;
+            ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZSMARTFOLDERQUERYJSON1 TEXT;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZFOLDERTYPE1=2 WHERE Z_PK=10;
+            UPDATE ZICCLOUDSYNCINGOBJECT SET ZSMARTFOLDERQUERYJSON1='{}' WHERE Z_PK=12;
+            """)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        XCTAssertFalse(snapshot.folders.contains { [10,11,12,19].map { "x-coredata://\(uuid)/ICFolder/p\($0)" }.contains($0.id) })
+        XCTAssertTrue(snapshot.folders.contains { $0.id == "x-coredata://\(uuid)/ICFolder/p13" })
+    }
+
+    func testMissingSmartFolderColumnRefusesSnapshotWithoutLeakingContent() throws {
+        let fixture = try Fixture(macOS27: true)
+        try fixture.note(100, folder: 10, text: "SECRET BODY", title: "SECRET TITLE")
+        var logs: [String] = []
+        let store = NotesDatabase(source: fixture.url, log: { logs.append($0) })
+        XCTAssertNotNil(store.available())
+        try fixture.sql("ALTER TABLE ZICCLOUDSYNCINGOBJECT DROP COLUMN ZSMARTFOLDERQUERYJSON")
+        XCTAssertNil(store.available())
+        XCTAssertNil(store.available())
+        XCTAssertEqual(logs.count, 1)
+        let log = try XCTUnwrap(logs.first)
+        XCTAssertTrue(log.contains("ZSMARTFOLDERQUERYJSON"))
+        XCTAssertFalse(log.contains("SECRET"))
+        XCTAssertFalse(log.contains("Ideas"))
+        XCTAssertFalse(log.contains(fixture.directory.path))
     }
 
     func testDecoderRejectsCorruptTruncatedEncryptedAndEmbeddedBodies() throws {
