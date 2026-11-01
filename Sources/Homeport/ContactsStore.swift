@@ -14,7 +14,7 @@ final class ContactsStore {
         // `queue: nil`: the daemon's main thread runs no run loop,
         // so a main-queue delivery would never arrive.
         NotificationCenter.default.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: nil) {
-            [weak self] _ in self?.invalidateContacts()
+            [weak self] _ in self?.externalChange()
         }
     }
 
@@ -23,6 +23,11 @@ final class ContactsStore {
     private let cacheLock = NSLock()
     private var cachedContacts: [CNContact]?
     private var cachedAt = Date.distantPast
+    /// Contacts reports this server's own writes back as a change. Those were
+    /// already patched into the cache, so a notification inside this window is
+    /// taken as the echo rather than a reason to re-enumerate everything.
+    private var ownWriteUntil = Date.distantPast
+    static let ownWriteEcho: TimeInterval = 2
     /// The backstop for a change notification that never arrives: a stale read
     /// costs at most a minute, and never follows a write made here.
     static let cacheTTL: TimeInterval = 60
@@ -54,10 +59,38 @@ final class ContactsStore {
         return all
     }
 
-    /// After a write here, or a change reported by Contacts.
+    /// Drop the cache: a change we cannot describe (a merge, or one Contacts
+    /// reported from elsewhere).
     func invalidateContacts() {
         cacheLock.lock(); defer { cacheLock.unlock() }
         cachedContacts = nil
+    }
+
+    private func externalChange() {
+        cacheLock.lock()
+        let echo = Date() < ownWriteUntil
+        cacheLock.unlock()
+        if !echo { invalidateContacts() }
+    }
+
+    /// Patch one of this server's own writes into the cache instead of
+    /// re-enumerating the whole address book for it. A concurrent change from
+    /// another device inside the echo window is picked up by the TTL.
+    func recordLocalWrite(updated: CNContact? = nil, deletedId: String? = nil) {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        ownWriteUntil = Date().addingTimeInterval(Self.ownWriteEcho)
+        guard var all = cachedContacts else { return }
+        if let deletedId { all.removeAll { $0.identifier == deletedId } }
+        if let updated {
+            let fresh = updated.copy() as? CNContact ?? updated
+            if let index = all.firstIndex(where: { $0.identifier == fresh.identifier }) {
+                all[index] = fresh
+            } else {
+                all.append(fresh)
+                all.sort { $0.givenName.localizedCaseInsensitiveCompare($1.givenName) == .orderedAscending }
+            }
+        }
+        cachedContacts = all
     }
 
     /// Keys we fetch/read. Deliberately excludes `CNContactNoteKey`, which

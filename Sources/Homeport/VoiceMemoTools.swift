@@ -1,7 +1,7 @@
 import Foundation
 
 enum VoiceMemoTools {
-    static let all: [Tool] = [listTool, transcriptTool]
+    static let all: [Tool] = [listTool, transcriptTool, exportTool]
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -59,6 +59,43 @@ enum VoiceMemoTools {
             }
 
             return ["count": rows.count, "recordings": rows]
+        }
+    )
+
+    // MARK: voicememos_export
+
+    private static let exportTool = Tool(
+        name: "voicememos_export",
+        description: """
+        Copy one recording's audio file to a folder on the Mac, inside the configured file roots \
+        (`filesRoots` in policy.json), so another tool or person can use it. The library itself is \
+        never changed. Returns the written path and size. `filename` defaults to the recording's own.
+        """,
+        inputSchema: Schema.object([
+            "id": Schema.string("Recording id or filename from voicememos_list"),
+            "destination": Schema.string("Folder to write into (absolute or ~-relative; must be inside a file root)"),
+            "filename": Schema.string("Name for the copy (default: the recording's file name)"),
+            "overwrite": Schema.boolean("Replace an existing file of that name (default false)")
+        ], required: ["id", "destination"]),
+        handler: { args in
+            let memo = try VoiceMemoStore.find(id: try requireString(args, "id", "recording id or filename"))
+            let folder = try FilesPolicy.resolve(try requireString(args, "destination", "destination folder"))
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+                throw ToolError("`destination` must be an existing folder.")
+            }
+            let name = (args.string("filename")?.isEmpty == false ? args.string("filename")! : memo.filename)
+            guard !name.contains("/"), !name.hasPrefix(".") else { throw ToolError("`filename` must be a plain file name.") }
+            let target = folder.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: target.path) {
+                guard args.bool("overwrite") == true else {
+                    throw ToolError("\(target.path) already exists.", hint: "Pass overwrite: true or another filename.")
+                }
+                try FileManager.default.removeItem(at: target)
+            }
+            try FileManager.default.copyItem(at: memo.url, to: target)
+            let bytes = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? Int) ?? 0
+            return ["exported": ["id": memo.uniqueId, "from": memo.filename, "path": target.path, "bytes": bytes]]
         }
     )
 

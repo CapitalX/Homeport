@@ -73,13 +73,37 @@ final class AuthScopeTests: XCTestCase {
     /// Every action a handler accepts has an explicit entry, so none falls
     /// through to the fail-closed default by accident.
     func testActionTablesCoverEveryAdvertisedAction() throws {
-        let tools = CalendarTools.all + ReminderTools.all + NotesTools.all
+        let tools = CalendarTools.all + ReminderTools.all + NotesTools.all + ContactTools.all
         for (name, actions) in Auth.actionScopes {
             let tool = try XCTUnwrap(tools.first { $0.name == name }, name)
             let action = tool.inputSchema.object("properties")?.object("action")
             let advertised = Set(action?["enum"] as? [String] ?? [])
             XCTAssertFalse(advertised.isEmpty, name)
             XCTAssertEqual(advertised, Set(actions.keys), name)
+        }
+    }
+
+    func testNotesFoldersAndContactGroupsAreScopedByAction() {
+        XCTAssertTrue(allowed(call("notes_folders"), ["read"]))
+        XCTAssertFalse(allowed(call("notes_folders", ["action": "create", "name": "x"]), ["read"]))
+        XCTAssertTrue(allowed(call("notes_folders", ["action": "rename"]), ["write"]))
+        XCTAssertTrue(allowed(call("contacts_groups"), ["read"]))
+        XCTAssertTrue(allowed(call("contacts_groups", ["action": "list", "members": true]), ["read"]))
+        XCTAssertFalse(allowed(call("contacts_groups", ["action": "addMember"]), ["read"]))
+        XCTAssertTrue(allowed(call("contacts_groups", ["action": "addMember"]), ["write"]))
+        XCTAssertFalse(allowed(call("contacts_groups", ["action": "delete", "confirmDelete": true]), ["read", "write"]))
+        XCTAssertTrue(allowed(call("contacts_groups", ["action": "delete"]), ["destroy"]))
+    }
+
+    func testNewReadFamiliesAreReachableReadOnly() {
+        for tool in ["calendar_freebusy", "contacts_me", "contacts_vcard", "notes_attachments", "messages_chats",
+                     "maps_search", "maps_geocode", "maps_directions",
+                     "files_list", "files_search", "files_recent", "files_read"] {
+            XCTAssertTrue(allowed(call(tool), ["read"]), tool)
+        }
+        for tool in ["notes_update", "voicememos_export"] {
+            XCTAssertFalse(allowed(call(tool), ["read"]), tool)
+            XCTAssertTrue(allowed(call(tool), ["write"]), tool)
         }
     }
 

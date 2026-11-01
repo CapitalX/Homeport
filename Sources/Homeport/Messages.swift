@@ -161,22 +161,55 @@ enum MessagesStore {
         return Date(timeIntervalSince1970: seconds + appleEpoch)
     }
 
-    /// Query recent messages, optionally filtered to one counterparty, plus the
-    /// total number of rows matching the same filters ignoring `limit`. The
-    /// total is reported so a caller can tell "these are all of them" from
-    /// "these are the first N" -- silently returning a capped page is how a
-    /// model concludes nobody mentioned something when the evidence was simply
-    /// cut off.
-    ///
-    /// - Parameters:
-    ///   - handle: phone number or email to filter on (substring match).
-    ///   - sinceDays: only messages newer than this many days.
-    ///   - limit: max rows, newest first (1...500).
-    static func query(handle: String?, sinceDays: Int?, limit: Int) throws -> (messages: [ChatMessage], total: Int) {
+    /// What a read asks for. Every field is optional; `limit` is clamped to 1...500.
+    struct Filter {
+        var handle: String?
+        var sinceDays: Int?
+        var since: Date?
+        var search: String?
+        var chat: String?
+        var limit = 50
+    }
+
+    /// One attachment row, path as Messages stores it (under ~/Library/Messages).
+    struct Attachment {
+        let path: String?
+        let name: String?
+        let mimeType: String?
+        let bytes: Int
+    }
+
+    /// One conversation, for `messages_chats`.
+    struct Chat {
+        let rowId: Int
+        let identifier: String
+        let displayName: String?
+        let service: String?
+        let participants: [String]
+        let lastDate: Date?
+        let lastText: String
+        let lastFromMe: Bool
+        let lastHandle: String?
+        let lastHasAttachments: Bool
+        let unread: Int
+        let messageCount: Int
+    }
+
+    /// Query recent messages plus the total number of rows matching the same
+    /// filters ignoring `limit`. The total is reported so a caller can tell
+    /// "these are all of them" from "these are the first N" -- silently
+    /// returning a capped page is how a model concludes nobody mentioned
+    /// something when the evidence was simply cut off.
+    static func query(_ filter: Filter, attachments: Bool = false)
+        throws -> (messages: [ChatMessage], total: Int, attachments: [Int: [Attachment]]) {
         try withDatabase { db in
-            let messages = try query(db, handle: handle, sinceDays: sinceDays, limit: limit)
-            let total = (try? count(db, handle: handle, sinceDays: sinceDays)) ?? messages.count
-            return (messages, total)
+            let messages = try query(db, filter)
+            let total = (try? count(db, filter)) ?? messages.count
+            var files: [Int: [Attachment]] = [:]
+            if attachments {
+                for m in messages where m.hasAttachments { files[m.rowId] = self.attachments(db, messageId: m.rowId) }
+            }
+            return (messages, total, files)
         }
     }
 
@@ -187,32 +220,57 @@ enum MessagesStore {
         LEFT JOIN chat c ON c.ROWID = cmj.chat_id
         """
 
-    private static func whereClause(handle: String?, sinceDays: Int?) -> String {
-        var conditions: [String] = ["m.item_type = 0"]  // plain messages, not joins/renames
-        if handle != nil { conditions.append("(h.id LIKE ?1)") }
-        if let sinceDays {
-            let cutoff = Int64((Date().timeIntervalSince1970 - Double(sinceDays) * 86_400 - appleEpoch) * 1_000_000_000)
-            conditions.append("m.date >= \(cutoff)")
-        }
-        return "WHERE " + conditions.joined(separator: " AND ")
+    /// Core Data nanoseconds since 2001 for a wall-clock instant.
+    static func rawDate(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 - appleEpoch) * 1_000_000_000)
     }
 
-    private static func prepare(_ db: OpaquePointer, _ sql: String, handle: String?) throws -> OpaquePointer {
+    /// The WHERE clause and the text values to bind, in order.
+    static func whereClause(_ f: Filter) -> (sql: String, binds: [String]) {
+        var conditions: [String] = ["m.item_type = 0"]  // plain messages, not joins/renames
+        var binds: [String] = []
+        if let handle = f.handle, !handle.isEmpty {
+            binds.append("%\(handle)%")
+            conditions.append("(h.id LIKE ?\(binds.count))")
+        }
+        var cutoff: Date?
+        if let sinceDays = f.sinceDays { cutoff = Date().addingTimeInterval(-Double(sinceDays) * 86_400) }
+        if let since = f.since, cutoff.map({ since > $0 }) ?? true { cutoff = since }
+        if let cutoff { conditions.append("m.date >= \(rawDate(cutoff))") }
+        if let search = f.search, !search.isEmpty {
+            // `text` only: rows whose body lives solely in attributedBody are
+            // not searchable by SQL, which the tool description says.
+            binds.append("%\(search)%")
+            conditions.append("(m.text LIKE ?\(binds.count))")
+        }
+        if let chat = f.chat, !chat.isEmpty {
+            // Digits only: Int("+15550000002") parses, and that is a handle.
+            if chat.allSatisfy(\.isNumber), let row = Int(chat) {
+                conditions.append("c.ROWID = \(row)")
+            } else {
+                binds.append(chat)
+                conditions.append("c.chat_identifier = ?\(binds.count)")
+            }
+        }
+        return ("WHERE " + conditions.joined(separator: " AND "), binds)
+    }
+
+    private static func prepare(_ db: OpaquePointer, _ sql: String, binds: [String]) throws -> OpaquePointer {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw ToolError("Could not query chat.db: \(String(cString: sqlite3_errmsg(db)))")
         }
-        if let handle {
-            sqlite3_bind_text(stmt, 1, "%\(handle)%", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        for (index, value) in binds.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 1), value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         }
         return stmt
     }
 
     /// Same rows as `query` would return without a limit, counted in SQLite
     /// instead of decoded one by one.
-    static func count(_ db: OpaquePointer, handle: String?, sinceDays: Int?) throws -> Int {
-        let stmt = try prepare(db, "SELECT COUNT(*) \(joins) \(whereClause(handle: handle, sinceDays: sinceDays))",
-                               handle: handle)
+    static func count(_ db: OpaquePointer, _ filter: Filter) throws -> Int {
+        let (clause, binds) = whereClause(filter)
+        let stmt = try prepare(db, "SELECT COUNT(*) \(joins) \(clause)", binds: binds)
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else {
             throw ToolError("Could not count messages: \(String(cString: sqlite3_errmsg(db)))")
@@ -220,18 +278,19 @@ enum MessagesStore {
         return Int(sqlite3_column_int64(stmt, 0))
     }
 
-    static func query(_ db: OpaquePointer, handle: String?, sinceDays: Int?, limit: Int) throws -> [ChatMessage] {
+    static func query(_ db: OpaquePointer, _ filter: Filter) throws -> [ChatMessage] {
+        let (clause, binds) = whereClause(filter)
         let sql = """
         SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.is_from_me,
                h.id, c.display_name, c.chat_identifier, m.service,
                m.associated_message_type, m.associated_message_guid,
                m.associated_message_emoji, m.cache_has_attachments, c.ROWID
         \(joins)
-        \(whereClause(handle: handle, sinceDays: sinceDays))
+        \(clause)
         ORDER BY m.date DESC
-        LIMIT \(max(1, min(limit, 500)))
+        LIMIT \(max(1, min(filter.limit, 500)))
         """
-        let stmt = try prepare(db, sql, handle: handle)
+        let stmt = try prepare(db, sql, binds: binds)
         defer { sqlite3_finalize(stmt) }
 
         // A group chat surfaces only as an opaque identifier like
@@ -243,16 +302,7 @@ enum MessagesStore {
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rowId = Int(sqlite3_column_int64(stmt, 0))
             let guid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-
-            // `text` is NULL on a meaningful minority of modern rows (a few percent
-            // in practice) where the body lives only in the archived attributedBody.
-            // Treating NULL as "empty message" would silently drop them.
-            var body = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
-            if body.isEmpty, let blob = sqlite3_column_blob(stmt, 3) {
-                let n = Int(sqlite3_column_bytes(stmt, 3))
-                let data = Data(bytes: blob, count: n)
-                body = decodeAttributedBody(data) ?? ""
-            }
+            let body = bodyText(stmt, textColumn: 2, blobColumn: 3)
 
             let raw = sqlite3_column_int64(stmt, 4)
             let fromMe = sqlite3_column_int(stmt, 5) == 1
@@ -280,8 +330,116 @@ enum MessagesStore {
         return out
     }
 
-    /// chat ROWID -> the handles taking part in it.
-    private static func chatParticipants(_ db: OpaquePointer) -> [Int: [String]] {
+    /// `text` is NULL on a meaningful minority of modern rows (a few percent
+    /// in practice) where the body lives only in the archived attributedBody.
+    /// Treating NULL as "empty message" would silently drop them.
+    private static func bodyText(_ stmt: OpaquePointer, textColumn: Int32, blobColumn: Int32) -> String {
+        let body = sqlite3_column_text(stmt, textColumn).map { String(cString: $0) } ?? ""
+        guard body.isEmpty, let blob = sqlite3_column_blob(stmt, blobColumn) else { return body }
+        let n = Int(sqlite3_column_bytes(stmt, blobColumn))
+        return decodeAttributedBody(Data(bytes: blob, count: n)) ?? ""
+    }
+
+    /// The files attached to one message.
+    static func attachments(_ db: OpaquePointer, messageId: Int) -> [Attachment] {
+        let sql = """
+        SELECT a.filename, a.transfer_name, a.mime_type, a.total_bytes
+        FROM message_attachment_join maj
+        JOIN attachment a ON a.ROWID = maj.attachment_id
+        WHERE maj.message_id = \(messageId)
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [Attachment] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(Attachment(path: sqlite3_column_text(stmt, 0).map { String(cString: $0) },
+                                  name: sqlite3_column_text(stmt, 1).map { String(cString: $0) },
+                                  mimeType: sqlite3_column_text(stmt, 2).map { String(cString: $0) },
+                                  bytes: Int(sqlite3_column_int64(stmt, 3))))
+        }
+        return out
+    }
+
+    /// Conversations, most recently active first, with their last message.
+    static func chats(limit: Int, since: Date?) throws -> [Chat] {
+        try withDatabase { db in
+            var conditions = ["1 = 1"]
+            if let since { conditions.append("last_date >= \(rawDate(since))") }
+            let sql = """
+            SELECT c.ROWID, c.chat_identifier, c.display_name, c.service_name,
+                   (SELECT MAX(m.date) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                     WHERE j.chat_id = c.ROWID AND m.item_type = 0) AS last_date,
+                   (SELECT COUNT(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                     WHERE j.chat_id = c.ROWID AND m.item_type = 0 AND m.is_from_me = 0 AND m.is_read = 0) AS unread,
+                   (SELECT COUNT(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                     WHERE j.chat_id = c.ROWID AND m.item_type = 0) AS total
+            FROM chat c
+            WHERE last_date IS NOT NULL AND \(conditions.joined(separator: " AND "))
+            ORDER BY last_date DESC
+            LIMIT \(max(1, min(limit, 500)))
+            """
+            let stmt = try prepare(db, sql, binds: [])
+            defer { sqlite3_finalize(stmt) }
+            let participantsByChat = chatParticipants(db)
+            var out: [Chat] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let rowId = Int(sqlite3_column_int64(stmt, 0))
+                let identifier = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                let display = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                let service = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
+                let lastRaw = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 4)
+                let unread = Int(sqlite3_column_int64(stmt, 5))
+                let total = Int(sqlite3_column_int64(stmt, 6))
+                let last = lastMessage(db, chatRow: rowId)
+                out.append(Chat(rowId: rowId, identifier: identifier,
+                                displayName: (display?.isEmpty == false) ? display : nil,
+                                service: service, participants: participantsByChat[rowId] ?? [],
+                                lastDate: lastRaw.map(date(fromRaw:)),
+                                lastText: last?.text ?? "", lastFromMe: last?.fromMe ?? false,
+                                lastHandle: last?.handle, lastHasAttachments: last?.attachments ?? false,
+                                unread: unread, messageCount: total))
+            }
+            return out
+        }
+    }
+
+    private static func lastMessage(_ db: OpaquePointer, chatRow: Int)
+        -> (text: String, fromMe: Bool, handle: String?, attachments: Bool)? {
+        let sql = """
+        SELECT m.text, m.attributedBody, m.is_from_me, h.id, m.cache_has_attachments
+        FROM chat_message_join j
+        JOIN message m ON m.ROWID = j.message_id
+        LEFT JOIN handle h ON h.ROWID = m.handle_id
+        WHERE j.chat_id = \(chatRow) AND m.item_type = 0
+        ORDER BY m.date DESC LIMIT 1
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let stmt = statement else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return (bodyText(stmt, textColumn: 0, blobColumn: 1),
+                sqlite3_column_int(stmt, 2) == 1,
+                sqlite3_column_text(stmt, 3).map { String(cString: $0) },
+                sqlite3_column_int(stmt, 4) == 1)
+    }
+
+    private static let participantsLock = NSLock()
+    private static var participantsCache: (stamp: Date, map: [Int: [String]])?
+
+    /// chat ROWID -> the handles taking part in it. The whole join table is
+    /// small but read on every query; it only changes when a chat is created
+    /// or a member joins, both of which also touch the database file, so the
+    /// map is reused until chat.db's modification time moves.
+    static func chatParticipants(_ db: OpaquePointer) -> [Int: [String]] {
+        let stamp = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.modificationDate] as? Date) ?? Date()
+        participantsLock.lock()
+        if let cached = participantsCache, cached.stamp == stamp {
+            participantsLock.unlock()
+            return cached.map
+        }
+        participantsLock.unlock()
+
         let sql = """
         SELECT chj.chat_id, h.id
         FROM chat_handle_join chj
@@ -297,6 +455,9 @@ enum MessagesStore {
             guard let h = sqlite3_column_text(stmt, 1) else { continue }
             out[chatId, default: []].append(String(cString: h))
         }
+        participantsLock.lock()
+        participantsCache = (stamp, out)
+        participantsLock.unlock()
         return out
     }
 

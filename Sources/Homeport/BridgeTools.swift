@@ -103,32 +103,45 @@ enum BridgeTools {
         with `tool` and `arguments` queues the call and returns a `jobId` at once; the call then \
         runs on its domain lane with the same checks and audit record. Background work has a \
         20-minute deadline including queue time, shared with any batch children; start/status \
-        requests keep their normal transport deadlines. Poll with `action: status`; read the \
-        outcome with `action: result` (the \
-        tool's result or error text, exactly as a direct call would have returned it); see your \
-        jobs with `action: list`; drop one that has not started with `action: cancel` (a running \
-        job cannot be interrupted). Jobs belong to the caller that started them, live in memory \
-        only (a bridge restart loses them), and finished ones are kept for an hour. Over the \
-        tailnet, starting a job needs the scope of the tool it runs.
+        requests keep their normal transport deadlines. Poll with `action: status`, which reports \
+        `progress` {done, total} for bulk tools and batches; pass `waitSeconds` (up to \
+        \(JobStore.maxWaitSeconds)) to have status or result wait for completion instead of polling. \
+        Read the outcome with `action: result` (the tool's result or error text, exactly as a direct \
+        call would have returned it); see your jobs with `action: list`; stop one with `action: cancel`: \
+        a queued job never runs, and a running bulk tool or batch stops at its next item (an Apple \
+        Event already in flight finishes). A direct read that outlives its deadline is promoted to a \
+        job automatically; the timeout reply names the jobId. Jobs belong to the caller that started \
+        them and finished ones are kept for an hour, on disk when the bridge runs as a service, so a \
+        restart does not lose a result. Over the tailnet, starting a job needs the scope of the tool it runs.
         """,
         inputSchema: Schema.object([
             "action": Schema.string("What to do", enumValues: ["start", "status", "result", "list", "cancel"]),
             "tool": Schema.string("start: the tool to run (any tool except bridge_job)"),
             "arguments": Schema.freeObject("start: that tool's arguments, exactly as for a direct call"),
-            "jobId": Schema.string("status, result, cancel: the id that start returned")
+            "jobId": Schema.string("status, result, cancel: the id that start returned"),
+            "waitSeconds": Schema.integer("status, result: wait up to this many seconds for the job to finish before answering (max \(JobStore.maxWaitSeconds))")
         ], required: ["action"]),
         handler: { _ in throw ToolError("bridge_job is run by the server itself.") }
     )
 }
 
-/// The jobs `bridge_job` has started: in memory, bounded, per owner.
+/// The jobs `bridge_job` has started: bounded, per owner.
 ///
-/// In memory for the same reason `Idempotency` is: a durable record of a write
-/// that may or may not have landed before a crash is its own lie. A job that
-/// matters is one whose result the caller reads back; a restart loses the job
-/// and the caller's next `status` says so.
+/// Queued and running jobs live in memory: a durable record of a write that may
+/// or may not have landed before a crash is its own lie. FINISHED jobs are also
+/// written to disk when a directory is given (the HTTP service), because the
+/// watchdog restarts the process on purpose and a 15-minute batch's answer
+/// should survive that. Their text was filtered by `NoteGuard` when produced.
 final class JobStore {
-    static let shared = JobStore()
+    static let shared = JobStore(directory: JobStore.defaultDirectory)
+
+    /// Only the long-lived service persists; a stdio server lives exactly as
+    /// long as one client's session, and tests run with no transport set.
+    static var defaultDirectory: URL? {
+        guard DiagnosticTools.transportName(ProcessInfo.processInfo.environment) != "stdio" else { return nil }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/homeport/jobs", isDirectory: true)
+    }
 
     enum State: String {
         case queued, running, done, failed, cancelled
@@ -145,6 +158,11 @@ final class JobStore {
         var finished: Date?
         var text: String?
         var isError = false
+        var progressDone: Int?
+        var progressTotal: Int?
+        var cancelRequested = false
+        /// Set when a direct call outlived its deadline and became this job.
+        var promoted = false
 
         func json(withResult: Bool, now: Date = Date()) -> JSONObject {
             var out: JSONObject = [
@@ -158,11 +176,41 @@ final class JobStore {
             } else if let started {
                 out["runningSeconds"] = Int(now.timeIntervalSince(started))
             }
+            if let progressDone {
+                var p: JSONObject = ["done": progressDone]
+                if let progressTotal { p["total"] = progressTotal }
+                out["progress"] = p
+            }
+            if cancelRequested, !state.isFinished { out["cancelRequested"] = true }
+            if promoted { out["promoted"] = true }
             if withResult, let text {
                 out["isError"] = isError
                 out["result"] = text
             }
             return out
+        }
+
+        fileprivate var record: JSONObject {
+            var out = json(withResult: true)
+            out["owner"] = owner
+            return out
+        }
+
+        fileprivate init?(record r: JSONObject) {
+            guard let id = r.string("jobId"), let tool = r.string("tool"), let owner = r.string("owner"),
+                  let state = r.string("state").flatMap(State.init(rawValue:)), state.isFinished,
+                  let created = r.string("createdAt").flatMap(JobStore.stamp.date(from:)) else { return nil }
+            self.id = id; self.tool = tool; self.owner = owner; self.created = created
+            self.state = state
+            started = r.string("startedAt").flatMap(JobStore.stamp.date(from:))
+            finished = r.string("finishedAt").flatMap(JobStore.stamp.date(from:))
+            text = r.string("result")
+            isError = r.bool("isError") ?? false
+            promoted = r.bool("promoted") ?? false
+        }
+
+        init(id: String, tool: String, owner: String, created: Date) {
+            self.id = id; self.tool = tool; self.owner = owner; self.created = created
         }
     }
 
@@ -173,14 +221,22 @@ final class JobStore {
     /// Queued or running, per owner: a client stuck in a start loop cannot
     /// fill the queue for everyone else.
     static let maxPendingPerOwner = 20
+    /// The longest a status/result call may wait, inside the read budget.
+    static let maxWaitSeconds = 12
 
     static let stamp = ISO8601DateFormatter()
 
     private let lock = NSLock()
     private var jobs: [String: Job] = [:]
+    private let directory: URL?
+    private var warnedWrite = false
 
-    func create(tool: String, owner: String) throws -> (job: Job, queuedAhead: Int) {
-        lock.lock(); defer { lock.unlock() }
+    init(directory: URL? = nil) {
+        self.directory = directory
+        load()
+    }
+
+    private func newJob(tool: String, owner: String) throws -> Job {
         prune()
         let pending = jobs.values.filter { !$0.state.isFinished }
         guard pending.filter({ $0.owner == owner }).count < Self.maxPendingPerOwner else {
@@ -190,9 +246,25 @@ final class JobStore {
         guard jobs.count < Self.maxJobs else {
             throw ToolError("The job table is full (\(Self.maxJobs)). Finished jobs expire after an hour.")
         }
-        let job = Job(id: String(UUID().uuidString.prefix(12)).lowercased(), tool: tool, owner: owner, created: Date())
+        return Job(id: String(UUID().uuidString.prefix(12)).lowercased(), tool: tool, owner: owner, created: Date())
+    }
+
+    func create(tool: String, owner: String) throws -> (job: Job, queuedAhead: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let job = try newJob(tool: tool, owner: owner)
         jobs[job.id] = job
-        return (job, pending.filter { $0.state == .queued }.count)
+        return (job, jobs.values.filter { $0.state == .queued && $0.id != job.id }.count)
+    }
+
+    /// A direct call that outlived its deadline keeps running as this job.
+    func adopt(tool: String, owner: String) throws -> Job {
+        lock.lock(); defer { lock.unlock() }
+        var job = try newJob(tool: tool, owner: owner)
+        job.state = .running
+        job.started = Date()
+        job.promoted = true
+        jobs[job.id] = job
+        return job
     }
 
     /// Called by the queue when the job's turn comes. False when it was
@@ -206,14 +278,29 @@ final class JobStore {
         return true
     }
 
+    func progress(_ id: String, done: Int, total: Int?) {
+        lock.lock(); defer { lock.unlock() }
+        guard var job = jobs[id], job.state == .running else { return }
+        job.progressDone = done
+        job.progressTotal = total
+        jobs[id] = job
+    }
+
     func finish(_ id: String, text: String, isError: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard var job = jobs[id], !job.state.isFinished else { return }
-        job.state = isError ? .failed : .done
+        // A cancel that was honoured mid-way reports as cancelled; one the work
+        // outran reports the real outcome, which is what the caller needs.
+        if job.cancelRequested, isError, text.contains("CANCELLED:") {
+            job.state = .cancelled
+        } else {
+            job.state = isError ? .failed : .done
+        }
         job.finished = Date()
         job.text = text
         job.isError = isError
         jobs[id] = job
+        persist(job)
     }
 
     /// A job is visible only to its owner: another node asking for the id gets
@@ -221,12 +308,23 @@ final class JobStore {
     func get(_ id: String, owner: String) throws -> Job {
         lock.lock(); defer { lock.unlock() }
         guard let job = jobs[id], job.owner == owner else {
-            throw ToolError("No job \(id). Jobs are per caller, kept in memory, and expire an hour after "
-                            + "finishing; a bridge restart loses them.")
+            throw ToolError("No job \(id). Jobs are per caller and expire an hour after finishing.")
         }
         return job
     }
 
+    /// Wait for a job to finish, up to `seconds`, then return it either way.
+    func wait(_ id: String, owner: String, seconds: Int) throws -> Job {
+        let until = Date().addingTimeInterval(TimeInterval(min(max(0, seconds), Self.maxWaitSeconds)))
+        while true {
+            let job = try get(id, owner: owner)
+            if job.state.isFinished || Date() >= until { return job }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
+    /// Queued: never runs. Running: the work stops at its next checkpoint
+    /// (`CallDeadline.check`); the job reports `cancelRequested` until then.
     func cancel(_ id: String, owner: String) throws -> Job {
         lock.lock(); defer { lock.unlock() }
         guard var job = jobs[id], job.owner == owner else { throw ToolError("No job \(id).") }
@@ -235,12 +333,20 @@ final class JobStore {
             job.state = .cancelled
             job.finished = Date()
             jobs[id] = job
+            persist(job)
             return job
         case .running:
-            throw ToolError("Job \(id) is already running and cannot be interrupted; it will finish on its own.")
+            job.cancelRequested = true
+            jobs[id] = job
+            return job
         default:
             throw ToolError("Job \(id) already finished (\(job.state.rawValue)).")
         }
+    }
+
+    func isCancelRequested(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return jobs[id]?.cancelRequested == true
     }
 
     func list(owner: String) -> [Job] {
@@ -260,6 +366,41 @@ final class JobStore {
         let cutoff = Date().addingTimeInterval(-Self.retention)
         for (id, job) in jobs where job.state.isFinished && (job.finished ?? job.created) < cutoff {
             jobs.removeValue(forKey: id)
+            if let directory { try? FileManager.default.removeItem(at: directory.appendingPathComponent(id + ".json")) }
         }
+    }
+
+    // MARK: - Finished jobs on disk
+
+    private func persist(_ job: Job) {
+        guard let directory else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let data = try JSONSerialization.data(withJSONObject: job.record, options: [.sortedKeys])
+            try data.write(to: directory.appendingPathComponent(job.id + ".json"), options: .atomic)
+        } catch {
+            if !warnedWrite {
+                warnedWrite = true
+                Log.warn("jobs: could not persist a finished job; results live in memory only")
+            }
+        }
+    }
+
+    private func load() {
+        guard let directory,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let cutoff = Date().addingTimeInterval(-Self.retention)
+        for name in names where name.hasSuffix(".json") {
+            let url = directory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: url),
+                  let record = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject,
+                  let job = Job(record: record), (job.finished ?? job.created) >= cutoff else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            jobs[job.id] = job
+        }
+        if !jobs.isEmpty { Log.info("jobs: restored \(jobs.count) finished job(s)") }
     }
 }

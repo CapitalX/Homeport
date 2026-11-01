@@ -1,9 +1,15 @@
 import EventKit
 import Foundation
 
-/// Owns the single shared EKEventStore and centralizes permission handling.
+/// Owns an EKEventStore and centralizes permission handling.
+///
+/// Two instances: `shared` for Calendar and `reminders` for Reminders, one per
+/// lane, so a long reminders write never sits in front of a calendar read and
+/// no framework object crosses between the two serial queues. Grants are per
+/// process, so both see the same authorization.
 final class EventKitStore {
     static let shared = EventKitStore()
+    static let reminders = EventKitStore()
     let store = EKEventStore()
 
     private init() {}
@@ -149,11 +155,14 @@ final class EventKitStore {
     }
 
     /// The fetch to use for a status filter: EventKit returns only that half
-    /// of the library instead of every completed reminder ever made.
-    func reminderPredicate(in calendars: [EKCalendar]?, status: String) -> NSPredicate {
+    /// of the library instead of every completed reminder ever made, and for
+    /// incomplete reminders only the due window asked for. Callers keep their
+    /// own filter on top: a reminder with no due date is outside any window.
+    func reminderPredicate(in calendars: [EKCalendar]?, status: String,
+                           dueAfter: Date? = nil, dueBefore: Date? = nil) -> NSPredicate {
         switch status {
         case "incomplete":
-            return store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil,
+            return store.predicateForIncompleteReminders(withDueDateStarting: dueAfter, ending: dueBefore,
                                                          calendars: calendars)
         case "completed":
             return store.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil,

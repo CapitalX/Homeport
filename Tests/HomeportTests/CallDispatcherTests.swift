@@ -66,7 +66,9 @@ final class CallDispatcherTests: XCTestCase {
         }, tool("notes_query") { _ in ["notes": []] }])
         let started = Date()
         server.dispatch(message("notes_folders"), dispatcher: lane) { result in
-            XCTAssertTrue(self.text(result).contains("BUSY: Notes is busy"))
+            // A started read that misses its deadline keeps running as a job.
+            XCTAssertTrue(self.text(result).contains("BUSY: Notes is slow"), self.text(result))
+            XCTAssertTrue(self.text(result).contains("background job"), self.text(result))
             timedOut.fulfill()
         }
         wait(for: [entered, timedOut], timeout: 1)

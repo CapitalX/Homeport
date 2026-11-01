@@ -134,12 +134,14 @@ enum NoteFolders {
     }
 
     /// Adapt the immutable snapshot to the private folder-tree response shape.
-    static func from(_ snapshot: NotesDatabase.Snapshot) -> [NoteFolder] {
+    /// Hidden folders are left out here, so every lookup that goes through this
+    /// tree (create, move, rename, a targeted query) finds nothing to target.
+    static func from(_ snapshot: NotesDatabase.Snapshot, hidden: [String] = NoteGuard.hiddenFolders) -> [NoteFolder] {
         let counts = Dictionary(grouping: snapshot.notes, by: { $0.folder.id }).mapValues(\.count)
         return snapshot.folders.map {
             NoteFolder(id: $0.id, name: $0.name, account: $0.account.name,
                        parentId: $0.parentId, path: $0.path, noteCount: counts[$0.id] ?? 0)
-        }
+        }.filter { !NoteGuard.matches(folder: $0.path, blocked: hidden) && !hidden.contains($0.id) }
     }
 
     /// Fall back to a breadth-first app walk, without costly per-folder counts.
@@ -183,6 +185,7 @@ enum NoteFolders {
                        parentId: f[3].isEmpty ? nil : f[3],
                        noteCount: nil)
         }
-        return build(rows)
+        let hidden = NoteGuard.hiddenFolders
+        return build(rows).filter { !NoteGuard.matches(folder: $0.path, blocked: hidden) && !hidden.contains($0.id) }
     }
 }

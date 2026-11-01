@@ -12,7 +12,10 @@ typealias Responder = (JSONObject) -> Void
 /// Transports enter through dispatch(), which owns lane selection and deadlines.
 /// handle() is synchronous within a lane; shared caches protect their own state.
 final class MCPServer {
-    private let protocolVersionDefault = "2025-06-18"
+    /// Newest first. The handshake answers with the client's version when it is
+    /// one of these, otherwise with the newest; echoing an unknown version
+    /// would claim features this server does not have.
+    static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
     private let tools: [Tool]
     private let toolIndex: [String: Tool]
     private let dispatcher: CallDispatcher
@@ -26,31 +29,43 @@ final class MCPServer {
     /// would drift, and the drift is exactly what the test exists to catch.
     static private(set) var registeredToolNames: [String] = []
 
+    /// Set by the server when `HOMEPORT_STRUCTURED_CONTENT=1`: results also
+    /// carry `structuredContent`. Off by default because it doubles every
+    /// payload, and the untrusted fence only guards the text block; the
+    /// structured copy of an untrusted result is wrapped as {untrusted, data}.
+    static let structuredContent = ProcessInfo.processInfo.environment["HOMEPORT_STRUCTURED_CONTENT"] == "1"
+
     init(tools override: [Tool]? = nil, dispatcher: CallDispatcher = .shared) {
         self.dispatcher = dispatcher
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all
-            + MessageTools.all + DiagnosticTools.all + BridgeTools.all)
-        // Advertise `idempotencyKey` on every mutating tool.
+            + MessageTools.all + MapsTools.all + FilesTools.all
+            + DiagnosticTools.all + BridgeTools.all)
+        // Advertise `idempotencyKey` on every mutating tool and `fields` on
+        // every list tool, and derive the MCP annotations from the scope tables.
         //
-        // It was accepted from the start (stripped in handleToolCall before the
-        // unknown-argument check), but appeared in ZERO schemas -- so a client
-        // reading tools/list could not discover it, and `additionalProperties:
-        // false` made it look forbidden. An undocumented parameter is an absent
-        // one. Injected here rather than hand-added to 15 schemas so it cannot
-        // drift as tools are added.
+        // `idempotencyKey` was accepted from the start (stripped in
+        // handleToolCall before the unknown-argument check), but appeared in
+        // ZERO schemas -- so a client reading tools/list could not discover it,
+        // and `additionalProperties: false` made it look forbidden. An
+        // undocumented parameter is an absent one. Injected here rather than
+        // hand-added to every schema so it cannot drift as tools are added.
         let all = raw.map { tool -> Tool in
-            guard Auth.requiredScope(forTool: tool.name) != .read
-                    || Auth.actionScopes[tool.name] != nil else { return tool }
             var schema = tool.inputSchema
             var props = schema.object("properties") ?? [:]
-            props["idempotencyKey"] = Schema.string(
-                "Optional. Replaying the same key returns the ORIGINAL result with replayed:true "
-                + "instead of writing again, so a timed-out call can be retried safely. "
-                + "Cached in memory for 6 hours; not persisted across a server restart.")
+            if Auth.requiredScope(forTool: tool.name) != .read || Auth.actionScopes[tool.name] != nil {
+                props["idempotencyKey"] = Schema.string(
+                    "Optional. Replaying the same key returns the ORIGINAL result with replayed:true "
+                    + "instead of writing again, so a timed-out call can be retried safely. "
+                    + "Cached in memory for 6 hours; not persisted across a server restart.")
+            }
+            if Projection.tools.contains(tool.name) {
+                props["fields"] = Projection.schema
+            }
             schema["properties"] = props
             return Tool(name: tool.name, description: tool.description,
-                        inputSchema: schema, handler: tool.handler)
+                        inputSchema: schema, handler: tool.handler,
+                        annotations: Self.annotations(for: tool.name, schema: schema))
         }
         self.tools = all
         self.toolIndex = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
@@ -60,8 +75,33 @@ final class MCPServer {
         }
     }
 
+    /// MCP tool annotations from the same tables `Auth` enforces, so a client's
+    /// confirmation UI and the server's scope check cannot disagree. The worst
+    /// action a tool offers decides: `reminders_lists` can delete a list, so it
+    /// is not read-only even though its default action lists.
+    static func annotations(for name: String, schema: JSONObject) -> JSONObject {
+        func rank(_ s: Auth.Scope) -> Int {
+            switch s { case .read: return 0; case .write: return 1; case .message: return 2; case .destroy: return 3 }
+        }
+        let scopes = Auth.actionScopes[name].map { Array($0.values) } ?? [Auth.requiredScope(forTool: name)]
+        let worst = scopes.max { rank($0) < rank($1) } ?? .write
+        let props = Set((schema.object("properties") ?? [:]).keys)
+        let confirms = !props.isDisjoint(with: ["confirmDelete", "confirmMerge", "confirmSend"])
+        let title = name.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            .joined(separator: " ")
+        return [
+            "title": title,
+            "readOnlyHint": worst == .read,
+            "destructiveHint": worst == .destroy || worst == .message || confirms,
+            "idempotentHint": worst == .read,
+            // Maps and sending reach beyond this Mac's own data.
+            "openWorldHint": name.hasPrefix("maps_") || name == "messages_send"
+        ]
+    }
+
     /// Parse one raw JSON-RPC line and dispatch it. Shared by every transport so
-    /// the parse-error behavior stays identical across them.
+    /// the parse-error behavior stays identical across them. `send` also
+    /// carries progress notifications for a call that asked for them.
     func handleRawLine(_ raw: String, respondWith send: @escaping Responder,
                        completed: @escaping () -> Void = {}) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,7 +112,7 @@ final class MCPServer {
             completed()
             return
         }
-        dispatch(msg) { reply in
+        dispatch(msg, notify: send) { reply in
             if let reply { send(reply) }
             completed()
         }
@@ -91,28 +131,50 @@ final class MCPServer {
 
     // MARK: - Dispatch
 
+    /// `notify` is where server-initiated messages (progress) go; only stdio
+    /// has one. `job` marks a background job's own call.
     func dispatch(_ msg: JSONObject, caller: String? = nil,
                   dispatcher: CallDispatcher? = nil, job: String? = nil,
+                  notify: Responder? = nil,
                   beforeStart: @escaping () -> Bool = { true },
                   completion: @escaping (JSONObject?) -> Void) {
         let started = Date()
-        (dispatcher ?? self.dispatcher).submit(msg, work: {
+        // A call made from inside a batch or job must not be promoted on its
+        // own; its parent owns the outcome.
+        let nested = CallDeadline.current != nil
+        (dispatcher ?? self.dispatcher).submit(msg, caller: caller, work: {
             var reply: JSONObject?
-            self.handle(msg, caller: caller, job: job) { reply = $0 }
+            self.handle(msg, caller: caller, job: job, notify: notify) { reply = $0 }
             return reply
-        }, backgroundJob: job != nil, beforeStart: beforeStart, unavailable: { notes, didStart in
+        }, backgroundJob: job != nil,
+           cancelled: { job.map { JobStore.shared.isCancelRequested($0) } ?? false },
+           beforeStart: beforeStart,
+           unavailable: { notes, didStart, call in
             let params = msg.object("params") ?? [:]
             let name = params.string("name") ?? ""
-            let mutating = Auth.requiredScopes(forTool: name, arguments: Self.arguments(in: params)) != [.read]
+            let args = Self.arguments(in: params)
+            let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
             var message = notes ? NotesLane.busyMessage
                 : "TIMEOUT: Call exceeded its deadline. Try again in a moment."
             if didStart && mutating {
                 message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
+            } else if didStart && job == nil && !nested,
+                      let adopted = try? JobStore.shared.adopt(tool: name, owner: BridgeTools.owner(caller)),
+                      call.adoptLate({ late in
+                          let (text, isError) = Self.toolResult(late)
+                          JobStore.shared.finish(adopted.id, text: text, isError: isError)
+                      }) {
+                // A started read is not thrown away: it keeps running as a
+                // job, and the reply says where its result will be.
+                message = (notes ? "BUSY: Notes is slow." : "TIMEOUT: This read is slow.")
+                    + " It is still running as background job \(adopted.id). Poll bridge_job "
+                    + "{action: status, jobId: \"\(adopted.id)\", waitSeconds: \(JobStore.maxWaitSeconds)} "
+                    + "and read it with action: result."
             } else if !didStart {
                 message += " This call did not start."
             }
             var reply: JSONObject = [:]
-            self.respondTool(msg["id"], tool: name, args: Self.arguments(in: params),
+            self.respondTool(msg["id"], tool: name, args: args,
                              caller: caller, started: started, outcome: .unavailable(message)) { reply = $0 }
             return reply
         }, completion: completion)
@@ -121,7 +183,8 @@ final class MCPServer {
     /// `caller` is the enrolled node name when the request arrived over HTTP.
     /// stdio leaves it nil and audits as "local", which is accurate: reaching
     /// stdio already means being able to run this binary as the user.
-    func handle(_ msg: JSONObject, caller: String? = nil, job: String? = nil, respondWith send: Responder) {
+    func handle(_ msg: JSONObject, caller: String? = nil, job: String? = nil,
+                notify: Responder? = nil, respondWith send: Responder) {
         let method = msg.string("method") ?? ""
         let id = msg["id"]                       // nil for notifications
         let hasId = id != nil && !(id is NSNull)
@@ -145,10 +208,22 @@ final class MCPServer {
             guard params.string("name") != "bridge_ping" else {
                 return handleToolCall(id, params: params, caller: caller, send)
             }
-            let reply = BridgeLoad.track(msg, caller: caller, job: job) {
-                var out: JSONObject?
-                handleToolCall(id, params: params, caller: caller) { out = $0 }
-                return out
+            let token = params.object("_meta")?["progressToken"]
+            let sink: Progress.Sink = { done, total, message in
+                if let job { JobStore.shared.progress(job, done: done, total: total) }
+                guard let token, let notify else { return }
+                var p: JSONObject = ["progressToken": token, "progress": done]
+                if let total { p["total"] = total }
+                if let message { p["message"] = message }
+                notify(["jsonrpc": "2.0", "method": "notifications/progress", "params": p])
+            }
+            var reply: JSONObject?
+            Progress.with(sink) {
+                reply = BridgeLoad.track(msg, caller: caller, job: job) {
+                    var out: JSONObject?
+                    handleToolCall(id, params: params, caller: caller) { out = $0 }
+                    return out
+                }
             }
             if let reply { send(reply) }
 
@@ -165,11 +240,15 @@ final class MCPServer {
         }
     }
 
+    static func negotiatedProtocolVersion(_ requested: String?) -> String {
+        if let requested, supportedProtocolVersions.contains(requested) { return requested }
+        return supportedProtocolVersions[0]
+    }
+
     private func initializeResult(_ msg: JSONObject) -> JSONObject {
         let params = msg.object("params") ?? [:]
-        let version = params.string("protocolVersion") ?? protocolVersionDefault
         return [
-            "protocolVersion": version,
+            "protocolVersion": Self.negotiatedProtocolVersion(params.string("protocolVersion")),
             "capabilities": [
                 "tools": JSONObject()
             ],
@@ -194,12 +273,17 @@ final class MCPServer {
             return
         }
 
-        // `idempotencyKey` is accepted on every mutating tool without appearing
-        // in each schema, so it is stripped here -- before the unknown-argument
-        // check, which would otherwise reject it, and before the handler, which
-        // should never see it.
+        // `idempotencyKey` is accepted on every mutating tool and `fields` on
+        // every list tool without the handlers knowing, so both are stripped
+        // here -- before the unknown-argument check, which would otherwise
+        // reject them, and before the handler, which should never see them.
         let idempotencyKey = args.string("idempotencyKey")
         args.removeValue(forKey: "idempotencyKey")
+        var fields: [String]?
+        if Projection.tools.contains(name) {
+            fields = args.stringArray("fields")
+            args.removeValue(forKey: "fields")
+        }
         let mutating = Auth.requiredScope(forTool: name, arguments: args) != .read
 
         if let idempotencyKey, mutating,
@@ -226,7 +310,7 @@ final class MCPServer {
                             outcome: .failure(
                                 "idempotencyKey was already used for a different call ("
                                 + (previousTool == name ? "\(name) with other arguments" : previousTool)
-                                + "), so nothing was done. Use a new key for a new write."), send)
+                                + "), so nothing was done. Use a new key for a new write.", nil), send)
                 return
             }
         }
@@ -239,7 +323,7 @@ final class MCPServer {
         // from that -- it has no signal anything went wrong.
         if let unknown = unknownArguments(args, for: tool) {
             respondTool(id, tool: name, args: args, caller: caller, started: started,
-                        outcome: .failure(unknown), send)
+                        outcome: .failure(unknown, nil), send)
             return
         }
 
@@ -253,14 +337,14 @@ final class MCPServer {
             default: raw = try tool.handler(args)
             }
             respondTool(id, tool: name, args: args, caller: caller, started: started,
-                        outcome: .result(raw),
+                        outcome: .result(raw), fields: fields,
                         recordAs: mutating ? idempotencyKey : nil, send)
         } catch let error as ToolError {
             respondTool(id, tool: name, args: args, caller: caller, started: started,
-                        outcome: .failure(error.message), send)
+                        outcome: .failure(error.message, error.hint), send)
         } catch {
             respondTool(id, tool: name, args: args, caller: caller, started: started,
-                        outcome: .failure(error.localizedDescription), send)
+                        outcome: .failure(error.localizedDescription, nil), send)
         }
     }
 
@@ -320,7 +404,7 @@ final class MCPServer {
         var results: [JSONObject] = []
         var failed = 0, skipped = 0
         for (index, call) in calls.enumerated() {
-            // A timed-out batch must never start a later write.
+            // A timed-out or cancelled batch must never start a later write.
             try CallDeadline.check()
             if stopOnError && failed > 0 {
                 results.append(["index": index, "tool": call.tool, "skipped": true])
@@ -330,6 +414,7 @@ final class MCPServer {
             let (text, isError) = callTool(call.tool, arguments: call.arguments, caller: caller)
             results.append(["index": index, "tool": call.tool, "isError": isError, "result": text])
             if isError { failed += 1 }
+            Progress.report(index + 1, of: calls.count, call.tool)
         }
         var out: JSONObject = [
             "count": calls.count,
@@ -348,6 +433,12 @@ final class MCPServer {
         let owner = BridgeTools.owner(caller)
         let store = JobStore.shared
         func jobId() throws -> String { try requireString(args, "jobId", "the id that start returned") }
+        /// The job, after an optional wait for it to finish.
+        func fetch() throws -> JobStore.Job {
+            let id = try jobId()
+            guard let wait = args.int("waitSeconds"), wait > 0 else { return try store.get(id, owner: owner) }
+            return try store.wait(id, owner: owner, seconds: wait)
+        }
 
         switch args.string("action") ?? "" {
         case "start":
@@ -371,14 +462,14 @@ final class MCPServer {
             return [
                 "jobId": job.id, "tool": tool, "state": JobStore.State.queued.rawValue,
                 "queuedAhead": queuedAhead,
-                "note": "Poll with action: status, then read the outcome with action: result."
+                "note": "Poll with action: status (waitSeconds long-polls), then read the outcome with action: result."
             ] as JSONObject
 
         case "status":
-            return try store.get(jobId(), owner: owner).json(withResult: false)
+            return try fetch().json(withResult: false)
 
         case "result":
-            let job = try store.get(jobId(), owner: owner)
+            let job = try fetch()
             guard job.state.isFinished else {
                 var out = job.json(withResult: false)
                 out["note"] = "Not finished yet; poll action: status."
@@ -391,7 +482,13 @@ final class MCPServer {
             return ["count": jobs.count, "jobs": jobs.map { $0.json(withResult: false) }] as JSONObject
 
         case "cancel":
-            return try store.cancel(jobId(), owner: owner).json(withResult: false)
+            let job = try store.cancel(jobId(), owner: owner)
+            var out = job.json(withResult: false)
+            if job.state == .running {
+                out["note"] = "Cancel requested. The job stops at its next item; an Apple Event already "
+                    + "in flight finishes first. Poll action: status for the final state."
+            }
+            return out
 
         default:
             throw ToolError("`action` must be one of start, status, result, list, cancel.")
@@ -406,8 +503,8 @@ final class MCPServer {
         case result(Any)
         /// A stored result served for a repeated `idempotencyKey`.
         case replayed(Any)
-        /// An error message, without the "Error: " prefix.
-        case failure(String)
+        /// An error message, without the "Error: " prefix, and an optional hint.
+        case failure(String, String?)
         /// Fixed server text only: must not ask a busy Notes app to scrub a deadline.
         case unavailable(String)
     }
@@ -429,20 +526,25 @@ final class MCPServer {
     /// a failure would make a legitimate retry-after-fix return the stale error
     /// forever. A replay is filtered again anyway, because the protected set may
     /// have grown since it was stored. Wrapping happens on the serialized string,
-    /// so a replay re-serializes and wraps exactly once.
+    /// so a replay re-serializes and wraps exactly once. `fields` projection
+    /// comes after the guard, so it can never widen what the guard allowed.
     private func respondTool(_ id: Any?, tool: String, args: JSONObject, caller: String?,
-                             started: Date, outcome: ToolOutcome, recordAs idempotencyKey: String? = nil,
+                             started: Date, outcome: ToolOutcome, fields: [String]? = nil,
+                             recordAs idempotencyKey: String? = nil,
                              _ send: Responder) {
         let text: String
         let isError: Bool
+        var structured: Any?
         switch outcome {
         case .result(let raw):
-            let value = NoteGuard.filter(tool: tool, args: args, value: raw)
+            var value = NoteGuard.filter(tool: tool, args: args, value: raw)
             if let idempotencyKey {
                 Idempotency.record(key: idempotencyKey, tool: tool, caller: caller, args: args,
                                    result: value)
             }
-            text = JSON.pretty(value)
+            value = Projection.apply(fields, to: value)
+            text = JSON.text(value)
+            structured = value
             isError = false
         case .replayed(let cached):
             let value = NoteGuard.filter(tool: tool, args: args, value: cached)
@@ -452,16 +554,20 @@ final class MCPServer {
                 obj["replayed"] = true
                 obj["note"] = "This is the stored result of an earlier call with the same "
                     + "idempotencyKey. No new write was performed."
-                text = JSON.pretty(obj)
+                text = JSON.text(obj)
+                structured = obj
             } else {
-                text = JSON.pretty(value)
+                text = JSON.text(value)
+                structured = value
             }
             isError = false
         case .unavailable(let message):
             text = "Error: " + message
             isError = true
-        case .failure(let message):
-            text = "Error: " + NoteGuard.scrubError(tool: tool, args: args, message: message)
+        case .failure(let message, let hint):
+            let scrubbed = NoteGuard.scrubError(tool: tool, args: args, message: message)
+            // A hint is fixed server text; it only stays when the message did.
+            text = "Error: " + scrubbed + (scrubbed == message ? (hint.map { "\nHint: \($0)" } ?? "") : "")
             isError = true
         }
 
@@ -471,10 +577,18 @@ final class MCPServer {
                         outcome: isError ? "error" : "ok",
                         ms: Int(Date().timeIntervalSince(started) * 1000),
                         detail: AuditLog.detail(tool: tool, args: args))
-        respond(id, result: [
+        var result: JSONObject = [
             "content": [["type": "text", "text": Untrusted.envelope(tool: tool, text: text)]],
             "isError": isError
-        ], send)
+        ]
+        if Self.structuredContent, let structured = structured as? JSONObject {
+            if case .trusted = Untrusted.trust(forTool: tool) {
+                result["structuredContent"] = structured
+            } else {
+                result["structuredContent"] = ["untrusted": true, "data": structured] as JSONObject
+            }
+        }
+        respond(id, result: result, send)
     }
 
     private func respond(_ id: Any?, result: JSONObject, _ send: Responder) {

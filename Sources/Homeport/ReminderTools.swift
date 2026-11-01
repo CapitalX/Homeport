@@ -2,7 +2,8 @@ import EventKit
 import Foundation
 
 enum ReminderTools {
-    private static var ek: EventKitStore { EventKitStore.shared }
+    /// The Reminders lane's own store; see `EventKitStore.reminders`.
+    private static var ek: EventKitStore { EventKitStore.reminders }
 
     static let all: [Tool] = [
         listsTool,
@@ -176,13 +177,12 @@ enum ReminderTools {
             "list": Schema.string("Restrict to this list name"),
             "listId": Schema.string("Restrict to this list id"),
             "status": Schema.string("incomplete | completed | all", enumValues: ["incomplete", "completed", "all"]),
-            "dueBefore": Schema.string("Only reminders due on/before this date"),
-            "dueAfter": Schema.string("Only reminders due on/after this date"),
+            "dueBefore": Schema.date("Only reminders due on/before this date"),
+            "dueAfter": Schema.date("Only reminders due on/after this date"),
             "search": Schema.string("Case-insensitive substring match on title/notes"),
             "limit": Schema.integer("Max results (default 100)"),
             "excludeNotes": Schema.boolean("Omit note bodies, returning only notesLength. Use when listing many reminders."),
             "maxNotesLength": Schema.integer("Truncate note bodies to this many characters (sets notesTruncated)"),
-            "fields": Schema.array("Only return these keys on each reminder, e.g. [\"id\",\"title\",\"due\"]", items: Schema.string("field name")),
             "flagVague": Schema.boolean(
                 "Mark reminders whose titles cannot be acted on without more context (no notes, no due date, and either very short or a bare quantity like \"3 boxes\"). Adds `vague` and `vagueReason`, plus a `vagueCount` summary.")
         ]),
@@ -198,7 +198,12 @@ enum ReminderTools {
             }
 
             let status = args.string("status") ?? "incomplete"
-            var reminders = try ek.fetchReminders(ek.reminderPredicate(in: calendars, status: status))
+            let dueBefore = args.string("dueBefore").flatMap(DateParse.date)
+            let dueAfter = args.string("dueAfter").flatMap(DateParse.date)
+            // The due window goes into the EventKit predicate, so a "due this
+            // week" question no longer loads every open reminder first.
+            var reminders = try ek.fetchReminders(ek.reminderPredicate(in: calendars, status: status,
+                                                                       dueAfter: dueAfter, dueBefore: dueBefore))
 
             // Kept after the narrower fetch: cheap, and it holds even if
             // EventKit's predicate ever disagrees with `isCompleted`.
@@ -208,10 +213,10 @@ enum ReminderTools {
             default: break
             }
 
-            if let beforeStr = args.string("dueBefore"), let before = DateParse.date(beforeStr) {
+            if let before = dueBefore {
                 reminders = reminders.filter { dueDate($0).map { $0 <= before } ?? false }
             }
-            if let afterStr = args.string("dueAfter"), let after = DateParse.date(afterStr) {
+            if let after = dueAfter {
                 reminders = reminders.filter { dueDate($0).map { $0 >= after } ?? false }
             }
             if let search = args.string("search")?.lowercased(), !search.isEmpty {
@@ -233,20 +238,12 @@ enum ReminderTools {
                 if let cap = args.int("maxNotesLength") { return .truncated(cap) }
                 return .full
             }()
-            // `id` is always kept: a filtered result a caller cannot act on
-            // afterwards would be a trap.
-            let fieldFilter: Set<String>? = args.array("fields").map {
-                Set($0.compactMap { $0 as? String }).union(["id"])
-            }
+            // `fields` projection is applied at the chokepoint, like every list tool.
             var out: JSONObject = [
                 "count": limited.count,
                 "total": reminders.count,
                 "totalMatched": reminders.count,
-                "reminders": limited.map { r -> JSONObject in
-                    var o = EKMapper.reminder(r, notes: notesMode)
-                    if let keep = fieldFilter { o = o.filter { keep.contains($0.key) } }
-                    return o
-                }
+                "reminders": limited.map { EKMapper.reminder($0, notes: notesMode) }
             ]
             // Silent truncation is how a caller concludes "that is all of
             // them" from a capped page. messages_query and contacts_query
@@ -433,6 +430,14 @@ enum ReminderTools {
                                     "error": "Not attempted -- stopOnError halted the batch."])
                     continue
                 }
+                // A cancelled or timed-out job stops here, between commits.
+                if (try? CallDeadline.check()) == nil {
+                    halted = true
+                    results.append(["index": index, "ok": false, "skipped": true,
+                                    "error": "Not attempted -- the call was cancelled or ran out of time."])
+                    continue
+                }
+                defer { Progress.report(index + 1, of: rawItems.count) }
                 guard let item = raw as? JSONObject else {
                     failed += 1
                     results.append(["index": index, "ok": false,
@@ -684,13 +689,20 @@ enum ReminderTools {
             var failed = resolved.notFound.count
             var halted = false
 
-            for reminder in resolved.reminders {
+            for (index, reminder) in resolved.reminders.enumerated() {
                 let id = reminder.calendarItemIdentifier
                 if halted {
                     results.append(["id": id, "ok": false, "skipped": true,
                                     "error": "Not attempted — stopOnError halted the batch."])
                     continue
                 }
+                if (try? CallDeadline.check()) == nil {
+                    halted = true
+                    results.append(["id": id, "ok": false, "skipped": true,
+                                    "error": "Not attempted — the call was cancelled or ran out of time."])
+                    continue
+                }
+                defer { Progress.report(index + 1, of: resolved.reminders.count) }
                 do {
                     if let destination { reminder.calendar = destination }
                     // applyReminderFields covers due/priority with exactly the
@@ -788,7 +800,7 @@ enum ReminderTools {
             var failed = resolved.notFound.count
             var halted = false
 
-            for reminder in resolved.reminders {
+            for (index, reminder) in resolved.reminders.enumerated() {
                 let id = reminder.calendarItemIdentifier
                 let title = reminder.title ?? ""
                 if halted {
@@ -796,6 +808,13 @@ enum ReminderTools {
                                     "error": "Not attempted — stopOnError halted the batch."])
                     continue
                 }
+                if (try? CallDeadline.check()) == nil {
+                    halted = true
+                    results.append(["id": id, "ok": false, "skipped": true,
+                                    "error": "Not attempted — the call was cancelled or ran out of time."])
+                    continue
+                }
+                defer { Progress.report(index + 1, of: resolved.reminders.count) }
                 do {
                     try ek.store.remove(reminder, commit: true)
                     deleted += 1

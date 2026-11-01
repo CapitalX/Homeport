@@ -7,6 +7,7 @@ enum CalendarTools {
     static let all: [Tool] = [
         calendarsTool,
         queryTool,
+        freeBusyTool,
         createTool,
         updateTool,
         deleteTool
@@ -86,8 +87,8 @@ enum CalendarTools {
         name: "calendar_query",
         description: "List events in a date range. `start` and `end` required (ISO or yyyy-MM-dd). Optional: `calendar`/`calendarId` to scope to one calendar; `search` (case-insensitive title/location/notes substring); `limit`. Recurring events are expanded into individual occurrences within the range.",
         inputSchema: Schema.object([
-            "start": Schema.string("Range start (ISO or yyyy-MM-dd)"),
-            "end": Schema.string("Range end (ISO or yyyy-MM-dd)"),
+            "start": Schema.date("Range start"),
+            "end": Schema.date("Range end"),
             "calendar": Schema.string("Restrict to this calendar name"),
             "calendarId": Schema.string("Restrict to this calendar id"),
             "search": Schema.string("Case-insensitive substring match"),
@@ -138,6 +139,115 @@ enum CalendarTools {
             if limited.count < events.count {
                 out["truncated"] = true
                 out["message"] = "Showing \(limited.count) of \(events.count) matching events. Narrow the date range or raise `limit`."
+            }
+            return out
+        }
+    )
+
+    // MARK: calendar_freebusy
+
+    /// A busy block, for gap computation.
+    struct Block {
+        let start: Date
+        let end: Date
+    }
+
+    /// The gaps between busy blocks inside a range. Pure, so it is tested
+    /// without EventKit. Overlapping and touching blocks merge first.
+    static func freeGaps(in range: Block, busy: [Block]) -> [Block] {
+        let sorted = busy.map { Block(start: max($0.start, range.start), end: min($0.end, range.end)) }
+            .filter { $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var merged: [Block] = []
+        for b in sorted {
+            if let last = merged.last, b.start <= last.end {
+                merged[merged.count - 1] = Block(start: last.start, end: max(last.end, b.end))
+            } else {
+                merged.append(b)
+            }
+        }
+        var gaps: [Block] = []
+        var cursor = range.start
+        for b in merged {
+            if b.start > cursor { gaps.append(Block(start: cursor, end: b.start)) }
+            cursor = max(cursor, b.end)
+        }
+        if cursor < range.end { gaps.append(Block(start: cursor, end: range.end)) }
+        return gaps
+    }
+
+    private static func blockJSON(_ b: Block) -> JSONObject {
+        ["start": DateParse.isoString(b.start), "end": DateParse.isoString(b.end),
+         "minutes": Int(b.end.timeIntervalSince(b.start) / 60)]
+    }
+
+    private static let freeBusyTool = Tool(
+        name: "calendar_freebusy",
+        description: """
+        When is the owner busy, and when free, between `start` and `end`: the question behind \
+        "do I have anything conflicting" and "when could I fit this in". `busy` lists the events \
+        that block time (recurring ones expanded; events marked free are skipped, all-day events \
+        unless `includeAllDay`), `free` lists the gaps between them with their length in minutes. \
+        Give `candidateStart` and `candidateEnd` to get `conflicts`: the busy events overlapping that \
+        window, and `candidateIsFree`. Scope to one calendar with `calendar`/`calendarId`.
+        """,
+        inputSchema: Schema.object([
+            "start": Schema.date("Range start"),
+            "end": Schema.date("Range end"),
+            "calendar": Schema.string("Only this calendar name"),
+            "calendarId": Schema.string("Only this calendar id"),
+            "includeAllDay": Schema.boolean("Count all-day events as busy (default false)"),
+            "candidateStart": Schema.date("With candidateEnd: the window to check for conflicts"),
+            "candidateEnd": Schema.date("With candidateStart: the window to check for conflicts"),
+            "minFreeMinutes": Schema.integer("Only report free gaps at least this long (default 15)")
+        ], required: ["start", "end"]),
+        handler: { args in
+            try ek.ensureAccess(.event)
+            guard let start = DateParse.date(try requireString(args, "start", "range start")),
+                  let end = DateParse.date(try requireString(args, "end", "range end")), end > start else {
+                throw ToolError("`start` and `end` must parse and `end` must be after `start`. Accepts \(Schema.dateForms).")
+            }
+            let calendars: [EKCalendar]?
+            if let cal = ek.eventCalendar(id: args.string("calendarId"), name: args.string("calendar")) {
+                calendars = [cal]
+            } else if args.string("calendar") != nil || args.string("calendarId") != nil {
+                throw ToolError("Requested calendar not found.")
+            } else {
+                calendars = nil
+            }
+            let includeAllDay = args.bool("includeAllDay") == true
+            let events = ek.store.events(matching: ek.store.predicateForEvents(withStart: start, end: end, calendars: calendars))
+                .filter { $0.availability != .free && $0.status != .canceled && (includeAllDay || !$0.isAllDay) }
+                .filter { $0.startDate != nil && $0.endDate != nil }
+                .sorted { $0.startDate < $1.startDate }
+            let blocks = events.map { Block(start: $0.startDate, end: $0.endDate) }
+            let minFree = max(1, args.int("minFreeMinutes") ?? 15)
+            let gaps = freeGaps(in: Block(start: start, end: end), busy: blocks)
+                .filter { $0.end.timeIntervalSince($0.start) >= Double(minFree) * 60 }
+            var out: JSONObject = [
+                "start": DateParse.isoString(start), "end": DateParse.isoString(end),
+                "busy": events.map { e -> JSONObject in
+                    var o = blockJSON(Block(start: e.startDate, end: e.endDate))
+                    o["id"] = e.eventIdentifier ?? ""
+                    o["title"] = e.title ?? ""
+                    o["calendar"] = e.calendar?.title ?? ""
+                    if e.isAllDay { o["allDay"] = true }
+                    return o
+                },
+                "free": gaps.map(blockJSON),
+                "busyMinutes": blocks.reduce(0) { $0 + Int($1.end.timeIntervalSince($1.start) / 60) }
+            ]
+            if let cs = args.string("candidateStart"), let ce = args.string("candidateEnd") {
+                guard let candidateStart = DateParse.date(cs), let candidateEnd = DateParse.date(ce), candidateEnd > candidateStart else {
+                    throw ToolError("`candidateStart`/`candidateEnd` must parse and be in order.")
+                }
+                let conflicts = events.filter { $0.startDate < candidateEnd && $0.endDate > candidateStart }
+                out["candidate"] = blockJSON(Block(start: candidateStart, end: candidateEnd))
+                out["candidateIsFree"] = conflicts.isEmpty
+                out["conflicts"] = conflicts.map { e -> JSONObject in
+                    ["id": e.eventIdentifier ?? "", "title": e.title ?? "", "calendar": e.calendar?.title ?? "",
+                     "start": DateParse.isoString(e.startDate), "end": DateParse.isoString(e.endDate)]
+                }
             }
             return out
         }

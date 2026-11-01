@@ -149,7 +149,7 @@ n=$(call reminders_lists '{}' | q "len(o['lists'])")
 
 echo
 echo "=== all tool families respond ==="
-for t in reminders_lists calendar_calendars contacts_groups notes_folders notes_query voicememos_list messages_query contacts_duplicates bridge_ping; do
+for t in reminders_lists calendar_calendars contacts_groups notes_folders notes_query voicememos_list messages_query messages_chats contacts_duplicates bridge_ping; do
     out=$(call "$t" '{}')
     [[ "$out" == __* ]] && red "$t -> ${out:0:70}" || green "$t"
 done
@@ -193,7 +193,7 @@ for pair in "calendar_query:{\"start\":\"2026-01-01\",\"end\":\"2026-12-31\",\"l
     [[ "$out" == "True" ]] && green "$t flags truncation" || red "$t truncates silently: $out"
 done
 
-# Notes must be readable, not write-only.
+# Notes must be readable.
 out=$(call notes_query '{"limit":1}' | q "o['notes'][0]['id'] if o['notes'] else '__NONE__'")
 if [[ "$out" == __* ]]; then
     red "notes_query returned nothing usable: $out"
@@ -225,10 +225,10 @@ if [[ "$fold" != __* ]]; then
                                 || red "notes_query folder scoping broken: $out"
 fi
 out=$(call notes_query '{"folder":"__nope__","limit":1}')
-# The error lists every folder, so with a read-blocked folder configured the
-# note guard withholds it -- still a clean, recognisable error.
-[[ "$out" == __TOOL_ERROR__*"No folder named"* || "$out" == __TOOL_ERROR__*"read-blocked"* ]] \
-    && green "unknown folder gives a clean error (named, or withheld by the note guard)" \
+# With a hidden folder configured the note guard may replace the text with its
+# not-found line -- still a clean, recognisable error.
+[[ "$out" == __TOOL_ERROR__*"No folder"* || "$out" == __TOOL_ERROR__*"Not found"* ]] \
+    && green "unknown folder gives a clean error (named, or replaced by the note guard)" \
     || red "unknown folder did not error cleanly"
 
 # idempotencyKey must be DISCOVERABLE, not just accepted: it was reachable from
@@ -245,68 +245,58 @@ print('ok' if all(n in have for n in need) else 'missing: '+str([n for n in need
 [[ "$out" == "ok" ]] && green "idempotencyKey declared on all mutating tools" \
                      || red "idempotencyKey not discoverable: $out"
 
-# Read-blocked Notes folders: writes allowed, reads denied. Skipped when no
-# folder is configured, so this stays valid on a machine without the policy.
-BLOCKED=$(python3 -c "
+# Hidden Notes folders: not listed, not searchable, not writable, never named.
+# Skipped when no folder is configured, so this stays valid on a machine
+# without the policy. (The old readBlockedNoteFolders key is read as hidden.)
+HIDDEN=$(python3 -c "
 import json,os
 p=os.path.expanduser('~/Library/Application Support/homeport/policy.json')
-try: print((json.load(open(p)).get('readBlockedNoteFolders') or [''])[0])
+try:
+    d=json.load(open(p)); h=d.get('hiddenNoteFolders') or d.get('readBlockedNoteFolders') or []
+    if isinstance(h, dict): h=h.get('folders') or []
+    print(h[0] if h else '')
 except Exception: print('')")
-if [[ -n "$BLOCKED" ]]; then
-    # Distinguish an ERROR from a LEAK. Reporting a timeout as "the blocked folder leaked"
+if [[ -n "$HIDDEN" ]]; then
+    # Distinguish an ERROR from a LEAK. Reporting a timeout as "the hidden folder leaked"
     # cries wolf, and worse, would let a real leak hide among false alarms.
     res=$(call notes_query '{"limit":60}')
     if [[ "$res" == __* ]]; then
         red "notes_query failed, leak status UNKNOWN: ${res:0:70}"
     else
-        out=$(printf '%s' "$res" | q "any(n['folder']=='$BLOCKED' for n in o['notes'])")
-        [[ "$out" == "False" ]] && green "unscoped notes_query excludes $BLOCKED" \
-                                || red "$BLOCKED LEAKED into an unscoped notes_query"
-        out=$(printf '%s' "$res" | q "o.get('suppressed', 0) > 0")
-        [[ "$out" == "True" ]] && green "suppression is reported, not silent" \
-                               || red "notes withheld with no suppressed count"
+        out=$(printf '%s' "$res" | q "any(n['folder']=='$HIDDEN' for n in o['notes'])")
+        [[ "$out" == "False" ]] && green "unscoped notes_query excludes $HIDDEN" \
+                                || red "$HIDDEN LEAKED into an unscoped notes_query"
+        out=$(printf '%s' "$res" | q "'suppressed' in o")
+        [[ "$out" == "False" ]] && green "nothing admits that notes were withheld" \
+                                || red "a hidden folder left a suppressed count behind"
     fi
 
-    res=$(call notes_query "{\"folder\":\"$BLOCKED\",\"limit\":5}")
-    if [[ "$res" == __* ]]; then
-        red "scoped query to $BLOCKED failed, leak status UNKNOWN: ${res:0:70}"
-    else
-        out=$(printf '%s' "$res" | q "o['count']")
-        [[ "$out" == "0" ]] && green "notes_query scoped to $BLOCKED returns nothing" \
-                            || red "scoped query to $BLOCKED returned $out notes"
-    fi
+    out=$(call notes_folders '{}' | q "any(f['folder']=='$HIDDEN' for f in o['folders'])")
+    [[ "$out" == "False" ]] && green "$HIDDEN is not listed by notes_folders" \
+                            || red "$HIDDEN appears in notes_folders"
 
-    out=$(call notes_folders '{}' | q "next((f.get('readable') for f in o['folders'] if f['folder']=='$BLOCKED'), 'absent')")
-    [[ "$out" == "False" ]] && green "$BLOCKED still listed, marked readable:false" \
-                            || red "$BLOCKED folder marking wrong: $out"
+    # Targeting it by name must look like any other typo: no folder, no mention of policy.
+    out=$(call notes_query "{\"folder\":\"$HIDDEN\",\"limit\":5}")
+    [[ "$out" == __TOOL_ERROR__* && "$out" != *"hidden"* && "$out" != *"policy"* ]] \
+        && green "notes_query scoped to $HIDDEN reads as not found" \
+        || red "scoped query to $HIDDEN did not read as not found: ${out:0:70}"
 
-    # The create-then-read pivot: a write returns an id that is a valid read key.
-    # It writes a note, so it belongs to --write mode.
+    out=$(call notes_append "{\"title\":\"zz-nope\",\"html\":\"<p></p>\",\"folder\":\"$HIDDEN\"}")
+    [[ "$out" == __TOOL_ERROR__* && "$out" != *"hidden"* && "$out" != *"policy"* ]] \
+        && green "append into $HIDDEN reads as not found (no title oracle)" \
+        || red "append into $HIDDEN was not refused as not found: ${out:0:70}"
+
     if [[ $WRITE -eq 1 ]]; then
-        NEW=$(call notes_create "{\"folder\":\"$BLOCKED\",\"title\":\"${PREFIX} Guard\",\"body\":\"probe\"}" | q "o['created']['id']")
-        if [[ "$NEW" == __* ]]; then
-            red "write to $BLOCKED failed: ${NEW:0:70}"
-        else
-            green "write to $BLOCKED still allowed"
-            out=$(call notes_read "{\"id\":\"$NEW\"}" | q "('body' in o, o.get('denied'))")
-            [[ "$out" == "(False, True)" ]] && green "brand-new $BLOCKED note is immediately unreadable" \
-                                            || red "create->read pivot open: $out"
-            # There is no notes_delete tool, and this script runs on a peer, not
-            # the bridge host, so it cannot remove the probe itself.
-            echo "  note: delete '${PREFIX} Guard' from '$BLOCKED' on the bridge host"
-        fi
+        out=$(call notes_create "{\"folder\":\"$HIDDEN\",\"title\":\"${PREFIX} Guard\",\"body\":\"probe\"}")
+        [[ "$out" == __TOOL_ERROR__* ]] && green "create into $HIDDEN refused" \
+                                        || red "create into $HIDDEN was allowed: ${out:0:70}"
     fi
-
-    # Title-based append must not confirm whether a title exists in the folder.
-    out=$(call notes_append "{\"title\":\"zz-nope\",\"html\":\"<p></p>\",\"folder\":\"$BLOCKED\"}")
-    [[ "$out" == __TOOL_ERROR__*"read-blocked"* ]] && green "append-by-title into $BLOCKED refused (no title oracle)" \
-                                                  || red "append-by-title into $BLOCKED not refused"
 
     # And the gate must not become a general Notes outage.
-    OPEN=$(call notes_folders '{}' | q "next((f['folder'] for f in o['folders'] if f.get('count',0) > 0 and f['folder'] != '$BLOCKED'), '')")
+    OPEN=$(call notes_folders '{}' | q "next((f['folder'] for f in o['folders'] if (f.get('noteCount') or 0) > 0), '')")
     out=$(call notes_query "{\"folder\":\"$OPEN\",\"limit\":2}" | q "o['count']")
-    isnum "$out" && [[ "$out" -ge 1 ]] && green "non-blocked folders read normally" \
-                                      || red "non-blocked folder read broke: ${out:0:70}"
+    isnum "$out" && [[ "$out" -ge 1 ]] && green "visible folders read normally" \
+                                      || red "visible folder read broke: ${out:0:70}"
 fi
 
 # Offset-less ISO must parse.

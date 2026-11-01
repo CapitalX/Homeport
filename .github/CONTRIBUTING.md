@@ -40,14 +40,14 @@ Three tables must stay in sync. Two fail closed, so forgetting is a safe default
 2. **`Auth.toolScopes`** — unlisted means `write` is required. Read-only tools *must* be listed or read-only nodes cannot reach them.
 3. **`Untrusted.toolTrust`** — unlisted means `.untrusted`. The test suite asserts this table is exhaustive *and* free of stale entries, so both directions break the build.
 
-Schemas use the `Schema.*` helpers with `additionalProperties: false`. Unknown arguments are rejected with the accepted list rather than ignored — a silently dropped filter looks like success to a model, and a model cannot self-correct from that.
+Schemas use the `Schema.*` helpers with `additionalProperties: false`. Unknown arguments are rejected with the accepted list rather than ignored — a silently dropped filter looks like success to a model, and a model cannot self-correct from that. A tool that returns rows goes in `Projection.tools` so it advertises `fields`; a tool with an `action` argument needs an `Auth.actionScopes` row per action; a new family gets a lane in `BridgeQueue.lane(forTool:)` (unknown prefixes share one).
 
 ## Conventions that are not negotiable
 
 - **stdout is the JSON-RPC stream.** Diagnostics go to stderr via `Log`.
 - **Never shell out.** Notes is driven by in-process `NSAppleScript`, not `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story.
 - **Build responses only at the shared chokepoint.** Hand `respondTool` the raw outcome; the note guard (results and errors), untrusted envelope and audit record all attach there. A new exit that builds its own `content` block silently bypasses all three.
-- **One request at a time.** Handlers may assume no concurrency.
+- **One request at a time per lane.** Every tool family runs on its own serial queue (`BridgeQueue.lane(forTool:)`), so two handlers of the same family never overlap, but handlers of different families do. State shared across families must lock.
 - **Destructive tools require an explicit `confirm*` flag** and otherwise return a preview (contact reachability edits refuse instead).
 
 ## Pull requests

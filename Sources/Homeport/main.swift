@@ -57,5 +57,5 @@ if let path = env["HOMEPORT_HTTP_SOCKET"], !path.isEmpty {
 if let http {
     http.run() // never returns
 } else {
-    StdioTransport.run(server: server)
+    StdioTransport.run(server: server) // never returns
 }

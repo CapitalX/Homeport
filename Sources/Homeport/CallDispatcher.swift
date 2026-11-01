@@ -2,6 +2,11 @@ import Foundation
 
 /// Holds the lane until the underlying work returns, even after its caller times out.
 /// Recursive so a Notes handler and each of its Apple Events share one reservation.
+///
+/// A caller may wait for the lane, but only once: a second Notes call from the
+/// same caller while its first is still waiting is refused at once, so a retry
+/// loop collapses into one queued call instead of a pile behind a stuck Apple
+/// Event. Warm-up and nested Apple Events never wait.
 final class NotesLane {
     static let busyMessage = "BUSY: Notes is busy, try again in a moment."
     private let execution = NSRecursiveLock()
@@ -9,12 +14,32 @@ final class NotesLane {
     private var depth = 0
     private var since: Date?
     private var lastCallMS: Int?
+    private var lastUsed: Date?
+    private var waiting = Set<String>()
 
+    /// Immediate admission or BUSY.
     func perform<T>(_ work: () throws -> T) throws -> T {
-        guard execution.try() else { throw ToolError(Self.busyMessage) }
+        try perform(waitingAs: nil, until: nil, work)
+    }
+
+    /// Admission now, or after waiting as `caller` until `deadline`.
+    func perform<T>(waitingAs caller: String?, until deadline: Date?, _ work: () throws -> T) throws -> T {
+        var acquired = execution.try()
+        if !acquired, let caller, let deadline, deadline > Date() {
+            stateLock.lock()
+            let admitted = waiting.insert(caller).inserted
+            stateLock.unlock()
+            guard admitted else { throw ToolError(Self.busyMessage) }
+            acquired = execution.lock(before: deadline)
+            stateLock.lock()
+            waiting.remove(caller)
+            stateLock.unlock()
+        }
+        guard acquired else { throw ToolError(Self.busyMessage) }
         stateLock.lock()
         if depth == 0 { since = Date() }
         depth += 1
+        lastUsed = Date()
         stateLock.unlock()
         defer {
             stateLock.lock()
@@ -29,11 +54,18 @@ final class NotesLane {
         return try work()
     }
 
+    /// Whether anything has asked for Notes recently; drives the adaptive warm-up.
+    func usedWithin(_ seconds: TimeInterval) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return lastUsed.map { Date().timeIntervalSince($0) < seconds } ?? false
+    }
+
     var status: JSONObject {
         stateLock.lock(); defer { stateLock.unlock() }
         return ["state": since == nil ? "idle" : "busy",
                 "busySince": since.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
-                "lastCallMs": lastCallMS as Any? ?? NSNull()]
+                "lastCallMs": lastCallMS as Any? ?? NSNull(),
+                "waiting": waiting.count]
     }
 }
 
@@ -44,11 +76,18 @@ final class CallDeadline {
     private let end: DispatchTime
     private var replied = false
     private var started = false
+    private var lateHandler: ((JSONObject?) -> Void)?
+    private var pendingLate: JSONObject??
+    private let parent: CallDeadline?
+    private let cancelled: () -> Bool
     let isBackground: Bool
     private static let contextKey = "dev.homeport.callDeadline"
 
-    init(seconds: TimeInterval, parent: CallDeadline? = nil, isBackground: Bool = false) {
+    init(seconds: TimeInterval, parent: CallDeadline? = nil, isBackground: Bool = false,
+         cancelled: @escaping () -> Bool = { false }) {
         end = min(.now() + seconds, parent?.end ?? .distantFuture)
+        self.parent = parent
+        self.cancelled = cancelled
         self.isBackground = isBackground || parent?.isBackground == true
     }
 
@@ -57,11 +96,19 @@ final class CallDeadline {
         return end.uptimeNanoseconds > now ? Double(end.uptimeNanoseconds - now) / 1_000_000_000 : 0
     }
 
+    /// A cancel request on this call or any call it runs inside.
+    var isCancelled: Bool { cancelled() || parent?.isCancelled == true }
+
+    /// Admission to a lane: false once replied or expired.
     func begin() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !replied, DispatchTime.now() < end else { return false }
-        started = true
-        return true
+        return !replied && DispatchTime.now() < end
+    }
+
+    /// Real work is about to begin (the lane is held). Before this, a timeout
+    /// reports "did not start" and nothing can be promoted to a job.
+    func markStarted() {
+        lock.lock(); started = true; lock.unlock()
     }
 
     func finish() -> Bool {
@@ -79,6 +126,36 @@ final class CallDeadline {
         return started
     }
 
+    /// After a timeout, where the late reply of started work goes (a promoted
+    /// job). False when nothing started or a handler is already attached. If
+    /// the work finished in the meantime, the handler runs at once.
+    func adoptLate(_ handler: @escaping (JSONObject?) -> Void) -> Bool {
+        lock.lock()
+        guard replied, started, lateHandler == nil else { lock.unlock(); return false }
+        if let pending = pendingLate {
+            pendingLate = nil
+            lock.unlock()
+            handler(pending)
+            return true
+        }
+        lateHandler = handler
+        lock.unlock()
+        return true
+    }
+
+    /// The work returned after the reply went out.
+    func deliverLate(_ reply: JSONObject?) {
+        lock.lock()
+        guard let handler = lateHandler else {
+            if started { pendingLate = .some(reply) }
+            lock.unlock()
+            return
+        }
+        lateHandler = nil
+        lock.unlock()
+        handler(reply)
+    }
+
     func withContext(_ work: () -> Void) {
         let previous = Self.current
         Thread.current.threadDictionary[Self.contextKey] = self
@@ -92,42 +169,59 @@ final class CallDeadline {
     static func check() throws { try current?.checkRemaining() }
 
     func checkRemaining() throws {
+        if isCancelled {
+            throw ToolError("CANCELLED: This job was cancelled. Work already done was not undone.")
+        }
         if DispatchTime.now() >= end {
             throw ToolError("TIMEOUT: Call deadline exceeded. Check the result before retrying a write.")
         }
     }
 }
 
-/// Used by BOTH transports. EventKit keeps its existing queue;
-/// Notes work cannot occupy it. Ping never waits for either lane.
+/// Used by BOTH transports. Every tool family runs on its own serial lane
+/// (`BridgeQueue.lane(forTool:)`); Notes work takes the reservation lane and
+/// the bridge tools run on concurrent workers. Ping never waits for any lane.
 final class CallDispatcher {
     static let shared = CallDispatcher()
     let notes: NotesLane
-    private let eventKit: DispatchQueue
+    private let lane: (String) -> DispatchQueue?
     private let workers = DispatchQueue(label: "dev.homeport.calls", attributes: .concurrent)
     private let deadlines = DispatchQueue(label: "dev.homeport.deadlines", attributes: .concurrent)
     let readBudget: TimeInterval
     let writeBudget: TimeInterval
     let jobBudget: TimeInterval
 
-    init(notes: NotesLane = BridgeQueue.notes, eventKit: DispatchQueue = BridgeQueue.eventKit,
+    init(notes: NotesLane = BridgeQueue.notes,
+         lane: @escaping (String) -> DispatchQueue? = BridgeQueue.lane(forTool:),
          readBudget: TimeInterval = 15, writeBudget: TimeInterval = 45,
          jobBudget: TimeInterval = Watchdog.ceiling) {
         self.notes = notes
-        self.eventKit = eventKit
+        self.lane = lane
         self.readBudget = readBudget
         self.writeBudget = writeBudget
         self.jobBudget = jobBudget
+    }
+
+    /// One queue for every non-Notes tool: the shape tests use to block a lane.
+    convenience init(notes: NotesLane, eventKit: DispatchQueue,
+                     readBudget: TimeInterval = 15, writeBudget: TimeInterval = 45,
+                     jobBudget: TimeInterval = Watchdog.ceiling) {
+        self.init(notes: notes, lane: { BridgeQueue.lane(forTool: $0) == nil ? nil : eventKit },
+                  readBudget: readBudget, writeBudget: writeBudget, jobBudget: jobBudget)
     }
 
     func budget(tool: String, arguments: JSONObject = [:]) -> TimeInterval {
         Auth.requiredScopes(forTool: tool, arguments: arguments) == [.read] ? readBudget : writeBudget
     }
 
-    func submit(_ msg: JSONObject, work: @escaping () -> JSONObject?,
+    /// `unavailable` builds the reply for a call that missed its deadline:
+    /// whether it was Notes, whether work had started, and the deadline itself
+    /// so a started read can be adopted as a job.
+    func submit(_ msg: JSONObject, caller: String? = nil, work: @escaping () -> JSONObject?,
                 backgroundJob: Bool = false,
+                cancelled: @escaping () -> Bool = { false },
                 beforeStart: @escaping () -> Bool = { true },
-                unavailable: @escaping (_ notes: Bool, _ started: Bool) -> JSONObject,
+                unavailable: @escaping (_ notes: Bool, _ started: Bool, _ call: CallDeadline) -> JSONObject,
                 completion: @escaping (JSONObject?) -> Void) {
         let tool = msg.string("method") == "tools/call" ? msg.object("params")?.string("name") : nil
         // Metadata and health checks do no application work and never queue behind it.
@@ -137,31 +231,35 @@ final class CallDispatcher {
         let background = backgroundJob || parent?.isBackground == true
         let seconds = background ? jobBudget
             : budget(tool: tool, arguments: MCPServer.arguments(in: msg.object("params") ?? [:]))
-        let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background)
+        let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background, cancelled: cancelled)
         let timeout = DispatchWorkItem {
-            if let started = call.expire() { completion(unavailable(isNotes, started)) }
+            if let started = call.expire() { completion(unavailable(isNotes, started, call)) }
         }
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
-        // Orchestration waits on child replies without occupying a framework lane.
-        let queue = isNotes || tool.hasPrefix("bridge_") ? workers
-            : eventKit
+        // Waiting for the Notes lane must leave time to do the work.
+        let waitUntil = Date().addingTimeInterval(max(0, call.remaining - 1))
+        let owner = BridgeTools.owner(caller)
+        let queue = lane(tool) ?? workers
         queue.async {
             guard call.begin() else { return }
             call.withContext {
                 let admittedWork: () -> JSONObject? = {
+                    call.markStarted()
                     guard beforeStart() else { return nil }
                     return work()
                 }
                 let reply: JSONObject?
                 if isNotes {
-                    do { reply = try self.notes.perform(admittedWork) }
-                    catch { reply = unavailable(true, false) }
+                    do { reply = try self.notes.perform(waitingAs: owner, until: waitUntil, admittedWork) }
+                    catch { reply = unavailable(true, false, call) }
                 } else {
                     reply = admittedWork()
                 }
                 if call.finish() {
                     timeout.cancel()
                     completion(reply)
+                } else {
+                    call.deliverLate(reply)
                 }
             }
         }
