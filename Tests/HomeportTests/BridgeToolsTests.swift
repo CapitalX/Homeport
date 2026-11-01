@@ -224,6 +224,12 @@ final class BridgeToolsTests: XCTestCase {
 
     // MARK: - Load and watchdog
 
+    func testUptimeIncludesTimeBeforeTheFirstSnapshot() throws {
+        BridgeLoad.start()
+        Thread.sleep(forTimeInterval: 1.1)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(BridgeLoad.snapshot().int("uptimeSeconds")), 1)
+    }
+
     func testTheCallInFlightIsVisibleWhileItRunsAndClearedAfter() {
         let msg: JSONObject = ["method": "tools/call", "params": ["name": "notes_read"] as JSONObject]
         let errorsBefore = BridgeLoad.snapshot().int("errors") ?? 0

@@ -28,6 +28,7 @@ Disclaim.reexecIfNeeded()
 // re-exec propagates the environment explicitly, so a var is guaranteed to
 // survive it. Note the listener is created AFTER the re-exec above -- binding a
 // socket before it would leave it in the discarded first image.
+BridgeLoad.start()
 Log.info("starting homeport (pid \(getpid()))")
 BridgeQueue.background.async { NotesDatabase.sweepStaleCopies() }
 let server = MCPServer()
