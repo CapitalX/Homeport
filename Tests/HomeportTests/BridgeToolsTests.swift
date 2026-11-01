@@ -80,6 +80,61 @@ final class BridgeToolsTests: XCTestCase {
 
     // MARK: - bridge_job
 
+    func testJobWaitWakesEveryWaiterPromptlyForEveryTerminalState() throws {
+        let cases: [(JobStore.State, Bool)] = [(.done, false), (.failed, false),
+                                              (.cancelled, false), (.cancelled, true)]
+        for (state, queuedCancel) in cases {
+            let store = JobStore()
+            let (job, _) = try store.create(tool: "bridge_ping", owner: "stdio")
+            if !queuedCancel { XCTAssertTrue(store.markRunning(job.id)) }
+            let returned = expectation(description: "waiters returned for \(state)")
+            returned.expectedFulfillmentCount = 2
+            for _ in 0..<2 {
+                DispatchQueue.global().async {
+                    do {
+                        let finished = try store.wait(job.id, owner: "stdio", seconds: 2)
+                        XCTAssertEqual(finished.state, state)
+                        let ended = try XCTUnwrap(finished.finished)
+                        XCTAssertLessThan(Date().timeIntervalSince(ended), 0.05)
+                    } catch {
+                        XCTFail("\(error)")
+                    }
+                    returned.fulfill()
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                if state == .cancelled {
+                    _ = try? store.cancel(job.id, owner: "stdio")
+                    if queuedCancel { return }
+                }
+                store.finish(job.id, text: state == .cancelled ? "CANCELLED: stopped" : "{}",
+                             isError: state != .done)
+            }
+            wait(for: [returned], timeout: 3)
+        }
+    }
+
+    func testJobWaitTimeoutReturnsTheUnfinishedJob() throws {
+        let store = JobStore()
+        let (job, _) = try store.create(tool: "bridge_ping", owner: "stdio")
+        XCTAssertTrue(store.markRunning(job.id))
+        let (other, _) = try store.create(tool: "bridge_ping", owner: "stdio")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            store.finish(other.id, text: "{}", isError: false)
+        }
+        for seconds in [-1, 0, 1] {
+            let started = Date()
+            let pending = try store.wait(job.id, owner: "stdio", seconds: seconds)
+            let elapsed = Date().timeIntervalSince(started)
+            XCTAssertEqual(pending.state, .running)
+            XCTAssertNil(pending.finished)
+            XCTAssertGreaterThanOrEqual(elapsed, TimeInterval(max(0, seconds)))
+            XCTAssertLessThan(elapsed, TimeInterval(max(0, seconds)) + 0.5)
+        }
+        XCTAssertThrowsError(try store.wait(job.id, owner: "http:other", seconds: 1))
+        XCTAssertThrowsError(try store.wait("missing", owner: "stdio", seconds: 1))
+    }
+
     private func waitForJob(_ id: String) throws {
         let finished = expectation(description: "job completed")
         DispatchQueue.global().async {
