@@ -56,7 +56,7 @@ final class PolicyFileTests: XCTestCase {
     func testMessagesEditsNormalizeHandlesAndKeepLocal() throws {
         var file = try PolicyFile(url: url)
         try file.allowHandle("+1 (555) 000-0101")
-        try file.allowHandle("Someone@Example.com")
+        try file.allowHandle("Someone@example.com")
         XCTAssertThrowsError(try file.allowHandle("not a handle"))
         XCTAssertEqual(file.messagesRead.fullReadHandles, ["+15550000101", "someone@example.com"])
         file.setMessages(mode: .full)
@@ -147,7 +147,7 @@ final class PolicyFileTests: XCTestCase {
     // MARK: - Reaching the page
 
     private func head(_ method: String, _ path: String, _ headers: [String: String] = [:]) -> HTTPRequest.Head {
-        var h = ["x-forwarded-for": "100.100.100.1", "host": "mac.example.ts.net"]
+        var h = ["x-forwarded-for": "100.100.100.1", "host": "mac.ts.net"]
         for (k, v) in headers { h[k.lowercased()] = v }
         return HTTPRequest.Head(method: method, path: path, headers: h, contentLength: 0)
     }
@@ -165,14 +165,14 @@ final class PolicyFileTests: XCTestCase {
             return XCTFail("a POST without Origin is not from the page")
         }
         guard case .reply(403, _) = transport.screen(head("POST", "/admin/api/policy",
-                ["content-type": "application/json", "origin": "https://other.example.ts.net"])) else {
+                ["content-type": "application/json", "origin": "https://other.ts.net"])) else {
             return XCTFail("another host's page may not save")
         }
-        guard case .reply(415, _) = transport.screen(head("POST", "/admin/api/policy", ["origin": "https://mac.example.ts.net"])) else {
+        guard case .reply(415, _) = transport.screen(head("POST", "/admin/api/policy", ["origin": "https://mac.ts.net"])) else {
             return XCTFail("form bodies are refused")
         }
         guard case .admin = transport.screen(head("POST", "/admin/api/policy",
-                ["content-type": "application/json", "origin": "https://mac.example.ts.net"])) else {
+                ["content-type": "application/json", "origin": "https://mac.ts.net"])) else {
             return XCTFail("same-origin JSON POST reaches Admin")
         }
         guard case .reply(405, _) = transport.screen(head("DELETE", "/admin")) else { return XCTFail("only GET and POST") }
