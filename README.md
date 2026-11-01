@@ -1,6 +1,6 @@
 # 🏠 Homeport - An Apple MCP Server
 
-**Your Mac's Calendar, Reminders, Contacts, Notes, Messages and Voice Memos — available to your AI from any of your devices, with nothing exposed to the internet.**
+**Your Mac's Calendar, Reminders, Contacts, Notes, Messages, Voice Memos, Maps and files — available to your AI from any of your devices, with nothing exposed to the internet.**
 
 Homeport is a Model Context Protocol server that runs headless on a Mac and answers from anywhere on your private Tailscale network.
 
@@ -88,19 +88,26 @@ Search across name, nickname, organization, job title, **email and phone** — p
 Create and append with HTML bodies, across every account and folder. Search returns metadata and snippets; full bodies require an explicit read, so a broad query can't accidentally dump your entire notes database into a context window. Individual folders can be marked **write-only** (see [Security](#-security-model)).
 
 ### 💬 Messages
-Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text. Sending is supported but deliberately gated behind an explicit recipient allowlist.
+Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
 
 ### 🎙️ Voice Memos
-Reads the recordings library **read-only**, copying the Core Data store to a temp directory rather than opening it in place. iPhone recordings carry a transcript iOS generated on-device — Homeport parses it out of the QuickTime metadata atom, with word-level timings. Recordings without an embedded transcript return an error; Homeport never generates transcripts.
+Reads the recordings library **read-only**, copying the Core Data store to a temp directory rather than opening it in place. iPhone recordings carry a transcript iOS generated on-device — Homeport parses it out of the QuickTime metadata atom, with word-level timings. Recordings without an embedded transcript return an error; Homeport never generates transcripts. A recording's audio can be exported into one of the configured file roots.
+
+### 🗺️ Maps
+Places, addresses and travel times through MapKit: "coffee near the office", "how long to the dentist from here", geocoding both ways. No permission prompt; needs the Mac to be online.
+
+### 📁 Files
+List, search (Spotlight, by name or content), recent files and the text of plain-text files and PDFs — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
 
 ## 🛠️ Available Tools
 
-**33 tools** (`bridge_ping` reports the live count as `toolCount`). Every one is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored.
+`bridge_ping` reports the live tool count as `toolCount`. Every tool is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored. Every list tool takes `fields` (the keys to return per row, `id` always kept), every mutating tool takes `idempotencyKey`, and `tools/list` carries MCP annotations (`readOnlyHint`, `destructiveHint`) derived from the same scope tables the server enforces. Date arguments accept ISO 8601 with an offset, `2026-03-01T09:00` / `2026-03-01 09:00` in the server's zone (reported by `bridge_ping` as `timeZone`), or a bare `2026-03-01`.
 
 ### Calendar
 | Tool | Description |
 |---|---|
 | `calendar_query` | List events in a date range, expanding recurring occurrences |
+| `calendar_freebusy` | Busy blocks and free gaps in a range; check a candidate window for conflicts |
 | `calendar_create_event` | Create an event — title, times, location, recurrence, alarms |
 | `calendar_update_event` | Update by id; `span` controls this-occurrence vs this-and-future |
 | `calendar_delete_event` | Delete by id; requires `confirmDelete` |
@@ -123,21 +130,25 @@ Reads the recordings library **read-only**, copying the Core Data store to a tem
 | Tool | Description |
 |---|---|
 | `contacts_query` | Search name, nickname, org, job title, email, phone |
-| `contacts_create` | Create with phones, emails, URLs, birthday |
+| `contacts_create` | Create with phones, emails, URLs, postal addresses, birthday |
 | `contacts_update` | Add/remove semantics; reachability edits need confirmation |
 | `contacts_delete` | Delete by id; irreversible, requires confirmation |
 | `contacts_duplicates` | Group likely-duplicate contacts by phone or email |
 | `contacts_merge` | Merge into one surviving contact, union of all fields |
-| `contacts_groups` | List Contacts groups (read-only) |
+| `contacts_groups` | List groups and members; create, rename, add/remove members; delete requires `confirmDelete` |
+| `contacts_me` | The owner's own card: "my address", "my work email" |
+| `contacts_vcard` | Export contacts as vCard text |
 
 ### Notes
 | Tool | Description |
 |---|---|
-| `notes_folders` | List folders across accounts, with note counts |
+| `notes_folders` | List folders across accounts, with note counts; create or rename a folder |
 | `notes_query` | Search by title and body — metadata and snippet only |
 | `notes_read` | Read one note's full body, plain text or HTML |
 | `notes_create` | Create a note in an existing folder, HTML body |
 | `notes_append` | Append HTML to an existing note |
+| `notes_update` | Move a note to another folder, rename it, or replace its body (`confirmReplace`) |
+| `notes_attachments` | What is attached to a note: ids, names, content identifiers |
 
 Notes reads use a private, read-only copy of `NoteStore.sqlite` and its WAL/SHM files.
 The copy is refreshed when file timestamps or sizes change; unchanged reads reuse the
@@ -174,14 +185,44 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 ### Messages
 | Tool | Description |
 |---|---|
-| `messages_query` | Read history newest-first, with tapbacks and group context |
+| `messages_query` | Read history newest-first, with tapbacks, group context and contact names; filter by handle, thread, text or instant; optional attachment paths |
+| `messages_chats` | Conversations by recency with unread counts, last message and who sent it; `awaitingReply` for threads waiting on you |
 | `messages_send` | Send an iMessage — allowlisted recipients only |
+
+What `messages_query` and `messages_chats` return is set on the Mac, not by the caller:
+
+```bash
+./pipeline/messages-access.sh                  # show the mode
+./pipeline/messages-access.sh mode heartbeat   # who wrote and when, never what
+./pipeline/messages-access.sh allow +15555550100   # ...except this person, in full
+./pipeline/messages-access.sh mode off         # reads refuse outright
+```
+
+In heartbeat mode every row keeps `date`, `direction`, `handle`, `contact` (when Contacts knows the handle), `isGroup`, `hasAttachments`, and has `text: null, redacted: true`. `search` is refused unless pinned to an enrolled handle, since a match would reveal the text. The policy file is re-read within two seconds of a change.
 
 ### Voice Memos
 | Tool | Description |
 |---|---|
 | `voicememos_list` | List recordings with metadata |
 | `voicememos_transcript` | Read an existing embedded transcript, with word-level timings when available |
+| `voicememos_export` | Copy a recording's audio into a configured file root |
+
+### Maps
+| Tool | Description |
+|---|---|
+| `maps_search` | Find places by natural-language query, optionally near a point |
+| `maps_geocode` | Address to coordinates, or coordinates to address |
+| `maps_directions` | Travel time, distance and steps between two places (driving, walking; transit estimate) |
+
+### Files
+| Tool | Description |
+|---|---|
+| `files_list` | List a folder inside the configured roots |
+| `files_search` | Spotlight search by name or content, inside the roots |
+| `files_recent` | Recently changed files inside the roots |
+| `files_read` | Text of a plain-text file or PDF, paged |
+
+File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
 
 ### Diagnostics
 | Tool | Description |
@@ -192,7 +233,9 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 | Tool | Description |
 |---|---|
 | `bridge_batch` | Run up to 25 tool calls in one request, in order; per-call results |
-| `bridge_job` | Start a tool in the background; poll `status`, read `result`, `list`, `cancel` |
+| `bridge_job` | Start a tool in the background; poll `status` (with `progress` and an optional `waitSeconds` long-poll), read `result`, `list`, `cancel` (a running bulk tool or batch stops at its next item) |
+
+A direct read that outlives its 15-second deadline is **promoted** to a job instead of being thrown away: the timeout reply names the `jobId`, the work keeps running on its lane, and `bridge_job result` returns what it produced. Over HTTP, finished jobs are also written to `~/Library/Application Support/homeport/jobs/` so a watchdog restart does not lose a long batch's answer. On stdio, a call that carries a `progressToken` receives `notifications/progress` lines from bulk tools and batches.
 
 A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
 `idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
@@ -253,9 +296,13 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
     "my-phone":  { "address": "100.100.100.101", "scopes": ["read"] }
   },
   "readBlockedNoteFolders": ["Private"],
-  "allowedRecipients": ["+15555550100"]
+  "allowedRecipients": ["+15555550100"],
+  "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"] },
+  "filesRoots": ["~/Documents", "~/Desktop/Shared"]
 }
 ```
+
+`messagesRead` and `filesRoots` are enforced on every transport, stdio included, like the Notes read block and the recipient allowlist. Edits to `policy.json` take effect within two seconds; no restart.
 
 Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no scopes it enrolls **read-only**. A missing or malformed policy **rejects everything** — it fails closed.
 
@@ -353,7 +400,7 @@ codesign -d --entitlements - bin/Homeport.app
 
 **Notes is busy after a restart.** The first Apple Event has to launch Notes.app. HTTP warms Notes and EventKit/Contacts independently at startup and every ten minutes; `bridge_ping` with `warm:true` requests the same background pass and reports its progress as `warm`. Other tools keep answering. `bridge_ping.notesLane` reports `state` (`idle` or `busy`), `busySince` (ISO timestamp or null), and `lastCallMs` (last completed lane reservation, or null before the first one).
 
-**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. Notes returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event keeps its lane busy until the HTTP watchdog restarts the process, but cannot hold up the other domains.
+**Calls have deadlines.** Both HTTP and stdio allow 15 seconds for reads and 45 seconds for writes, including queue time. A read that has started and runs out of time is promoted to a background job and the reply names its `jobId`; a Notes call that could not get the lane returns `BUSY: Notes is busy, try again in a moment.`; other expired calls return `TIMEOUT:`. Calls that expire before starting never run. An already-running write may still complete: check its result before retrying, and reuse its `idempotencyKey` if supplied. A successful late result is cached for replay. The Notes lane remains busy until outstanding work returns; new Notes calls are refused immediately instead of accumulating. A permanently stuck Apple Event keeps its lane busy until the HTTP watchdog restarts the process, but cannot hold up the other domains.
 
 **Every call times out, but the Mac is up.** Ask `bridge_ping`: it answers even while another call has the bridge busy, and `load.inFlight` names the oldest outstanding call (including warm-up) and how long it has run, even after its reply times out. A call stuck past 20 minutes — longer than any tool is allowed — ends the process on purpose (`watchdog-exit` in the audit log) and launchd restarts it within seconds; a shorter stall is logged after a minute in `homeport.err.log`.
 
@@ -367,7 +414,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
 
-**Separate Notes lane.** Both transports share a dispatcher. EventKit, Contacts and ordinary tools keep the serial EventKit queue. Notes handlers, warm-up and Apple Events share a separate reservation. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs.
+**One lane per domain.** Both transports share a dispatcher. Calendar, Reminders (on its own `EKEventStore`), Contacts, Messages, Voice Memos, Maps and Files each run on their own serial queue, so a slow bulk reminders write never sits in front of a calendar read. Notes handlers, warm-up and Apple Events share a separate reservation that a caller may wait for once. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs. Results are compact JSON (`HOMEPORT_PRETTY_JSON=1` indents them).
 
 **One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a read-blocked folder or note are replaced with a generic refusal, since an AppleScript error can echo a note's title back.
 
