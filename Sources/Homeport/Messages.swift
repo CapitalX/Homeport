@@ -413,8 +413,8 @@ enum MessagesStore {
         WHERE j.chat_id = \(chatRow) AND m.item_type = 0
         ORDER BY m.date DESC LIMIT 1
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let stmt = statement else { return nil }
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return (bodyText(stmt, textColumn: 0, blobColumn: 1),
