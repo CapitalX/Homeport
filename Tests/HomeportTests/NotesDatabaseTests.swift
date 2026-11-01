@@ -7,7 +7,7 @@ final class NotesDatabaseTests: XCTestCase {
     private let uuid = "11111111-2222-3333-4444-555555555555"
     private func id(_ pk: Int) -> String { "x-coredata://\(uuid)/ICNote/p\(pk)" }
 
-    private final class Fixture {
+    final class Fixture {
         let directory: URL
         let url: URL
         let db: OpaquePointer

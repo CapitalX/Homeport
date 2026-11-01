@@ -341,6 +341,9 @@ final class MCPServer {
             respondTool(id, tool: name, args: args, caller: caller, started: started,
                         outcome: .result(raw), fields: fields,
                         recordAs: mutating ? idempotencyKey : nil, send)
+        } catch let refusal as NotesLane.Refusal {
+            respondTool(id, tool: name, args: args, caller: caller, started: started,
+                        outcome: .unavailable(refusal.message + " The AppleScript fallback did not start."), send)
         } catch let error as ToolError {
             respondTool(id, tool: name, args: args, caller: caller, started: started,
                         outcome: .failure(error.message, error.hint), send)

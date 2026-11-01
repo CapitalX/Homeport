@@ -24,12 +24,12 @@ final class CallDispatcherTests: XCTestCase {
         let release = DispatchSemaphore(value: 0)
         let notesReply = expectation(description: "Notes finished")
         let others = ["calendar_query", "reminders_query", "contacts_query", "voicememos_list", "messages_query", "bridge_ping"]
-        let server = MCPServer(tools: [tool("notes_folders") { _ in
+        let server = MCPServer(tools: [tool("notes_attachments") { _ in
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
             return ["folders": []]
         }] + others.map { name in tool(name) { _ in ["ok": true] } })
-        server.dispatch(message("notes_folders"), dispatcher: lane) { _ in notesReply.fulfill() }
+        server.dispatch(message("notes_attachments"), dispatcher: lane) { _ in notesReply.fulfill() }
         wait(for: [entered], timeout: 1)
         defer { release.signal() }
         XCTAssertEqual(lane.notes.status.string("state"), "busy")
@@ -58,14 +58,14 @@ final class CallDispatcherTests: XCTestCase {
         timedOut.assertForOverFulfill = true
         let release = DispatchSemaphore(value: 0)
         let returned = DispatchSemaphore(value: 0)
-        let server = MCPServer(tools: [tool("notes_folders") { _ in
+        let server = MCPServer(tools: [tool("notes_attachments") { _ in
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
             returned.signal()
             return ["folders": []]
-        }, tool("notes_query") { _ in ["notes": []] }])
+        }, tool("notes_query") { _ in try CallDeadline.performNotes { ["notes": []] } }])
         let started = Date()
-        server.dispatch(message("notes_folders"), dispatcher: lane) { result in
+        server.dispatch(message("notes_attachments"), dispatcher: lane) { result in
             // A started read that misses its deadline keeps running as a job.
             XCTAssertTrue(self.text(result).contains("BUSY: Notes is slow"), self.text(result))
             XCTAssertTrue(self.text(result).contains("background job"), self.text(result))
@@ -79,7 +79,7 @@ final class CallDispatcherTests: XCTestCase {
         XCTAssertEqual(lane.notes.status.string("state"), "stuck", "timeout must not release an outstanding Apple Event")
         let busy = expectation(description: "busy without entering handler")
         server.dispatch(message("notes_query"), dispatcher: lane) { result in
-            XCTAssertTrue(self.text(result).contains("This call did not start"))
+            XCTAssertTrue(self.text(result).contains("The AppleScript fallback did not start"))
             busy.fulfill()
         }
         wait(for: [busy], timeout: 1)

@@ -10,6 +10,10 @@ import Foundation
 final class NotesLane {
     static let busyMessage = "BUSY: Notes is busy, try again in a moment."
     static let stuckMessage = "BUSY: Notes is not responding. Try again in a moment."
+    enum Refusal: Error {
+        case busy, stuck
+        var message: String { self == .stuck ? NotesLane.stuckMessage : NotesLane.busyMessage }
+    }
     private let execution = NSRecursiveLock()
     private let stateLock = NSLock()
     private var depth = 0
@@ -31,19 +35,19 @@ final class NotesLane {
             stateLock.lock()
             let stuck = activeCall?.remaining == 0
             stateLock.unlock()
-            guard !stuck else { throw ToolError(Self.stuckMessage) }
+            guard !stuck else { throw Refusal.stuck }
         }
         if !acquired, let caller, let deadline, deadline > Date() {
             stateLock.lock()
             let admitted = waiting.insert(caller).inserted
             stateLock.unlock()
-            guard admitted else { throw ToolError(Self.busyMessage) }
+            guard admitted else { throw Refusal.busy }
             acquired = execution.lock(before: deadline)
             stateLock.lock()
             waiting.remove(caller)
             stateLock.unlock()
         }
-        guard acquired else { throw ToolError(Self.busyMessage) }
+        guard acquired else { throw Refusal.busy }
         stateLock.lock()
         if depth == 0 {
             since = Date()
@@ -67,6 +71,11 @@ final class NotesLane {
     }
 
     /// Whether anything has asked for Notes recently; drives the adaptive warm-up.
+    func recordUse() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        lastUsed = Date()
+    }
+
     func usedWithin(_ seconds: TimeInterval) -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return lastUsed.map { Date().timeIntervalSince($0) < seconds } ?? false
@@ -93,14 +102,19 @@ final class CallDeadline {
     private let parent: CallDeadline?
     private let cancelled: () -> Bool
     let isBackground: Bool
+    private let notesLane: NotesLane?
+    private let notesOwner: String?
     private static let contextKey = "dev.homeport.callDeadline"
 
     init(seconds: TimeInterval, parent: CallDeadline? = nil, isBackground: Bool = false,
+         notesLane: NotesLane? = nil, notesOwner: String? = nil,
          cancelled: @escaping () -> Bool = { false }) {
         end = min(.now() + seconds, parent?.end ?? .distantFuture)
         self.parent = parent
         self.cancelled = cancelled
         self.isBackground = isBackground || parent?.isBackground == true
+        self.notesLane = notesLane
+        self.notesOwner = notesOwner
     }
 
     var remaining: TimeInterval {
@@ -117,7 +131,7 @@ final class CallDeadline {
         return !replied && DispatchTime.now() < end
     }
 
-    /// Real work is about to begin (the lane is held). Before this, a timeout
+    /// Real work is about to begin (database reads need no Notes lane). Before this, a timeout
     /// reports "did not start" and nothing can be promoted to a job.
     func markStarted() {
         lock.lock(); started = true; lock.unlock()
@@ -180,6 +194,18 @@ final class CallDeadline {
 
     static func check() throws { try current?.checkRemaining() }
 
+    /// Database reads reserve Notes only when they need an Apple Event.
+    static func performNotes<T>(_ work: () throws -> T) throws -> T {
+        try check()
+        let call = current
+        let until = call.map { Date().addingTimeInterval(max(0, $0.remaining - 1)) }
+        return try (call?.notesLane ?? BridgeQueue.notes).perform(
+            waitingAs: call?.notesOwner, until: until) {
+                try check()
+                return try work()
+            }
+    }
+
     func checkRemaining() throws {
         if isCancelled {
             throw ToolError("CANCELLED: This job was cancelled. Work already done was not undone.")
@@ -191,7 +217,7 @@ final class CallDeadline {
 }
 
 /// Used by BOTH transports. Every tool family runs on its own serial lane
-/// (`BridgeQueue.lane(forTool:)`); Notes work takes the reservation lane and
+/// (`BridgeQueue.lane(forTool:)`); Notes Apple Events take the reservation lane and
 /// the bridge tools run on concurrent workers. Ping never waits for any lane.
 final class CallDispatcher {
     static let shared = CallDispatcher()
@@ -239,11 +265,17 @@ final class CallDispatcher {
         // Metadata and health checks do no application work and never queue behind it.
         guard let tool else { completion(work()); return }
         let isNotes = tool.hasPrefix("notes_")
+        let arguments = MCPServer.arguments(in: msg.object("params") ?? [:])
+        let databaseRead = tool == "notes_query"
+            || (tool == "notes_read" && arguments.bool("html") != true)
+            || (tool == "notes_folders" && (arguments.string("action") ?? "list") == "list")
         let parent = CallDeadline.current
         let background = backgroundJob || parent?.isBackground == true
         let seconds = background ? jobBudget
-            : budget(tool: tool, arguments: MCPServer.arguments(in: msg.object("params") ?? [:]))
-        let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background, cancelled: cancelled)
+            : budget(tool: tool, arguments: arguments)
+        let owner = BridgeTools.owner(caller)
+        let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background,
+                                notesLane: notes, notesOwner: owner, cancelled: cancelled)
         let timeout = DispatchWorkItem {
             if let started = call.expire() {
                 completion(unavailable(isNotes ? NotesLane.busyMessage : nil, started, call))
@@ -252,7 +284,6 @@ final class CallDispatcher {
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
         // Waiting for the Notes lane must leave time to do the work.
         let waitUntil = Date().addingTimeInterval(max(0, call.remaining - 1))
-        let owner = BridgeTools.owner(caller)
         let queue = lane(tool) ?? workers
         queue.async {
             guard call.begin() else { return }
@@ -260,14 +291,14 @@ final class CallDispatcher {
                 let admittedWork: () -> JSONObject? = {
                     call.markStarted()
                     guard beforeStart() else { return nil }
+                    if isNotes { self.notes.recordUse() }
                     return work()
                 }
                 let reply: JSONObject?
-                if isNotes {
+                if isNotes && !databaseRead {
                     do { reply = try self.notes.perform(waitingAs: owner, until: waitUntil, admittedWork) }
                     catch {
-                        let message = (error as? ToolError)?.message == NotesLane.stuckMessage
-                            ? NotesLane.stuckMessage : NotesLane.busyMessage
+                        let message = (error as? NotesLane.Refusal)?.message ?? NotesLane.busyMessage
                         reply = unavailable(message, false, call)
                     }
                 } else {
