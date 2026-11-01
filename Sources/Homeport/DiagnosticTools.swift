@@ -56,6 +56,8 @@ enum DiagnosticTools {
             let roots = FilesPolicy.roots(from: policy.filesRoots)
             capabilities["files"] = roots.isEmpty ? "off (no filesRoots in policy.json)" : "ok (\(roots.count) root(s))"
             capabilities["maps"] = "ok (no grant needed; requires network)"
+            capabilities["localModel"] = (policy.localModel.isConfigured ? "configured (not wired yet)" : "not configured")
+                + (Keychain.hasToken() ? "; token in keychain" : "")
 
             let dispatcher = CallDispatcher.shared
             return [

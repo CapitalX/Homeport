@@ -145,8 +145,11 @@ enum NoteFolders {
     }
 
     /// Fall back to a breadth-first app walk, without costly per-folder counts.
-    static func enumerate() throws -> [NoteFolder] {
-        if let snapshot = NotesDatabase.shared.available() { return from(snapshot) }
+    /// `includeHidden` is for the settings page only, which must show a hidden
+    /// folder to let the owner unhide it; no tool passes it.
+    static func enumerate(includeHidden: Bool = false) throws -> [NoteFolder] {
+        let hidden = includeHidden ? [] : NoteGuard.hiddenFolders
+        if let snapshot = NotesDatabase.shared.available() { return from(snapshot, hidden: hidden) }
         let sep = NotesStore.quote(NotesStore.separator)
         let rs = NotesStore.quote(NotesStore.recordSeparator)
         let source = """
@@ -185,7 +188,6 @@ enum NoteFolders {
                        parentId: f[3].isEmpty ? nil : f[3],
                        noteCount: nil)
         }
-        let hidden = NoteGuard.hiddenFolders
         return build(rows).filter { !NoteGuard.matches(folder: $0.path, blocked: hidden) && !hidden.contains($0.id) }
     }
 }

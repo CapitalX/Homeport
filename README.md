@@ -303,6 +303,22 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
 }
 ```
 
+### The settings page
+
+Enroll one of your own devices with `admin` and open `https://<your-mac>.<your-tailnet>.ts.net/admin` from it. The page shows the hidden Notes folders (with a picker of every folder on the Mac), the Messages read mode and the people read in full (a picker of your contacts by group, plus recent conversations, searchable by name or number), and the local model block. One full-width Save writes `policy.json` through the same code as the `policy` subcommand; a yellow toast stays up while something is unsaved, green and red ones report the result. No MCP tool can reach the page: it needs the `admin` scope on an enrolled node, a same-origin JSON POST to save, and it is audited by shape (counts and mode, never a folder name or a handle).
+
+The same edits from a shell on the Mac:
+
+```bash
+bin/Homeport.app/Contents/MacOS/Homeport policy show
+bin/Homeport.app/Contents/MacOS/Homeport policy hide-folder "Work/Compensation"
+bin/Homeport.app/Contents/MacOS/Homeport policy messages allow +15555550100
+bin/Homeport.app/Contents/MacOS/Homeport policy local endpoint http://127.0.0.1:11434/v1
+bin/Homeport.app/Contents/MacOS/Homeport policy local token      # reads it from stdin into the keychain
+```
+
+The local model block (`localModel` in `policy.json`: `endpoint`, `headerName`, `headerValue`; the bearer token in the login keychain under `dev.homeport.bridge.local-model`) is saved and reported by `bridge_ping` but nothing routes to it yet.
+
 `hiddenNoteFolders` also accepts a plain list. `messagesRead`, `hiddenNoteFolders` and `filesRoots` are enforced on every transport, stdio included, like the recipient allowlist. Edits to `policy.json` take effect within two seconds; no restart. The `local` flags are reserved: they are parsed and reported by `bridge_ping` but nothing acts on them yet. They are the switch for a future local model that would be allowed to see hidden folders and read messages in full while remote callers stay on the heartbeat. (A `readBlockedNoteFolders` key from an older policy is still read, and those folders are now hidden rather than write-only.)
 
 Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no scopes it enrolls **read-only**. A missing or malformed policy **rejects everything** — it fails closed.
@@ -313,6 +329,7 @@ Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no 
 | `write` | create and update, and delete one item (a reminder, an event) |
 | `message` | send iMessages, only to `allowedRecipients` |
 | `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
+| `admin` | open the settings page at `/admin` and change this policy file; your own devices only |
 
 `destroy` is separate from `write`: whole-container deletion and merging need an explicit device scope as well as the tool confirmation flag.
 

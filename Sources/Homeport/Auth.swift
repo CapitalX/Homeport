@@ -22,6 +22,7 @@ enum Auth {
         case write    // create/update, and deleting one item
         case message  // send an iMessage (outward-facing, so it stands alone)
         case destroy  // delete or merge a whole calendar, list or contact; bulk deletes
+        case admin    // the /admin settings page: edit policy.json itself. Never granted by a tool.
     }
 
     /// What `add-device.sh` grants when no scopes are given. Read-only: every
@@ -148,6 +149,26 @@ enum Auth {
         /// Directories the `files_*` tools (and `voicememos_export`) may touch.
         /// Empty means none: the file tools fail closed.
         let filesRoots: [String]
+        /// Where a future local model lives. Saved by the settings page and
+        /// the `policy` subcommand, reported by `bridge_ping`; nothing routes
+        /// to it yet.
+        let localModel: LocalModel
+    }
+
+    /// `localModel` in policy.json: `{endpoint, headerName, headerValue}`. The
+    /// bearer token is never here; it lives in the keychain (`Keychain`).
+    struct LocalModel: Equatable {
+        var endpoint = ""
+        var headerName = ""
+        var headerValue = ""
+
+        static let none = LocalModel()
+        var isConfigured: Bool { !endpoint.isEmpty }
+        var json: JSONObject {
+            var o: JSONObject = ["endpoint": endpoint]
+            if !headerName.isEmpty { o["headerName"] = headerName; o["headerValue"] = headerValue }
+            return o
+        }
     }
 
     /// `hiddenNoteFolders` in policy.json: a list of names or paths, or an
@@ -242,7 +263,7 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], hiddenNotes: .none,
-                          allowedRecipients: [], messagesRead: .heartbeat, filesRoots: [])
+                          allowedRecipients: [], messagesRead: .heartbeat, filesRoots: [], localModel: .none)
         }
         return parsePolicy(root)
     }
@@ -267,8 +288,29 @@ enum Auth {
             + ", \(recipients.count) allowed message recipient(s)"
             + ", messages read mode \(messagesRead.mode.rawValue)"
             + ", \(roots.count) files root(s)")
+        let local = root.object("localModel") ?? [:]
+        let localModel = LocalModel(endpoint: local.string("endpoint") ?? "",
+                                    headerName: local.string("headerName") ?? "",
+                                    headerValue: local.string("headerValue") ?? "")
         return Policy(allowedUsers: users, byAddress: byAddress, hiddenNotes: hidden,
-                      allowedRecipients: recipients, messagesRead: messagesRead, filesRoots: roots)
+                      allowedRecipients: recipients, messagesRead: messagesRead, filesRoots: roots,
+                      localModel: localModel)
+    }
+
+    /// The settings page: an enrolled node holding `admin`, owned by an allowed
+    /// user. There is no tool that reaches it, so a model has no route to
+    /// policy.json however it is steered.
+    static func authorizeAdmin(_ caller: TailnetIdentity.Caller, policy p: Policy = policy()) throws {
+        if let login = caller.userLogin, !p.allowedUsers.contains(login) {
+            throw Denial(status: 403, message: "Tailnet user '\(login)' is not permitted.")
+        }
+        guard let entry = p.byAddress[caller.address] else {
+            throw Denial(status: 403, message: "Tailnet node \(caller.address) is not enrolled.")
+        }
+        guard entry.scopes.contains(.admin) else {
+            throw Denial(status: 403, message: "Node '\(entry.node)' lacks the 'admin' scope. "
+                         + "On the Mac: ./pipeline/add-device.sh \(entry.node) read,write,admin")
+        }
     }
 
     /// `hiddenNoteFolders` as a list or as `{folders, local}`. The former key

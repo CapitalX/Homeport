@@ -19,6 +19,8 @@ import Network
 ///   POST   /mcp  → dispatch, reply application/json
 ///   GET    /mcp  → 405 (the spec permits declining to offer SSE)
 ///   DELETE /mcp  → 204
+///   /admin…      → the settings page and its two JSON calls (`Admin`), for
+///                  enrolled nodes holding the `admin` scope; no tool reaches it
 ///
 /// Connections dispatch through the shared lane/deadline layer after authorization.
 final class HTTPTransport {
@@ -157,6 +159,8 @@ final class HTTPTransport {
     enum Screening {
         case reply(Int, JSONObject?)
         case post(TailnetIdentity.Caller)
+        /// The settings page: identity resolved, scope checked later by `Admin`.
+        case admin(TailnetIdentity.Caller)
     }
 
     func screen(_ head: HTTPRequest.Head) -> Screening {
@@ -165,6 +169,32 @@ final class HTTPTransport {
         // drive this (audit F2).
         if let origin = head.header("origin"), !Self.originAllowed(origin, host: head.header("host")) {
             return .reply(403, ["error": "Origin not allowed: \(origin)"])
+        }
+
+        if Admin.handles(head.path) {
+            guard let caller = TailnetIdentity.resolve(
+                    userLogin: head.header("tailscale-user-login"),
+                    forwardedFor: head.header("x-forwarded-for")) else {
+                return .reply(401, ["error": "No Tailscale identity on this request."])
+            }
+            switch head.method {
+            case "GET":
+                return .admin(caller)
+            case "POST":
+                // A browser always sends Origin on a fetch POST; its absence or
+                // another host means the request did not come from this page.
+                guard let origin = head.header("origin"), Self.originAllowed(origin, host: head.header("host")) else {
+                    return .reply(403, ["error": "Settings changes must come from the settings page itself."])
+                }
+                let mediaType = (head.header("content-type") ?? "").split(separator: ";").first
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+                guard mediaType == "application/json" else {
+                    return .reply(415, ["error": "POST JSON with Content-Type: application/json."])
+                }
+                return .admin(caller)
+            default:
+                return .reply(405, ["error": "Method not allowed: \(head.method)"])
+            }
         }
 
         guard head.path.hasPrefix("/mcp") else {
@@ -210,6 +240,11 @@ final class HTTPTransport {
         let caller: TailnetIdentity.Caller
         switch screen(req.head) {
         case .reply(let status, let json): return respond(conn, status: status, json: json)
+        case .admin(let c):
+            Admin.handle(req, caller: c) { [self] status, body, type in
+                respond(conn, status: status, body: body, contentType: type)
+            }
+            return
         case .post(let c): caller = c
         }
 
@@ -255,11 +290,19 @@ final class HTTPTransport {
     }
 
     private func respond(_ conn: HTTPConn, status: Int, json: JSONObject?) {
+        respond(conn, status: status, body: json.map(JSON.line), contentType: json == nil ? nil : "application/json")
+    }
+
+    private func respond(_ conn: HTTPConn, status: Int, body: Data?, contentType: String?) {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
-        var bodyData = Data()
-        if let json {
-            bodyData = JSON.line(json)
-            head += "Content-Type: application/json\r\n"
+        let bodyData = body ?? Data()
+        if let contentType { head += "Content-Type: \(contentType)\r\n" }
+        // The settings page is the one HTML this server serves: never framed,
+        // never scripted from elsewhere.
+        if contentType?.hasPrefix("text/html") == true {
+            head += "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; "
+                + "font-src https://fonts.gstatic.com; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n"
+            head += "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
         }
         head += "Content-Length: \(bodyData.count)\r\n"
         head += "Connection: close\r\n\r\n"
