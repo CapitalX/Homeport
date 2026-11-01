@@ -1,14 +1,11 @@
 import Foundation
 
-/// A transcript plus where it came from, so callers can tell an Apple-generated
-/// transcript from one we produced locally.
+/// An existing Apple-generated transcript embedded in a recording.
 struct Transcript {
     enum Source: String {
         /// Extracted from the recording's embedded `com.apple.VoiceMemos.tsrp`
         /// metadata (transcribed on-device by iOS when the memo was recorded).
         case embedded
-        /// Produced on this Mac by the Speech framework.
-        case onDevice
     }
 
     let text: String

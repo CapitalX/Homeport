@@ -15,8 +15,7 @@ Package.resolved
 # not yours, and a committed pin would abort their very first build.
 deploy/signing-identity.pin
 
-# The operator's own voice-memo taxonomy. deploy/categories.example.json is the
-# shipped starting point; the real one lives in Application Support.
+# Legacy private operator configuration must never be committed.
 categories.json
 
 

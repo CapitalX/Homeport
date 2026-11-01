@@ -15,7 +15,6 @@ final class MCPServer {
     private let protocolVersionDefault = "2025-06-18"
     private let tools: [Tool]
     private let toolIndex: [String: Tool]
-    private let prompts: [PromptTemplate]
     private let dispatcher: CallDispatcher
 
     /// Exposed for bridge_ping, so the advertised count comes from the real
@@ -30,8 +29,8 @@ final class MCPServer {
     init(tools override: [Tool]? = nil, dispatcher: CallDispatcher = .shared) {
         self.dispatcher = dispatcher
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
-            + NotesTools.all + VoiceMemoTools.all + SummaryTools.all
-            + MessageTools.all + CircleBackTools.all + ShortcutsTools.all + DiagnosticTools.all + BridgeTools.all)
+            + NotesTools.all + VoiceMemoTools.all
+            + MessageTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool.
         //
         // It was accepted from the start (stripped in handleToolCall before the
@@ -55,7 +54,6 @@ final class MCPServer {
         }
         self.tools = all
         self.toolIndex = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
-        self.prompts = PromptTemplate.all
         if override == nil {
             MCPServer.registeredToolCount = all.count
             MCPServer.registeredToolNames = all.map { $0.name }
@@ -154,12 +152,6 @@ final class MCPServer {
             }
             if let reply { send(reply) }
 
-        case "prompts/list":
-            respond(id, result: ["prompts": prompts.map { $0.advertised }], send)
-
-        case "prompts/get":
-            handlePromptGet(id, params: msg.object("params") ?? [:], send)
-
         case "resources/list":
             respond(id, result: ["resources": [Any]()], send)
 
@@ -179,8 +171,7 @@ final class MCPServer {
         return [
             "protocolVersion": version,
             "capabilities": [
-                "tools": JSONObject(),
-                "prompts": JSONObject()
+                "tools": JSONObject()
             ],
             // One source of truth. This used to be a hardcoded "1.0.0" while
             // `bridge_ping` reported `Version.current` -- so a client that read
@@ -405,24 +396,6 @@ final class MCPServer {
         default:
             throw ToolError("`action` must be one of start, status, result, list, cancel.")
         }
-    }
-
-    private func handlePromptGet(_ id: Any?, params: JSONObject, _ send: Responder) {
-        let name = params.string("name") ?? ""
-        guard let prompt = prompts.first(where: { $0.name == name }) else {
-            respondError(id, code: -32602, message: "Unknown prompt: \(name)", send)
-            return
-        }
-        let args = params.object("arguments") ?? [:]
-        respond(id, result: [
-            "description": prompt.description,
-            "messages": [
-                [
-                    "role": "user",
-                    "content": ["type": "text", "text": prompt.render(args)]
-                ]
-            ]
-        ], send)
     }
 
     // MARK: - Output

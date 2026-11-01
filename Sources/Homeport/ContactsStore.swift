@@ -11,8 +11,8 @@ final class ContactsStore {
 
     private init() {
         // Contacts posts this for every change, this process's own included.
-        // `queue: nil`: the daemon's main thread runs no run loop (see
-        // ReminderObserver), so a main-queue delivery would never arrive.
+        // `queue: nil`: the daemon's main thread runs no run loop,
+        // so a main-queue delivery would never arrive.
         NotificationCenter.default.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: nil) {
             [weak self] _ in self?.invalidateContacts()
         }

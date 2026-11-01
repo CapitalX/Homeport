@@ -99,8 +99,7 @@ enum BridgeTools {
         name: "bridge_job",
         description: """
         Run a tool in the background and collect the result later, for calls that take longer than \
-        a client will wait: voicememos_transcribe, voicememos_summarize, shortcuts_run, reminders_route, \
-        or a bridge_batch. `action: start` \
+        a client will wait, such as a bridge_batch. `action: start` \
         with `tool` and `arguments` queues the call and returns a `jobId` at once; the call then \
         runs on its domain lane with the same checks and audit record. Background work has a \
         20-minute deadline including queue time, shared with any batch children; start/status \

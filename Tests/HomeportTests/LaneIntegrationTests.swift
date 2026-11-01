@@ -23,7 +23,7 @@ final class LaneIntegrationTests: XCTestCase {
 
     private func payload(_ result: JSONObject) throws -> JSONObject {
         let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
-        return try XCTUnwrap(LocalLLM.extractJSON(text), text)
+        return try XCTUnwrap(testPayload(text), text)
     }
 
     private func waitUntil(_ condition: @escaping () -> Bool) {
@@ -134,18 +134,18 @@ final class LaneIntegrationTests: XCTestCase {
         let queue = DispatchQueue(label: "test.long-job.eventkit")
         let lane = CallDispatcher(notes: NotesLane(), eventKit: queue,
                                   readBudget: 0.05, writeBudget: 0.05, jobBudget: 1)
-        let entered = expectation(description: "background summary entered")
+        let entered = expectation(description: "background write entered")
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
-        let server = MCPServer(tools: BridgeTools.all + [tool("voicememos_summarize") { _ in
+        let server = MCPServer(tools: BridgeTools.all + [tool("notes_create") { _ in
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
             try CallDeadline.check()
-            // Summary writes need EventKit; running this on EventKit would deadlock.
+            // A Notes operation can hop to EventKit without occupying that queue.
             return queue.sync { ["ok": true] }
         }], dispatcher: lane)
         let started = try payload(call(server, "bridge_job", ["action": "start", "tool": "bridge_batch",
-            "arguments": ["calls": [["tool": "voicememos_summarize"]]]]))
+            "arguments": ["calls": [["tool": "notes_create"]]]]))
         let id = try XCTUnwrap(started.string("jobId"))
         wait(for: [entered], timeout: 1)
         let elapsed = expectation(description: "transport budget passed")
@@ -156,7 +156,7 @@ final class LaneIntegrationTests: XCTestCase {
         waitUntil { (try? JobStore.shared.get(id, owner: "stdio"))?.state.isFinished == true }
         let result = try payload(call(server, "bridge_job", ["action": "result", "jobId": id]))
         XCTAssertEqual(result.string("state"), "done")
-        let batch = try XCTUnwrap(LocalLLM.extractJSON(result.string("result") ?? ""))
+        let batch = try XCTUnwrap(testPayload(result.string("result") ?? ""))
         XCTAssertEqual(batch.int("succeeded"), 1)
     }
 
@@ -164,7 +164,7 @@ final class LaneIntegrationTests: XCTestCase {
         let dispatcher = CallDispatcher()
         XCTAssertEqual(dispatcher.budget(tool: "bridge_batch", arguments: ["calls": [["tool": "notes_read"]]]), 15)
         XCTAssertEqual(dispatcher.budget(tool: "bridge_batch", arguments: ["calls": [["tool": "notes_create"]]]), 45)
-        XCTAssertEqual(dispatcher.budget(tool: "bridge_batch", arguments: ["calls": [["tool": "shortcuts_run"]]]), 45)
+        XCTAssertEqual(dispatcher.budget(tool: "bridge_batch", arguments: ["calls": [["tool": "contacts_delete"]]]), 45)
     }
 
     func testLoadTracksOverlappingCallsByToken() {

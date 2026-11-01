@@ -96,21 +96,11 @@ enum NoteFolders {
             + (near.isEmpty ? " Use notes_folders to list them." : " Did you mean: \(near.joined(separator: ", "))?"))
     }
 
-    /// Split "A/B/C" into components, rejecting empty ones.
-    static func components(_ path: String) throws -> [String] {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard !parts.isEmpty, !parts.contains(where: \.isEmpty) else {
-            throw ToolError("Folder path \"\(path)\" has an empty part. Write it like \"Projects/Ideas\".")
-        }
-        return parts
-    }
-
     // MARK: - Enumeration (cached)
 
-    /// Folder lookups happen on every targeted query, create and move. The
+    /// Folder lookups happen on every targeted query and create. The
     /// tree only changes when someone adds or renames a folder, so cache it
-    /// briefly and drop the cache on every folder write made here.
+    /// briefly and drop the cache on every Notes write.
     private static var cache: (at: Date, folders: [NoteFolder])?
     private static let ttl: TimeInterval = 30
     private static let lock = NSLock()

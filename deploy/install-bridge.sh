@@ -6,8 +6,7 @@
 # it with the right environment.
 #
 # Usage:
-#   ./deploy/install-bridge.sh                       # model runs on this Mac
-#   LLM_URL=http://other-host:1234/v1/chat/completions ./deploy/install-bridge.sh
+#   ./deploy/install-bridge.sh
 #   SERVE=1 ./deploy/install-bridge.sh               # also expose it on the tailnet via `tailscale serve`
 #
 # The bridge listens on a Unix socket only this user can open, and serves only
@@ -30,39 +29,6 @@ SOCK_DIR="$HOME/.homeport"
 SOCK="$SOCK_DIR/bridge.sock"
 
 [[ -x "$EXEC" ]] || { echo "No built app at $EXEC — run ./build.sh first." >&2; exit 1; }
-
-# LLM_URL is written only when set. Unset means "the model is on this Mac",
-# which is LocalLLM.swift's default.
-# Find the model server rather than assuming loopback.
-#
-# LocalLLM defaults to localhost:1234, but some setups bind the model server to
-# the TAILNET address only -- where that default is refused and every
-# summarize/route call fails with a connection error. Probe for it and write
-# whatever actually answers into the agent's environment.
-if [[ -z "${LLM_URL:-}" ]]; then
-    for host in 127.0.0.1 "$(/opt/homebrew/bin/tailscale ip -4 2>/dev/null | head -1)"; do
-        [[ -n "$host" ]] || continue
-        if curl -s -m 3 "http://$host:1234/v1/models" >/dev/null 2>&1; then
-            LLM_URL="http://$host:1234/v1/chat/completions"
-            echo "==> Found the local model at $host:1234"
-            break
-        fi
-    done
-fi
-LLM_ENTRY=""
-if [[ -n "${LLM_URL:-}" ]]; then
-    LLM_ENTRY="        <key>HOMEPORT_LLM_URL</key><string>${LLM_URL}</string>"
-else
-    echo "!! No local model found on :1234 — summarization and auto-routing will fail." >&2
-fi
-
-# Live inbox routing. Off unless asked for: a background process that moves a
-# person's reminders without being told to is not a default.
-ROUTE_ENTRY=""
-if [[ -n "${AUTO_ROUTE:-}" ]]; then
-    ROUTE_ENTRY="        <key>HOMEPORT_AUTO_ROUTE</key><string>1</string>"
-    echo "==> Auto-routing ENABLED (watching Inbox)"
-fi
 
 if [[ -n "${INSECURE_TCP:-}" ]]; then
     LISTEN_ENTRY="        <key>HOMEPORT_HTTP_PORT</key><string>${PORT}</string>
@@ -99,8 +65,6 @@ cat > "$PLIST" <<PLIST_EOF
     <key>EnvironmentVariables</key>
     <dict>
 ${LISTEN_ENTRY}
-${LLM_ENTRY}
-${ROUTE_ENTRY}
     </dict>
 
     <key>RunAtLoad</key><true/>
@@ -132,8 +96,6 @@ done
 echo "Installed $LABEL"
 echo "  exec: $EXEC"
 echo "  listen: $TARGET"
-echo "  llm:  ${LLM_URL:-NONE FOUND}"
-echo "  auto: $([[ -n "${AUTO_ROUTE:-}" ]] && echo enabled || echo disabled)"
 echo
 TS=""
 for c in "${TAILSCALE:-}" /opt/homebrew/bin/tailscale /usr/local/bin/tailscale "$(command -v tailscale 2>/dev/null || true)"; do

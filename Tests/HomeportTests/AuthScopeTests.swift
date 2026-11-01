@@ -1,18 +1,15 @@
 import XCTest
 @testable import Homeport
 
-/// Running a shortcut and destroying a whole container must never ride along
-/// with plain `write`: a client that reads other people's text can be steered
-/// into calling either, and neither can be undone.
+/// Destroying a whole container must never ride along with plain `write`.
 final class AuthScopeTests: XCTestCase {
 
     private let caller = TailnetIdentity.Caller(address: "100.100.100.100", userLogin: "owner@example")
 
-    private func policy(_ scopes: [String], shortcuts: [String] = []) -> Auth.Policy {
+    private func policy(_ scopes: [String]) -> Auth.Policy {
         Auth.parsePolicy([
             "allowedUsers": ["owner@example"],
             "nodes": ["laptop": ["address": "100.100.100.100", "scopes": scopes]],
-            "allowedShortcuts": shortcuts,
         ])
     }
 
@@ -29,43 +26,6 @@ final class AuthScopeTests: XCTestCase {
 
     func testNewDevicesAreReadOnlyByDefault() {
         XCTAssertEqual(Auth.defaultScopes, [.read])
-    }
-
-    // MARK: - shortcuts_run
-
-    func testWriteNoLongerRunsShortcuts() {
-        XCTAssertFalse(allowed(call("shortcuts_run", ["name": "Lights", "confirm": true]), ["read", "write"]))
-        XCTAssertTrue(allowed(call("shortcuts_run", ["name": "Lights", "confirm": true]), ["read", "run"]))
-    }
-
-    func testBuildingStaysWrite() {
-        XCTAssertTrue(allowed(call("shortcuts_build"), ["write"]))
-    }
-
-    func testShortcutAllowlistFailsClosed() {
-        XCTAssertThrowsError(try ShortcutsTools.checkAllowed("Lights", against: []))
-    }
-
-    func testOnlyListedShortcutsRun() throws {
-        let allowed = policy([], shortcuts: [" Lights ", ""]).allowedShortcuts
-        XCTAssertEqual(allowed, ["Lights"], "trimmed, empty entries dropped")
-        XCTAssertNoThrow(try ShortcutsTools.checkAllowed("Lights", against: allowed))
-        XCTAssertNoThrow(try ShortcutsTools.checkAllowed("  Lights\n", against: allowed))
-        XCTAssertThrowsError(try ShortcutsTools.checkAllowed("Unlock Door", against: allowed))
-        XCTAssertThrowsError(try ShortcutsTools.checkAllowed("lights", against: allowed),
-                             "case matters: Shortcuts keeps 'lights' and 'Lights' apart")
-    }
-
-    /// The allowlist is checked before `confirm`: setting the flag a model
-    /// controls gets an unlisted shortcut nowhere.
-    func testRunHandlerRefusesUnlistedNameBeforeAnythingElse() throws {
-        let saved = ShortcutsTools.allowedShortcuts
-        ShortcutsTools.allowedShortcuts = { ["Lights"] }
-        defer { ShortcutsTools.allowedShortcuts = saved }
-        let tool = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
-        XCTAssertThrowsError(try tool.handler(["name": "Unlock Door", "confirm": true])) { error in
-            XCTAssertTrue("\(error)".contains("allowedShortcuts"), "\(error)")
-        }
     }
 
     // MARK: - destroy

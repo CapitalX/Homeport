@@ -76,8 +76,8 @@ import json,sys
 try: d=json.load(sys.stdin)["result"]
 except Exception: print("__TRANSPORT_ERROR__"); sys.exit()
 text=d["content"][0]["text"]
-# Untrusted results arrive fenced in a nonce-delimited envelope. Unlike the
-# watcher, this client speaks HTTP to the shared daemon, so it cannot use
+# Untrusted results arrive fenced in a nonce-delimited envelope. This client
+# speaks HTTP to the shared daemon, so it cannot use
 # HOMEPORT_RAW -- that is a property of the server process and would
 # unwrap every other client too. Strip the fence here instead.
 lines=text.split("\n")
@@ -238,8 +238,8 @@ import json,subprocess
 r=subprocess.run(['curl','-s','-m','60','-X','POST','$ENDPOINT','-d',
   '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'],capture_output=True,text=True)
 t=json.loads(r.stdout)['result']['tools']
-need=['messages_send','notes_create','notes_append','notes_move','notes_folder','contacts_merge','contacts_delete',
-      'calendar_delete_event','reminders_create','calendar_create_event','voicememos_summarize']
+need=['messages_send','notes_create','notes_append','contacts_merge','contacts_delete',
+      'calendar_delete_event','reminders_create','calendar_create_event','notes_create']
 have={x['name'] for x in t if 'idempotencyKey' in x['inputSchema'].get('properties',{})}
 print('ok' if all(n in have for n in need) else 'missing: '+str([n for n in need if n not in have]))")
 [[ "$out" == "ok" ]] && green "idempotencyKey declared on all mutating tools" \

@@ -198,20 +198,6 @@ enum NotesStore {
             : "notes of f whose name contains \(q)"
     }
 
-    /// Just the note ids in a folder — no titles, no bodies.
-    ///
-    /// NoteGuard refreshes on a 60s TTL; it needs only folder membership.
-    /// Without a database, the fallback asks for ids in one app collection.
-    static func noteIds(inFolder folder: String) throws -> [String] {
-        if let snapshot = NotesDatabase.shared.available() {
-            return snapshot.notes.filter { NoteGuard.matches(folder: $0.folder.path, blocked: [folder]) || $0.folder.id == folder }.map(\.id)
-        }
-        try requireLeafPolicyForFallback(folder)
-        // Resolve the tree so a blocked parent protects nested notes too.
-        let folders = try NoteFolders.all().filter { NoteGuard.matches(folder: $0.path, blocked: [folder]) }
-        return try folders.flatMap { try NotesOrganize.noteIds(in: $0) }
-    }
-
     /// Full body of one note, as plain text or HTML.
     ///
     /// Every value is bound to a variable before use. AppleScript returns a

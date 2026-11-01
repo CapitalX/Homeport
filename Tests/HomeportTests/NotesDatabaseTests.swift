@@ -404,12 +404,7 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertEqual(out.bool("denied"), true)
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: note.title,
             folder: note.folder.id, account: nil, blockedFolders: ["Drafts"], isProtected: { _ in false }))
-        XCTAssertEqual(Auth.requiredScope(forTool: "notes_move"), .write)
-        for action in ["create", "rename"] {
-            XCTAssertEqual(Auth.requiredScope(forTool: "notes_folder", arguments: ["action": action]), .write)
-        }
-        let tool = try XCTUnwrap(NotesTools.all.first { $0.name == "notes_folder" })
-        XCTAssertThrowsError(try tool.handler(["action": "delete", "name": "Ideas"]))
+        XCTAssertEqual(Auth.requiredScope(forTool: "notes_append"), .write)
         XCTAssertThrowsError(try tool.handler(["action": "rename", "folder": "Ideas", "parent": "Drafts", "name": "New"]))
     }
 
@@ -498,12 +493,12 @@ final class NotesDatabaseTests: XCTestCase {
     }
 
     func testWriteAuditContainsIdentifiersAndActionsOnly() {
-        let move = AuditLog.detail(tool: "notes_move", args: ["noteId": id(100), "folder": "Ideas", "title": "Never log"])
-        XCTAssertEqual(move["noteId"] as? String, id(100))
-        XCTAssertNil(move["title"])
-        let folder = AuditLog.detail(tool: "notes_folder", args: ["action": "rename", "name": "Never log"])
-        XCTAssertEqual(folder["action"] as? String, "rename")
-        XCTAssertNil(folder["name"])
+        let append = AuditLog.detail(tool: "notes_append", args: ["noteId": id(100), "folder": "Ideas", "title": "Never log"])
+        XCTAssertEqual(append["noteId"] as? String, id(100))
+        XCTAssertNil(append["title"])
+        let folder = AuditLog.detail(tool: "calendar_calendars", args: ["action": "delete", "body": "Never log"])
+        XCTAssertEqual(folder["action"] as? String, "delete")
+        XCTAssertNil(folder["body"])
     }
 
     func testWarmSnapshotTiming() throws {
@@ -540,72 +535,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertEqual(snapshot.notes[0].identifier, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
     }
 
-
-    func testBulkMovesUseOnlyTargetedWritesAndPreservePartialResults() throws {
-        let fixture = try Fixture()
-        try fixture.note(100, folder: 10)
-        try fixture.note(101, folder: 10)
-        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
-        let dest = try NoteFolders.resolve("Ideas/Drafts", account: "Cloud", in: NoteFolders.from(snapshot))
-        var scripts: [String] = []
-        let result = try NotesOrganize.moveNotes(ids: [id(100), id(101)], to: dest, blocked: [], snapshot: snapshot) { script in
-            scripts.append(script)
-            return NSAppleEventDescriptor(string: self.id(100) + NotesStore.separator + "moved" + NotesStore.recordSeparator
-                + self.id(101) + NotesStore.separator + "error" + NotesStore.recordSeparator)
-        }
-        XCTAssertEqual(scripts.count, 1)
-        XCTAssertTrue(scripts[0].contains("move n to dest"))
-        XCTAssertTrue(scripts[0].contains("folderIsOffLimits(container of n, blocked)"))
-        XCTAssertTrue(scripts[0].contains("folderIsOffLimits(dest, blocked)"))
-        for read in ["name of n", "notes of", "accounts", "body of"] {
-            XCTAssertFalse(scripts[0].contains(read), "Move must only read live folder ancestry: \(read)")
-        }
-        XCTAssertEqual(result.moved.first?.string("id"), id(100))
-        XCTAssertEqual(result.moved.first?.string("from"), "Ideas")
-        XCTAssertEqual(result.failed.first?.string("id"), id(101))
-    }
-
-
-    func testMovesRejectProtectedSourceAndMissingIDsBeforeWriting() throws {
-        let fixture = try Fixture()
-        try fixture.note(100, folder: 11)
-        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
-        let dest = try NoteFolders.resolve("Ideas", account: "Local", in: NoteFolders.from(snapshot))
-        let neverWrite: (String) throws -> NSAppleEventDescriptor = { _ in
-            XCTFail("Unsafe move must fail before the first write")
-            return NSAppleEventDescriptor(string: "")
-        }
-        XCTAssertThrowsError(try NotesOrganize.moveNotes(ids: [id(100)], to: dest,
-            blocked: ["Ideas/Drafts"], snapshot: snapshot, write: neverWrite))
-        XCTAssertThrowsError(try NotesOrganize.moveNotes(ids: [id(100), id(999)], to: dest,
-            blocked: [], snapshot: snapshot, write: neverWrite))
-    }
-
-
-    func testIncompleteMoveReplyReportsUnknownOutcome() throws {
-        let fixture = try Fixture()
-        try fixture.note(100, folder: 10)
-        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
-        let dest = try NoteFolders.resolve("Ideas/Drafts", account: nil, in: NoteFolders.from(snapshot))
-        let result = try NotesOrganize.moveNotes(ids: [id(100)], to: dest, blocked: [], snapshot: snapshot) { _ in
-            NSAppleEventDescriptor(string: "")
-        }
-        XCTAssertTrue(result.moved.isEmpty)
-        XCTAssertEqual(result.failed.count, 1)
-        XCTAssertTrue(result.failed[0].string("reason")?.contains("unknown") == true)
-    }
-
-
-    func testBulkMoveReplayWithholdsProtectedTitles() {
-        let value: JSONObject = ["moved": [["id": id(100), "title": "Private title", "from": "Ideas", "to": "Drafts"]]]
-        let result = NoteGuard.filter(tool: "notes_move", args: [:], value: value,
-            blockedFolders: ["Private"], isProtectedId: { $0 == self.id(100) }, registerId: { _ in }) as! JSONObject
-        let moved = result["moved"] as! [JSONObject]
-        XCTAssertNil(moved[0].string("title"))
-        XCTAssertEqual(moved[0].bool("titleWithheld"), true)
-    }
-
-
     func testAncestorFolderPoliciesWithholdDescendantBodies() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 11)
@@ -614,7 +543,6 @@ final class NotesDatabaseTests: XCTestCase {
             blockedFolders: ["Ideas"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
         XCTAssertEqual(result.bool("denied"), true)
     }
-
 
     func testSchemaVariantsPreservePrivacyAndAccountOwnership() throws {
         for owner in ["ZACCOUNT2", "ZACCOUNT3"] {
@@ -640,7 +568,6 @@ final class NotesDatabaseTests: XCTestCase {
         }
     }
 
-
     func testConflictingPrivacyFlagVariantsFailClosed() throws {
         let fixture = try Fixture()
         for pk in 100...104 { try fixture.note(pk, folder: pk == 103 ? 11 : (pk == 104 ? 12 : 10)) }
@@ -662,7 +589,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertFalse(snapshot.folders.contains { ["Drafts", "Private"].contains($0.name) })
     }
 
-
     func testInaccessibleAccountIsAnErrorRatherThanAPartialSnapshot() throws {
         let fixture = try Fixture()
         let directory = fixture.directory.appendingPathComponent("Accounts/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
@@ -682,7 +608,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertTrue(logs[0].contains("filesystem code="))
     }
 
-
     func testTitleColumnsCanBeSharedAndOwnerVariantsCanCoexist() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 11)
@@ -695,7 +620,6 @@ final class NotesDatabaseTests: XCTestCase {
         let snapshot = try NotesDatabase(source: fixture.url).snapshot()
         XCTAssertEqual(snapshot.notes.first?.folder.path, "Ideas/Drafts")
     }
-
 
     func testDiscoveryCombinesRootAndAccountStoresAndSupportsAccountOnly() throws {
         let root = try Fixture(), account = try Fixture()
@@ -716,7 +640,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertThrowsError(try store.snapshot(), "An unreadable account must not serve a partial cached snapshot")
     }
 
-
     func testDiagnosticsListMissingSchemaOnceWithoutNoteContent() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 10, text: "SECRET BODY", title: "SECRET TITLE")
@@ -734,7 +657,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertFalse(log.contains("SECRET"))
         XCTAssertFalse(log.contains(fixture.directory.path))
     }
-
 
     func testDiagnosticsDistinguishMissingPathSQLiteOpenAndPrepare() throws {
         let fixture = try Fixture()
@@ -757,7 +679,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertFalse(logs[0].contains("message="), logs[0])
     }
 
-
     func testBodyFallbackReportsReasonOnceWithoutContent() throws {
         let fixture = try Fixture()
         try fixture.note(100, folder: 10, title: "SECRET TITLE", corrupt: true)
@@ -776,7 +697,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNil(attachment.text, "Reads keep using Notes.app for bodies with embedded objects")
         XCTAssertEqual(attachment.searchText, "SECRET BODY")
     }
-
 
     func testStartupSweepsStaleCopiesButPreservesActiveCopiesAndUnrelatedFiles() throws {
         let fixture = try Fixture()
@@ -801,6 +721,5 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: link.path))
         XCTAssertTrue(fm.fileExists(atPath: fixture.url.path))
     }
-
 
 }

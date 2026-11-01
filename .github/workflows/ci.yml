@@ -8,16 +8,6 @@ on:
 
 jobs:
   test:
-    # The tests need no Apple framework access -- classifier, trust table,
-    # handle normalization, audit redaction, scheduling -- so they need no TCC
-    # grant and no signed bundle. Anything requiring a real permission grant lives in
-    # pipeline/selftest.sh, which needs a provisioned Mac and is not run here.
-    #
-    # macos-26, not macos-15: LocalTranscriber uses SpeechAnalyzer and
-    # SpeechTranscriber, which exist only in the macOS 26 SDK. The
-    # `#available(macOS 26.0, *)` guards keep the binary running on macOS 14,
-    # but they cannot make the symbols compile against an older SDK.
-    #
     # Runs on a self-hosted macOS runner, not a hosted macOS machine: hosted macOS minutes are
     # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the runner host's one-at-a-time
     # Xcode queue, so the timeout includes the wait.
@@ -45,20 +35,3 @@ jobs:
         run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci build' --max-hold 40m -- swift build --build-tests --scratch-path "$SCRATCH"
       - name: Test
         run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci test' --max-hold 40m -- swift test --skip-build --scratch-path "$SCRATCH"
-      - name: A stock build knows nothing about anyone
-        # The debug binary with no config must expose no voice-memo categories.
-        # See CLAUDE.md § "Verify a stock build knows nothing".
-        run: |
-          got=$(printf '%s\n%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | HOMEPORT_NO_DISCLAIM=1 HOMEPORT_RAW=1 "$SCRATCH/debug/Homeport" 2>/dev/null \
-            | python3 -c 'import json,sys
-          for l in sys.stdin:
-              if l.startswith("{"):
-                  m=json.loads(l)
-                  if m.get("id")==2:
-                      t=[t for t in m["result"]["tools"] if t["name"]=="voicememos_list"][0]
-                      print(t["inputSchema"]["properties"]["category"]["enum"])')
-          echo "categories: $got"
-          test "$got" = "['unknown']"

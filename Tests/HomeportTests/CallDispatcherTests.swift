@@ -121,19 +121,19 @@ final class CallDispatcherTests: XCTestCase {
         wait(for: [finished], timeout: 1)
     }
 
-    func testSummaryNotesWorkDoesNotOccupyOtherToolsLane() {
+    func testNotesWriteDoesNotOccupyOtherToolsLane() {
         let lane = dispatcher(read: 1, write: 1)
-        let entered = expectation(description: "summary reached Notes")
+        let entered = expectation(description: "write reached Notes")
         let release = DispatchSemaphore(value: 0)
-        let finished = expectation(description: "summary returned")
-        let server = MCPServer(tools: [tool("voicememos_summarize") { _ in
+        let finished = expectation(description: "write returned")
+        let server = MCPServer(tools: [tool("notes_create") { _ in
             try lane.notes.perform {
                 entered.fulfill()
                 _ = release.wait(timeout: .now() + 5)
             }
             return ["ok": true]
         }, tool("voicememos_list") { _ in ["recordings": []] }])
-        server.dispatch(message("voicememos_summarize"), dispatcher: lane) { _ in finished.fulfill() }
+        server.dispatch(message("notes_create"), dispatcher: lane) { _ in finished.fulfill() }
         wait(for: [entered], timeout: 1)
         let listed = expectation(description: "Voice Memos still answers")
         server.dispatch(message("voicememos_list"), dispatcher: lane) { result in

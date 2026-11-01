@@ -50,8 +50,8 @@ final class NoteGuardErrorTests: XCTestCase {
         XCTAssertEqual(scrub("calendar_query", ["calendar": "Private"], message), message)
     }
 
-    func testSummarizeIntoABlockedFolderIsScrubbed() {
-        XCTAssertEqual(scrub("voicememos_summarize", ["id": "r1", "folder": "Private"], "boom"),
+    func testCreateIntoABlockedFolderIsScrubbed() {
+        XCTAssertEqual(scrub("notes_create", ["id": "r1", "folder": "Private"], "boom"),
                        NoteGuard.withheldError)
     }
 

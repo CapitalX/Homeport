@@ -199,7 +199,7 @@ fi
 # changes, all of them stop matching at once, and FDA has no prompt to re-fire:
 # it can only be re-added by hand in System Settings. So it is pinned to a file
 # and compared on every build, loudly, rather than discovered a day later when
-# the voice-memo pipeline quietly stops filing anything.
+# Apple data becomes inaccessible.
 DR="$(codesign -d -r- "$STAGE" 2>/dev/null | sed -n 's/^designated => //p')"
 if [[ -z "${DR:-}" ]]; then
     echo "    WARNING: could not read the designated requirement." >&2

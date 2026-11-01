@@ -142,9 +142,6 @@ enum MessageTools {
                     + "and restart the bridge. This list is edited by hand on purpose.")
             }
 
-            // Same guard idiom as SummaryTools' confirmMayLeaveMachine: the
-            // default must never be the irreversible outward-facing action.
-            let confirmed = (args["confirmSend"] as? Bool) ?? false
             guard confirmed else {
                 return [
                     "sent": false,

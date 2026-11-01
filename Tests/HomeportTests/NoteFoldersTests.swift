@@ -1,7 +1,7 @@
 import XCTest
 @testable import Homeport
 
-/// The folder tree and the organize guards. Pure: no Notes.app.
+/// The folder tree and Notes error guards. Pure: no Notes.app.
 final class NoteFoldersTests: XCTestCase {
 
     private func row(_ id: String, _ name: String, _ parent: String? = nil, account: String = "iCloud") -> NoteFolders.Row {
@@ -54,38 +54,18 @@ final class NoteFoldersTests: XCTestCase {
         }
     }
 
-    func testEmptyPathPartsAreRejected() {
-        XCTAssertThrowsError(try NoteFolders.components("Projects//Ideas"))
-        XCTAssertEqual(try NoteFolders.components("Projects / Ideas"), ["Projects", "Ideas"])
-    }
-
-    func testBlockedAndRecentlyDeletedAreOffLimitsAtAnyDepth() {
-        XCTAssertTrue(NotesOrganize.isOffLimits(path: "Private", blocked: ["Private"]))
-        XCTAssertTrue(NotesOrganize.isOffLimits(path: "Work/Private", blocked: ["Private"]))
-        XCTAssertTrue(NotesOrganize.isOffLimits(path: "Recently Deleted", blocked: []))
-        XCTAssertFalse(NotesOrganize.isOffLimits(path: "Work/Privateish", blocked: ["Private"]))
-    }
-
-    /// Errors from the organize tools name folders in new argument keys and
-    /// inside `moves[]`; the scrubber must see all of them.
-    func testScrubberSeesOrganizeArguments() {
+    /// Keep defensive scrubbing of nested protected folder and id arguments.
+    func testScrubberSeesNestedProtectedArguments() {
         func scrub(_ tool: String, _ args: JSONObject, protected: Set<String> = []) -> String {
             NoteGuard.scrubError(tool: tool, args: args, message: "boom",
                                  blockedFolders: ["Private"], isProtectedId: { protected.contains($0) })
         }
-        XCTAssertEqual(scrub("notes_move", ["ids": ["a"], "to": "Work/Private"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_move", ["moves": [["fromFolder": "Private", "to": "X"]]]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_move", ["ids": ["n1"], "to": "X"], protected: ["n1"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_folder", ["action": "move", "folder": "A", "parent": "Private"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_folder", ["action": "create", "paths": ["A", "Private/B"]]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_move", ["ids": ["a"], "to": "Work"]), "boom")
+        XCTAssertEqual(scrub("notes_query", ["ids": ["a"], "to": "Work/Private"]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["moves": [["fromFolder": "Private", "to": "X"]]]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["ids": ["n1"], "to": "X"], protected: ["n1"]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["action": "move", "folder": "A", "parent": "Private"]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["action": "create", "paths": ["A", "Private/B"]]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["ids": ["a"], "to": "Work"]), "boom")
     }
 
-    func testMoveEntryKeysMatchTheToolSchema() {
-        // Every per-entry key must also be a top-level single-move argument,
-        // so the two forms never drift apart.
-        let tool = NotesOrganizeTools.all.first { $0.name == "notes_move" }!
-        let props = Set(((tool.inputSchema["properties"] as? JSONObject) ?? [:]).keys)
-        XCTAssertTrue(NotesOrganizeTools.moveEntryKeys.isSubset(of: props))
-    }
 }

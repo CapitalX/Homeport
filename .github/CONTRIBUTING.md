@@ -28,7 +28,7 @@ swift test               # unit tests, no permissions needed
 BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./pipeline/selftest.sh   # end-to-end, from a *peer* node
 ```
 
-Unit tests cover logic that needs no Apple framework access — the classifier, the trust table, handle normalization, audit redaction, scheduling, Shortcuts confinement. They need no TCC grant and run in CI. Anything requiring a real grant belongs in `selftest.sh`.
+Unit tests cover logic that needs no Apple framework access — the tool registry, trust table, handle normalization, audit redaction, Notes guards, and timed alarms. They need no TCC grant and run in CI. Anything requiring a real grant belongs in `selftest.sh`.
 
 `selftest.sh` cannot run on the bridge host itself: `tailscale serve` stamps no identity header on a same-node request, so it must come from another node.
 
@@ -45,7 +45,7 @@ Schemas use the `Schema.*` helpers with `additionalProperties: false`. Unknown a
 ## Conventions that are not negotiable
 
 - **stdout is the JSON-RPC stream.** Diagnostics go to stderr via `Log`.
-- **Never shell out.** Notes is driven by in-process `NSAppleScript`, not `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story. The single exception is `/usr/bin/shortcuts`, spawned only from `ShortcutsTools.runCLI` with a hard deadline.
+- **Never shell out.** Notes is driven by in-process `NSAppleScript`, not `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story.
 - **Build responses only at the shared chokepoint.** Hand `respondTool` the raw outcome; the note guard (results and errors), untrusted envelope and audit record all attach there. A new exit that builds its own `content` block silently bypasses all three.
 - **One request at a time.** Handlers may assume no concurrency.
 - **Destructive tools require an explicit `confirm*` flag** and otherwise return a preview (contact reachability edits refuse instead).

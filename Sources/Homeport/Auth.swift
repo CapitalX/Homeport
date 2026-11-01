@@ -21,7 +21,6 @@ enum Auth {
         case read     // list/query only
         case write    // create/update, and deleting one item
         case message  // send an iMessage (outward-facing, so it stands alone)
-        case run      // run a shortcut: arbitrary code, may act on the physical world
         case destroy  // delete or merge a whole calendar, list or contact; bulk deletes
     }
 
@@ -49,8 +48,6 @@ enum Auth {
         "reminders_update": .write,    "reminders_complete": .write,
         "reminders_delete": .write,    "reminders_bulk_delete": .destroy,
         "reminders_bulk_update": .write,
-        "reminders_route": .write,
-        "reminders_schedule": .write,
 
         "calendar_calendars": .read,   "calendar_query": .read,
         "calendar_create_event": .write, "calendar_update_event": .write,
@@ -63,22 +60,11 @@ enum Auth {
 
         "notes_folders": .read,        "notes_query": .read,
         "notes_read": .read,           "notes_create": .write,
-        "notes_append": .write,        "notes_move": .write, "notes_folder": .write,
+        "notes_append": .write,
 
         "voicememos_list": .read,      "voicememos_transcript": .read,
-        "voicememos_transcribe": .write, "voicememos_summarize": .write,
 
-        "messages_needs_reply": .write,
         "messages_query": .read,       "messages_send": .message,
-
-        // shortcuts_fetch is .read despite being able to write files: with
-        // save:true it only ever writes into the bridge's own outbox, which is a
-        // cache and not the user's data. Building is .write: signing produces a
-        // distributable artifact. Running has its own scope: it is arbitrary code
-        // the owner wrote, which can send messages or unlock doors, so `write`
-        // must not imply it. The handler also checks `allowedShortcuts`.
-        "shortcuts_list": .read,        "shortcuts_fetch": .read,
-        "shortcuts_build": .write,      "shortcuts_run": .run,
 
         // Both are .read for themselves; what they RUN is checked per nested
         // call by `requiredScopes`, so a read-only node can batch reads and
@@ -93,7 +79,6 @@ enum Auth {
     /// `destroy`: the handlers reject unknown actions anyway, and this keeps a
     /// new one from being reachable by a read-only node.
     static let actionScopes: [String: [String: Scope]] = [
-        "notes_folder": ["create": .write, "rename": .write, "move": .write],
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
                             "merge": .destroy, "delete": .destroy],
@@ -139,20 +124,6 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
-        /// Shortcut names (or identifiers) `shortcuts_run` may run, exactly as
-        /// written. Enforced in the tool handler, like `allowedRecipients`, so
-        /// stdio obeys it too. Edited by hand: a shortcut that sends a message
-        /// would otherwise route around `allowedRecipients`, and one that unlocks
-        /// a door has no undo, so only list shortcuts that are safe to run on a
-        /// model's say-so.
-        let allowedShortcuts: Set<String>
-    }
-
-    /// Canonical form for comparing shortcut names: surrounding whitespace only.
-    /// Case is kept, because Shortcuts treats "Lights" and "lights" as two
-    /// different shortcuts.
-    static func normalizeShortcut(_ name: String) -> String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Canonical form for comparing message handles.
@@ -186,7 +157,7 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
-                          allowedRecipients: [], allowedShortcuts: [])
+                          allowedRecipients: [])
         }
         return parsePolicy(root)
     }
@@ -202,14 +173,11 @@ enum Auth {
         }
         let blocked = root["readBlockedNoteFolders"] as? [String] ?? []
         let recipients = Set((root["allowedRecipients"] as? [String] ?? []).map(normalizeHandle))
-        let shortcuts = Set((root["allowedShortcuts"] as? [String] ?? [])
-            .map(normalizeShortcut).filter { !$0.isEmpty })
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
             + ", \(blocked.count) read-blocked notes folder(s)"
-            + ", \(recipients.count) allowed message recipient(s)"
-            + ", \(shortcuts.count) allowed shortcut(s)")
+            + ", \(recipients.count) allowed message recipient(s)")
         return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,
-                      allowedRecipients: recipients, allowedShortcuts: shortcuts)
+                      allowedRecipients: recipients)
     }
 
     // MARK: - Checking
@@ -248,7 +216,7 @@ enum Auth {
         // Handshake and discovery must work for any permitted caller, or a
         // read-only client cannot even connect.
         switch method {
-        case "initialize", "ping", "tools/list", "prompts/list",
+        case "initialize", "ping", "tools/list",
              "resources/list", "resources/templates/list",
              "notifications/initialized", "notifications/cancelled", "initialized":
             return

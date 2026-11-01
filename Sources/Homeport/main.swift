@@ -1,6 +1,6 @@
 import Foundation
 
-// Everything this process writes (audit and grant logs, organizer state, the
+// Everything this process writes (audit and grant logs, the
 // chat.db / Voice Memos temp copies) is for this user only, however it was
 // started: launchd's Umask key covers the agent, this covers stdio clients too.
 umask(0o077)
@@ -10,13 +10,6 @@ umask(0o077)
 // session, and macOS will not raise a TCC prompt for one. See PermissionGrant.
 if CommandLine.arguments.contains("--grant") {
     PermissionGrant.run() // never returns
-}
-
-// Place lookup for location alarms, run as a child of the daemon (see
-// Places.search for why). Touches no TCC-protected data, so it needs neither
-// the disclaim re-exec nor a transport.
-if CommandLine.arguments.contains(Places.searchFlag) {
-    Places.runSearchHelper(arguments: CommandLine.arguments) // never returns
 }
 
 // STEP 1: Disclaim TCC responsibility BEFORE touching EventKit/Contacts, so the
@@ -62,14 +55,6 @@ if let path = env["HOMEPORT_HTTP_SOCKET"], !path.isEmpty {
 }
 
 if let http {
-    // Live routing, opt-in. Registered before run() parks on dispatchMain(),
-    // which is what delivers the notifications.
-    var observer: ReminderObserver?
-    if ReminderObserver.isEnabled {
-        observer = ReminderObserver()
-        observer?.start()
-    }
-    _ = observer
     http.run() // never returns
 } else {
     StdioTransport.run(server: server)
