@@ -226,7 +226,7 @@ final class JobStore {
 
     static let stamp = ISO8601DateFormatter()
 
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var jobs: [String: Job] = [:]
     private let directory: URL?
     private var warnedWrite = false
@@ -300,6 +300,7 @@ final class JobStore {
         job.text = text
         job.isError = isError
         jobs[id] = job
+        lock.broadcast()
         persist(job)
     }
 
@@ -316,10 +317,13 @@ final class JobStore {
     /// Wait for a job to finish, up to `seconds`, then return it either way.
     func wait(_ id: String, owner: String, seconds: Int) throws -> Job {
         let until = Date().addingTimeInterval(TimeInterval(min(max(0, seconds), Self.maxWaitSeconds)))
+        lock.lock(); defer { lock.unlock() }
         while true {
-            let job = try get(id, owner: owner)
+            guard let job = jobs[id], job.owner == owner else {
+                throw ToolError("No job \(id). Jobs are per caller and expire an hour after finishing.")
+            }
             if job.state.isFinished || Date() >= until { return job }
-            Thread.sleep(forTimeInterval: 0.2)
+            _ = lock.wait(until: until)
         }
     }
 
@@ -333,6 +337,7 @@ final class JobStore {
             job.state = .cancelled
             job.finished = Date()
             jobs[id] = job
+            lock.broadcast()
             persist(job)
             return job
         case .running:
