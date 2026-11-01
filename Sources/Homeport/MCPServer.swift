@@ -152,13 +152,12 @@ final class MCPServer {
         }, backgroundJob: job != nil,
            cancelled: { job.map { JobStore.shared.isCancelRequested($0) } ?? false },
            beforeStart: beforeStart,
-           unavailable: { notes, didStart, call in
+           unavailable: { notesMessage, didStart, call in
             let params = msg.object("params") ?? [:]
             let name = params.string("name") ?? ""
             let args = Self.arguments(in: params)
             let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
-            var message = notes ? NotesLane.busyMessage
-                : "TIMEOUT: Call exceeded its deadline. Try again in a moment."
+            var message = notesMessage ?? "TIMEOUT: Call exceeded its deadline. Try again in a moment."
             if didStart && mutating {
                 message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
             } else if didStart && job == nil && !nested,
@@ -169,7 +168,7 @@ final class MCPServer {
                       }) {
                 // A started read is not thrown away: it keeps running as a
                 // job, and the reply says where its result will be.
-                message = (notes ? "BUSY: Notes is slow." : "TIMEOUT: This read is slow.")
+                message = (notesMessage != nil ? "BUSY: Notes is slow." : "TIMEOUT: This read is slow.")
                     + " It is still running as background job \(adopted.id). Poll bridge_job "
                     + "{action: status, jobId: \"\(adopted.id)\", waitSeconds: \(JobStore.maxWaitSeconds)} "
                     + "and read it with action: result."

@@ -76,7 +76,7 @@ final class CallDispatcherTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, lane.readBudget * 0.8)
         XCTAssertLessThan(elapsed, 0.8)
         print("TIMING: Notes deadline (150 ms budget): \(Int(elapsed * 1000)) ms")
-        XCTAssertEqual(lane.notes.status.string("state"), "busy", "timeout must not release an outstanding Apple Event")
+        XCTAssertEqual(lane.notes.status.string("state"), "stuck", "timeout must not release an outstanding Apple Event")
         let busy = expectation(description: "busy without entering handler")
         server.dispatch(message("notes_query"), dispatcher: lane) { result in
             XCTAssertTrue(self.text(result).contains("This call did not start"))
@@ -89,7 +89,7 @@ final class CallDispatcherTests: XCTestCase {
         let recovered = expectation(description: "lane recovered")
         DispatchQueue.global().async {
             let end = Date().addingTimeInterval(1)
-            while lane.notes.status.string("state") == "busy", Date() < end { Thread.sleep(forTimeInterval: 0.001) }
+            while lane.notes.status.string("state") != "idle", Date() < end { Thread.sleep(forTimeInterval: 0.001) }
             server.dispatch(self.message("notes_query"), dispatcher: lane) { result in
                 XCTAssertEqual(result?.object("result")?.bool("isError"), false)
                 recovered.fulfill()
@@ -234,9 +234,11 @@ final class CallDispatcherTests: XCTestCase {
         let release = DispatchSemaphore(value: 0)
         let returned = expectation(description: "Notes returned")
         DispatchQueue.global().async {
-            try? BridgeQueue.notes.perform {
-                entered.fulfill()
-                _ = release.wait(timeout: .now() + 5)
+            CallDeadline(seconds: 0).withContext {
+                try? BridgeQueue.notes.perform {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
             }
             returned.fulfill()
         }
@@ -246,7 +248,7 @@ final class CallDispatcherTests: XCTestCase {
         MCPServer().dispatch(message("bridge_ping")) { result in
             let content = result?.object("result")?.array("content")?.first as? JSONObject
             XCTAssertTrue((content?.string("text") ?? "").contains("busySince"))
-            XCTAssertTrue((content?.string("text") ?? "").contains("busy"))
+            XCTAssertTrue((content?.string("text") ?? "").contains("stuck"))
             reply.fulfill()
         }
         wait(for: [reply], timeout: 0.5)
