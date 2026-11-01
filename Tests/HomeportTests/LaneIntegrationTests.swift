@@ -38,6 +38,201 @@ final class LaneIntegrationTests: XCTestCase {
         wait(for: [done], timeout: 3)
     }
 
+    func testDatabaseReadsStayFastBehindBusyAndStuckNotesLane() throws {
+        let fixture = try NotesDatabaseTests.Fixture()
+        try fixture.note(100, folder: 10)
+        let database = NotesDatabase(source: fixture.url)
+        _ = try database.snapshot()
+        let lane = CallDispatcher(notes: NotesLane(), readBudget: 2)
+        let entered = expectation(description: "Apple Event stand-in entered")
+        let returned = expectation(description: "Apple Event stand-in returned")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let holder = CallDeadline(seconds: 1)
+        DispatchQueue.global().async {
+            holder.withContext {
+                try? lane.notes.perform {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+            returned.fulfill()
+        }
+        wait(for: [entered], timeout: 1)
+        let server = MCPServer(tools: [
+            tool("notes_query") { _ in
+                let snapshot = try XCTUnwrap(database.available())
+                return ["notes": try NotesStore.search(snapshot: snapshot, query: nil, folder: nil,
+                    limit: 25, searchBody: true, readBody: { _ in
+                        XCTFail("decoded bodies need no Apple Event")
+                        return [:]
+                    })]
+            },
+            tool("notes_folders") { _ in
+                ["folders": NoteFolders.from(try XCTUnwrap(database.available()), hidden: []).map(\.json)]
+            },
+            tool("notes_read") { _ in
+                let note = try XCTUnwrap(database.available()?.notes.first)
+                return note.body(text: try XCTUnwrap(note.text))
+            }
+        ], dispatcher: lane)
+        for state in ["busy", "stuck"] {
+            if state == "stuck" { waitUntil { holder.remaining == 0 } }
+            XCTAssertEqual(lane.notes.status.string("state"), state)
+            for name in ["notes_query", "notes_folders", "notes_read"] {
+                var timings: [Double] = []
+                for _ in 0..<10 {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let result = try call(server, name)
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    XCTAssertEqual(result.bool("isError"), false)
+                    XCTAssertFalse(try payload(result).isEmpty)
+                    XCTAssertLessThan(elapsed, 100)
+                    timings.append(elapsed)
+                }
+                print("TIMING: DB-backed \(name) behind \(state) Notes: max \(timings.max()!) ms; 0/10 failures")
+            }
+            XCTAssertEqual(lane.notes.status.int("waiting"), 0)
+        }
+        release.signal()
+        wait(for: [returned], timeout: 1)
+    }
+
+    func testOnlyDatabaseCapableReadVariantsBypassNotesLaneAndKeepItWarm() throws {
+        let lane = CallDispatcher(notes: NotesLane())
+        let server = MCPServer(tools: NotesTools.all.map { original in
+            Tool(name: original.name, description: "Test", inputSchema: original.inputSchema,
+                 handler: { _ in ["ok": true] })
+        }, dispatcher: lane)
+        XCTAssertFalse(lane.notes.usedWithin(5))
+        XCTAssertEqual(try call(server, "notes_query").bool("isError"), false)
+        XCTAssertTrue(lane.notes.usedWithin(5), "database reads must keep adaptive warm-up active")
+        XCTAssertEqual(lane.notes.status.string("state"), "idle")
+        let entered = expectation(description: "stuck Notes occupied")
+        let returned = expectation(description: "stuck holder returned")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        DispatchQueue.global().async {
+            CallDeadline(seconds: 0).withContext {
+                try? lane.notes.perform {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+            returned.fulfill()
+        }
+        wait(for: [entered], timeout: 1)
+        let reads: [(String, JSONObject)] = [
+            ("notes_query", [:]), ("notes_folders", [:]), ("notes_folders", ["action": "list"]),
+            ("notes_read", [:]), ("notes_read", ["html": false])
+        ]
+        for (name, args) in reads {
+            XCTAssertEqual(try call(server, name, args).bool("isError"), false, name)
+        }
+        let scripts: [(String, JSONObject)] = [
+            ("notes_read", ["html": true]), ("notes_attachments", [:]),
+            ("notes_folders", ["action": "create"]), ("notes_folders", ["action": "rename"]),
+            ("notes_create", [:]), ("notes_append", [:]), ("notes_update", [:])
+        ]
+        for (name, args) in scripts {
+            let result = try call(server, name, args)
+            XCTAssertEqual(result.bool("isError"), true, name)
+            XCTAssertTrue(String(describing: result).contains(NotesLane.stuckMessage))
+        }
+        release.signal()
+        wait(for: [returned], timeout: 1)
+    }
+
+    func testDecodeFallbackWaitsOncePerCallerAndRunsAfterRelease() throws {
+        let fixture = try NotesDatabaseTests.Fixture()
+        try fixture.note(100, folder: 10, corrupt: true)
+        let snapshot = try NotesDatabase(source: fixture.url).snapshot()
+        let lane = CallDispatcher(notes: NotesLane(), readBudget: 2)
+        let entered = expectation(description: "Notes occupied")
+        let returned = expectation(description: "holder returned")
+        let completed = expectation(description: "fallback completed")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        DispatchQueue.global().async {
+            try? lane.notes.perform {
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            returned.fulfill()
+        }
+        wait(for: [entered], timeout: 1)
+        let server = MCPServer(tools: [tool("notes_query") { _ in
+            ["notes": try NotesStore.search(snapshot: snapshot, query: nil, folder: nil,
+                limit: 25, searchBody: true, readBody: { _ in
+                    // No application or TCC access: exercise the real runner with a literal.
+                    let text = try NotesStore.run("return \"Synthetic body\"").stringValue ?? ""
+                    return ["body": text, "folder": "Ideas", "title": "A note"]
+                })]
+        }], dispatcher: lane)
+        server.dispatch(message("notes_query")) { reply in
+            XCTAssertEqual(reply?.object("result")?.bool("isError"), false)
+            XCTAssertTrue(String(describing: reply).contains("Synthetic body"))
+            completed.fulfill()
+        }
+        waitUntil { lane.notes.status.int("waiting") == 1 }
+        let start = Date()
+        let refused = try call(server, "notes_query")
+        XCTAssertEqual(refused.bool("isError"), true)
+        XCTAssertTrue(String(describing: refused).contains(NotesLane.busyMessage))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.1)
+        release.signal()
+        wait(for: [returned, completed], timeout: 2)
+        XCTAssertEqual(lane.notes.status.string("state"), "idle")
+    }
+
+    func testPendingWriteFallbackKeepsDeadlineAndStuckRefusal() throws {
+        let fixture = try NotesDatabaseTests.Fixture()
+        try fixture.note(100, folder: 10)
+        let database = NotesDatabase(source: fixture.url)
+        _ = try database.snapshot()
+        database.invalidate(afterWrite: true)
+        XCTAssertNil(database.available())
+        let lane = CallDispatcher(notes: NotesLane(), readBudget: 1.2)
+        let entered = expectation(description: "Notes occupied")
+        let returned = expectation(description: "holder returned")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let holder = CallDeadline(seconds: 0.4)
+        DispatchQueue.global().async {
+            holder.withContext {
+                try? lane.notes.perform {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+            returned.fulfill()
+        }
+        wait(for: [entered], timeout: 1)
+        let server = MCPServer(tools: [tool("notes_folders") { _ in
+            XCTAssertNil(database.available())
+            // Invalid source proves that refusal happens before script compilation.
+            _ = try NotesStore.run("this is not valid AppleScript !")
+            XCTFail("fallback must not run while Notes is occupied")
+            return [:] as JSONObject
+        }], dispatcher: lane)
+        let start = Date()
+        let busy = try call(server, "notes_folders")
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.6)
+        XCTAssertTrue(String(describing: busy).contains(NotesLane.busyMessage))
+        XCTAssertTrue(String(describing: busy).contains("fallback did not start"))
+        XCTAssertEqual(busy.bool("isError"), true)
+        waitUntil { holder.remaining == 0 }
+        let stuckStart = Date()
+        let stuck = try call(server, "notes_folders")
+        XCTAssertTrue(String(describing: stuck).contains(NotesLane.stuckMessage))
+        XCTAssertEqual(stuck.bool("isError"), true)
+        XCTAssertLessThan(Date().timeIntervalSince(stuckStart), 0.1)
+        XCTAssertEqual(lane.notes.status.int("waiting"), 0)
+        release.signal()
+        wait(for: [returned], timeout: 1)
+    }
+
     func testNotesFailFastAfterHolderDeadlineAndRecoverWhenItReturns() throws {
         let lane = CallDispatcher(notes: NotesLane(), eventKit: DispatchQueue(label: "test.stuck.eventkit"),
                                   readBudget: 1.1)
@@ -55,6 +250,10 @@ final class LaneIntegrationTests: XCTestCase {
                 return ["folders": []]
             },
             tool("notes_query") { _ in ["notes": []] },
+            tool("notes_attachments") { _ in
+                XCTFail("an Apple Event must not enter a stuck Notes lane")
+                return [:] as JSONObject
+            },
             tool("notes_create") { _ in
                 XCTFail("a write must not enter a stuck Notes lane")
                 return [:] as JSONObject
@@ -67,7 +266,7 @@ final class LaneIntegrationTests: XCTestCase {
         wait(for: [entered, timedOut], timeout: 2)
         XCTAssertEqual(lane.notes.status.string("state"), "stuck")
         XCTAssertNotNil(lane.notes.status.string("busySince"))
-        for name in ["notes_query", "notes_create"] {
+        for name in ["notes_attachments", "notes_create"] {
             let start = DispatchTime.now().uptimeNanoseconds
             let result = try call(server, name)
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000

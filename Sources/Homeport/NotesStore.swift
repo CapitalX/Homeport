@@ -5,14 +5,14 @@ enum NotesStore {
 
     static func run(_ source: String, timeout: Int = 45) throws -> NSAppleEventDescriptor {
         try CallDeadline.check()
-        return try BridgeQueue.notes.perform { try runOnce(source, timeout: timeout) }
+        return try CallDeadline.performNotes { try runOnce(source, timeout: timeout) }
     }
 
     /// Notes does not reliably accept a second Apple Event fired immediately
     /// after the previous one returns -- it fails -1712 about one time in three
     /// under back-to-back calls. Waiting out a 45s timeout and retrying is a
     /// very expensive way to discover that, so keep a minimum gap between
-    /// scripts instead. Everything here is serialized on one queue already, so
+    /// scripts instead. The Notes lane serializes access to lastCallEnded, so
     /// this costs at most 150ms on consecutive Notes calls and nothing at all
     /// on an isolated one.
     private static var lastCallEnded: Date?
