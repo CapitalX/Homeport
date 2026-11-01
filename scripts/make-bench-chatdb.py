@@ -8,11 +8,12 @@ for s in ["","-wal","-shm"]:
 db=sqlite3.connect(p); db.execute("PRAGMA journal_mode=WAL")
 db.executescript("""
 CREATE TABLE handle(ROWID INTEGER PRIMARY KEY, id TEXT);
-CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, display_name TEXT, chat_identifier TEXT);
+CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, display_name TEXT, chat_identifier TEXT, service_name TEXT DEFAULT 'iMessage');
 CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, date INTEGER,
   is_from_me INTEGER, handle_id INTEGER, item_type INTEGER DEFAULT 0, service TEXT,
   associated_message_type INTEGER DEFAULT 0, associated_message_guid TEXT, associated_message_emoji TEXT,
-  cache_has_attachments INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 1, error INTEGER DEFAULT 0);
+  cache_has_attachments INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 1, error INTEGER DEFAULT 0,
+  is_read INTEGER DEFAULT 1);
 CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER, PRIMARY KEY(chat_id,message_id));
 CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
 CREATE INDEX message_idx_date ON message(date);
@@ -21,7 +22,7 @@ CREATE INDEX cmj_msg ON chat_message_join(message_id);
 """)
 H=300
 db.executemany("INSERT INTO handle VALUES(?,?)",[(i,f"+1555{i:07d}") for i in range(1,H+1)])
-db.executemany("INSERT INTO chat VALUES(?,?,?)",[(i,"" ,f"+1555{i:07d}") for i in range(1,H+1)])
+db.executemany("INSERT INTO chat(ROWID,display_name,chat_identifier) VALUES(?,?,?)",[(i,"" ,f"+1555{i:07d}") for i in range(1,H+1)])
 db.executemany("INSERT INTO chat_handle_join VALUES(?,?)",[(i,i) for i in range(1,H+1)])
 random.seed(1)
 now=int((1791000000-978307200)*1e9)

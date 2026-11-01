@@ -112,6 +112,63 @@ final class MessagesStoreTests: XCTestCase {
         XCTAssertEqual(page.first?.text, "hello 120")
     }
 
+    func testChatsPreserveSummariesAndSince() throws {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let raw = MessagesStore.rawDate(base)
+        try exec("""
+            UPDATE message SET date = \(raw) + ROWID * 1000000000;
+            UPDATE message SET is_read = 0 WHERE ROWID IN (1, 2, 3, 4, 119, 120, 500);
+            UPDATE message SET is_from_me = 1 WHERE ROWID = 119;
+            INSERT INTO chat(ROWID, display_name, chat_identifier, service_name) VALUES
+              (3, 'Synthetic group', 'chat-group', 'SMS'),
+              (4, 'Rename only', 'chat-rename', 'iMessage'),
+              (5, 'Empty', 'chat-empty', 'iMessage'),
+              (6, '', 'chat-null-date', NULL);
+            INSERT INTO chat_handle_join VALUES (3, 1), (3, 2);
+            INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, is_read, cache_has_attachments)
+            VALUES (201, 'group-first', 'group first', \(raw + 200_000_000_000), 0, 1, 0, 0),
+                   (202, 'group-last', NULL, \(raw + 201_000_000_000), 1, 999, 0, 1),
+                   (203, 'null-date', 'undated', NULL, 0, 1, 0, 0);
+            INSERT INTO chat_message_join VALUES (3, 201), (3, 201), (3, 202), (6, 203),
+              (1, 500), (4, 500), (999, 201);
+            """)
+        let db = try reader(); defer { sqlite3_close(db) }
+        let expected: [MessagesStore.Chat] = [
+            .init(rowId: 3, identifier: "chat-group", displayName: "Synthetic group", service: "SMS",
+                  participants: ["+15550000001", "+15550000002"], lastDate: base.addingTimeInterval(201),
+                  lastText: "", lastFromMe: true, lastHandle: nil, lastHasAttachments: true,
+                  unread: 2, messageCount: 3),
+            .init(rowId: 2, identifier: "+15550000002", displayName: nil, service: "iMessage",
+                  participants: ["+15550000002"], lastDate: base.addingTimeInterval(120),
+                  lastText: "hello 120", lastFromMe: false, lastHandle: "+15550000002", lastHasAttachments: false,
+                  unread: 2, messageCount: 40),
+            .init(rowId: 1, identifier: "+15550000001", displayName: nil, service: "iMessage",
+                  participants: ["+15550000001"], lastDate: base.addingTimeInterval(119),
+                  lastText: "hello 119", lastFromMe: true, lastHandle: "+15550000001", lastHasAttachments: false,
+                  unread: 3, messageCount: 80)
+        ]
+        let chats = try MessagesStore.chats(db, limit: 50, since: nil)
+        XCTAssertEqual(chats.map(\.rowId), expected.map(\.rowId))
+        for (actual, wanted) in zip(chats, expected) {
+            XCTAssertEqual(actual.identifier, wanted.identifier)
+            XCTAssertEqual(actual.displayName, wanted.displayName)
+            XCTAssertEqual(actual.service, wanted.service)
+            XCTAssertEqual(actual.participants, wanted.participants)
+            XCTAssertEqual(actual.lastDate, wanted.lastDate)
+            XCTAssertEqual(actual.lastText, wanted.lastText)
+            XCTAssertEqual(actual.lastFromMe, wanted.lastFromMe)
+            XCTAssertEqual(actual.lastHandle, wanted.lastHandle)
+            XCTAssertEqual(actual.lastHasAttachments, wanted.lastHasAttachments)
+            XCTAssertEqual(actual.unread, wanted.unread)
+            XCTAssertEqual(actual.messageCount, wanted.messageCount)
+        }
+        XCTAssertEqual(try MessagesStore.chats(db, limit: 50, since: base.addingTimeInterval(120)).map(\.rowId), [3, 2])
+        XCTAssertEqual(try MessagesStore.chats(db, limit: 50, since: base.addingTimeInterval(121)).map(\.rowId), [3])
+        XCTAssertTrue(try MessagesStore.chats(db, limit: 50, since: base.addingTimeInterval(202)).isEmpty)
+        XCTAssertEqual(try MessagesStore.chats(db, limit: 0, since: nil).map(\.rowId), [3])
+        XCTAssertEqual(try MessagesStore.chats(db, limit: 1, since: base.addingTimeInterval(120)).map(\.rowId), [3])
+    }
+
     /// Messages.app's latest writes sit in the WAL until a checkpoint; reading
     /// in place must still see them, and keep seeing new ones on the same
     /// connection (the delivery check polls on one connection).

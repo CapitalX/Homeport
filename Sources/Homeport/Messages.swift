@@ -368,45 +368,51 @@ enum MessagesStore {
 
     /// Conversations, most recently active first, with their last message.
     static func chats(limit: Int, since: Date?) throws -> [Chat] {
-        try withDatabase { db in
-            var conditions = ["1 = 1"]
-            if let since { conditions.append("last_date >= \(rawDate(since))") }
-            let sql = """
-            SELECT c.ROWID, c.chat_identifier, c.display_name, c.service_name,
-                   (SELECT MAX(m.date) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-                     WHERE j.chat_id = c.ROWID AND m.item_type = 0) AS last_date,
-                   (SELECT COUNT(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-                     WHERE j.chat_id = c.ROWID AND m.item_type = 0 AND m.is_from_me = 0 AND m.is_read = 0) AS unread,
-                   (SELECT COUNT(*) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
-                     WHERE j.chat_id = c.ROWID AND m.item_type = 0) AS total
-            FROM chat c
-            WHERE last_date IS NOT NULL AND \(conditions.joined(separator: " AND "))
-            ORDER BY last_date DESC
-            LIMIT \(max(1, min(limit, 500)))
-            """
-            let stmt = try prepare(db, sql, binds: [])
-            defer { sqlite3_finalize(stmt) }
-            let participantsByChat = chatParticipants(db)
-            var out: [Chat] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let rowId = Int(sqlite3_column_int64(stmt, 0))
-                let identifier = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-                let display = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
-                let service = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
-                let lastRaw = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 4)
-                let unread = Int(sqlite3_column_int64(stmt, 5))
-                let total = Int(sqlite3_column_int64(stmt, 6))
-                let last = lastMessage(db, chatRow: rowId)
-                out.append(Chat(rowId: rowId, identifier: identifier,
-                                displayName: (display?.isEmpty == false) ? display : nil,
-                                service: service, participants: participantsByChat[rowId] ?? [],
-                                lastDate: lastRaw.map(date(fromRaw:)),
-                                lastText: last?.text ?? "", lastFromMe: last?.fromMe ?? false,
-                                lastHandle: last?.handle, lastHasAttachments: last?.attachments ?? false,
-                                unread: unread, messageCount: total))
-            }
-            return out
+        try withDatabase { try chats($0, limit: limit, since: since) }
+    }
+
+    static func chats(_ db: OpaquePointer, limit: Int, since: Date?) throws -> [Chat] {
+        var conditions = ["last_date IS NOT NULL"]
+        if let since { conditions.append("last_date >= \(rawDate(since))") }
+        let sql = """
+        SELECT c.ROWID, c.chat_identifier, c.display_name, c.service_name,
+               summary.last_date, summary.unread, summary.total
+        FROM chat c
+        JOIN (
+            SELECT j.chat_id, MAX(m.date) AS last_date,
+                   SUM(CASE WHEN m.is_from_me = 0 AND m.is_read = 0 THEN 1 ELSE 0 END) AS unread,
+                   COUNT(*) AS total
+            -- CROSS JOIN keeps the large message table scan sequential.
+            FROM message m CROSS JOIN chat_message_join j
+            WHERE j.message_id = m.ROWID AND m.item_type = 0
+            GROUP BY j.chat_id
+        ) summary ON summary.chat_id = c.ROWID
+        WHERE \(conditions.joined(separator: " AND "))
+        ORDER BY last_date DESC
+        LIMIT \(max(1, min(limit, 500)))
+        """
+        let stmt = try prepare(db, sql, binds: [])
+        defer { sqlite3_finalize(stmt) }
+        let participantsByChat = chatParticipants(db)
+        var out: [Chat] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowId = Int(sqlite3_column_int64(stmt, 0))
+            let identifier = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let display = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+            let service = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
+            let lastRaw = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 4)
+            let unread = Int(sqlite3_column_int64(stmt, 5))
+            let total = Int(sqlite3_column_int64(stmt, 6))
+            let last = lastMessage(db, chatRow: rowId)
+            out.append(Chat(rowId: rowId, identifier: identifier,
+                            displayName: (display?.isEmpty == false) ? display : nil,
+                            service: service, participants: participantsByChat[rowId] ?? [],
+                            lastDate: lastRaw.map(date(fromRaw:)),
+                            lastText: last?.text ?? "", lastFromMe: last?.fromMe ?? false,
+                            lastHandle: last?.handle, lastHasAttachments: last?.attachments ?? false,
+                            unread: unread, messageCount: total))
         }
+        return out
     }
 
     private static func lastMessage(_ db: OpaquePointer, chatRow: Int)
