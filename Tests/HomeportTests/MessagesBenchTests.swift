@@ -27,6 +27,11 @@ final class MessagesBenchTests: XCTestCase {
         for run in 1...3 {
             try measure("messages_query limit 50, no filter (run \(run))") { _ = try query.handler(["limit": 50]) }
         }
+        for run in 1...3 {
+            try measure("messages_chats limit 50, no filter (run \(run))") {
+                _ = try MessagesStore.chats(limit: 50, since: nil)
+            }
+        }
         try measure("messages_query one handle, last 30 days") {
             _ = try query.handler(["handle": "+15550000007", "sinceDays": 30])
         }
