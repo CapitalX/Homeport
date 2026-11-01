@@ -239,8 +239,10 @@ out=$(call contacts_query '{"limit":40}' | q "any(c.get('phonesE164') for c in o
 
 # notes_query folder scoping: `folders whose name is "X" of acct` parsed the
 # `of acct` as part of the string and failed -1723 on every folder.
-fold=$(call notes_folders '{}' | q "o['folders'][0]['folder']")
-if [[ "$fold" != __* ]]; then
+fold=$(call notes_folders '{}' | q "next((f['folder'] for f in o['folders'] if (f.get('noteCount') or 0) > 0), '')")
+if [[ -z "$fold" ]]; then
+    info "notes_query folder scoping skipped (no nonempty folder)"
+elif [[ "$fold" != __* ]]; then
     out=$(call notes_query "{\"folder\":\"$fold\",\"limit\":3}" | q "sorted({n['folder'] for n in o['notes']})")
     [[ "$out" == "['$fold']" ]] && green "notes_query scopes to a folder ($fold)" \
                                 || red "notes_query folder scoping broken: $out"
@@ -256,7 +258,7 @@ out=$(call notes_query '{"folder":"__nope__","limit":1}')
 # the start but declared in zero schemas, so no client could find it.
 out=$(python3 -c "
 import json,subprocess
-r=subprocess.run(['curl','-s','-m','60','-X','POST','$ENDPOINT','-d',
+r=subprocess.run(['curl','-s','-m','60','-X','POST','$ENDPOINT','-H','Content-Type: application/json','-d',
   '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'],capture_output=True,text=True)
 t=json.loads(r.stdout)['result']['tools']
 need=['messages_send','notes_create','notes_append','contacts_merge','contacts_delete',
