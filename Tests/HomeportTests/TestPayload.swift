@@ -1,4 +1,5 @@
 import Foundation
+@testable import Homeport
 
 /// Decode JSON inside the untrusted envelope in fixture responses.
 func testPayload(_ text: String) -> JSONObject? {
