@@ -112,7 +112,7 @@ tracked by the same watchdog. Ping reports `warm` and `notesLane` without waitin
 | `UnixSocketListener` | `UnixSocketListener.swift` | may this connection speak at all: socket `0600` in a `0700` dir, kernel peer uid must be allowed (root = tailscaled) | HTTP only; what makes the headers below trustworthy |
 | `TailnetIdentity` | `TailnetIdentity.swift` | who is calling (headers `tailscale serve` overwrites; no tokens, no secrets on disk). `X-Forwarded-For` is required; `Tailscale-User-Login` is optional because serve sends none for **tagged** devices, whose only gate is enrollment by address | HTTP only |
 | `Auth` | `Auth.swift` | what that node may do (`policy.json` scopes; **fails closed**) | HTTP only |
-| `NoteGuard` | `NoteGuard.swift` | may this Notes content be *returned* (`readBlockedNoteFolders`) | every transport; a guardrail, not a boundary |
+| `NoteGuard` | `NoteGuard.swift` | may this Notes folder be *seen at all* (`hiddenNoteFolders`: left out of listings, "not found" on every read and write, never named in an error; `requireVisible` runs before any id-targeted Apple Event and `NoteFolders` drops hidden folders from the tree). The former `readBlockedNoteFolders` (write-only) is folded in and read as hidden. | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
 | recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
@@ -189,7 +189,7 @@ subset of that schema), so reading and acting share one mental model.
 
 | Path | What |
 |---|---|
-| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`, `messagesRead` (`mode` full/heartbeat/off + `fullReadHandles`), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. Re-read within two seconds of a change (`Auth.policyRecheck`). |
+| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `hiddenNoteFolders` (a list, or `{folders, local}`; `readBlockedNoteFolders` is read as an alias), `allowedRecipients`, `messagesRead` (`mode` heartbeat/full/off + `fullReadHandles` + `local`), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; no `messagesRead` ⇒ heartbeat; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. The `local` flags are parsed and reported, never acted on: reserved for a future local model. Re-read within two seconds of a change (`Auth.policyRecheck`). |
 | `~/Library/Application Support/homeport/jobs/` | finished `bridge_job` results, one JSON file each, kept an hour (HTTP service only) |
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |
 | `~/Library/Logs/homeport.{out,err}.log` | daemon output |

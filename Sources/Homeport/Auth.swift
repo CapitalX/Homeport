@@ -128,13 +128,14 @@ enum Auth {
     struct Policy {
         let allowedUsers: Set<String>              // tailnet logins permitted at all
         let byAddress: [String: (node: String, scopes: Set<Scope>)]
-        /// Notes folders whose CONTENT must never be returned. Writes still
-        /// allowed. Enforced by NoteGuard on every transport, not here, because
-        /// this type only runs for HTTP.
-        let readBlockedNoteFolders: [String]
+        /// Notes folders that do not exist as far as a model is concerned: not
+        /// listed, not searchable, not readable, not writable, never named in
+        /// an error. Enforced by NoteGuard and the Notes store on every
+        /// transport, not here, because this type only runs for HTTP.
+        let hiddenNotes: HiddenNotes
         /// Handles `messages_send` may deliver to, normalized. Enforced in the
         /// tool handler rather than in `authorize`, for the same reason as
-        /// `readBlockedNoteFolders`: this type only runs for HTTP, and stdio
+        /// `hiddenNotes`: this type only runs for HTTP, and stdio
         /// needs the rule just as much.
         ///
         /// Deliberately stores literal handles, never contact names —
@@ -149,15 +150,27 @@ enum Auth {
         let filesRoots: [String]
     }
 
+    /// `hiddenNoteFolders` in policy.json: a list of names or paths, or an
+    /// object `{folders, local}`. `local` is reserved for a future local model
+    /// that may see these folders; it is parsed and reported, nothing acts on it.
+    struct HiddenNotes: Equatable {
+        let folders: [String]
+        var local = false
+
+        static let none = HiddenNotes(folders: [])
+    }
+
     /// `messagesRead` in policy.json.
     ///
-    /// - `full`: message text is returned (the default, and the behaviour
-    ///   before this setting existed).
-    /// - `heartbeat`: a model learns THAT a message arrived, when, from which
-    ///   handle (and which contact, when Contacts can say), whether it carried
-    ///   an attachment, but never what it said. Handles in `fullReadHandles`
-    ///   are the exception: their messages come back in full.
+    /// - `heartbeat` (the default): a model learns THAT a message arrived,
+    ///   when, from which handle (and which contact, when Contacts can say),
+    ///   whether it carried an attachment, but never what it said. Handles in
+    ///   `fullReadHandles` are the exception: their messages come back in full.
+    /// - `full`: message text is returned.
     /// - `off`: `messages_query` and `messages_chats` refuse.
+    ///
+    /// `local` is reserved for a future local model that may read in full
+    /// regardless of mode; it is parsed and reported, nothing acts on it.
     ///
     /// Like `allowedRecipients`, the per-contact list holds literal handles,
     /// never names: a name can be re-pointed by editing a contact.
@@ -165,8 +178,10 @@ enum Auth {
         enum Mode: String { case full, heartbeat, off }
         let mode: Mode
         let fullReadHandles: Set<String>
+        var local = false
 
         static let full = MessagesRead(mode: .full, fullReadHandles: [])
+        static let heartbeat = MessagesRead(mode: .heartbeat, fullReadHandles: [])
 
         func allowsText(from handle: String?) -> Bool {
             switch mode {
@@ -226,8 +241,8 @@ enum Auth {
         guard let data = try? Data(contentsOf: policyURL),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
-            return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
-                          allowedRecipients: [], messagesRead: .full, filesRoots: [])
+            return Policy(allowedUsers: [], byAddress: [:], hiddenNotes: .none,
+                          allowedRecipients: [], messagesRead: .heartbeat, filesRoots: [])
         }
         return parsePolicy(root)
     }
@@ -241,33 +256,55 @@ enum Auth {
             let scopes = Set((entry["scopes"] as? [String] ?? []).compactMap(Scope.init(rawValue:)))
             byAddress[address] = (node, scopes)
         }
-        let blocked = root["readBlockedNoteFolders"] as? [String] ?? []
+        let hidden = parseHiddenNotes(root)
         let recipients = Set((root["allowedRecipients"] as? [String] ?? []).map(normalizeHandle))
         let messagesRead = parseMessagesRead(root.object("messagesRead"))
         // Roots are kept as written (a leading ~ allowed); FilesPolicy
         // resolves them against the real filesystem at call time.
         let roots = (root["filesRoots"] as? [String] ?? []).filter { !$0.isEmpty }
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
-            + ", \(blocked.count) read-blocked notes folder(s)"
+            + ", \(hidden.folders.count) hidden notes folder(s)"
             + ", \(recipients.count) allowed message recipient(s)"
             + ", messages read mode \(messagesRead.mode.rawValue)"
             + ", \(roots.count) files root(s)")
-        return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,
+        return Policy(allowedUsers: users, byAddress: byAddress, hiddenNotes: hidden,
                       allowedRecipients: recipients, messagesRead: messagesRead, filesRoots: roots)
     }
 
-    /// Absent means full (the behaviour before the setting existed). A mode
-    /// that is present but not recognised fails closed to `off`: a typo must
-    /// not quietly widen what a model can read.
+    /// `hiddenNoteFolders` as a list or as `{folders, local}`. The former key
+    /// `readBlockedNoteFolders` (write-only folders) is folded in: those
+    /// folders are now hidden, which is strictly more private.
+    static func parseHiddenNotes(_ root: JSONObject) -> HiddenNotes {
+        var folders: [String] = []
+        var local = false
+        if let list = root["hiddenNoteFolders"] as? [String] {
+            folders = list
+        } else if let object = root.object("hiddenNoteFolders") {
+            folders = object["folders"] as? [String] ?? []
+            local = object.bool("local") ?? false
+        }
+        if let legacy = root["readBlockedNoteFolders"] as? [String], !legacy.isEmpty {
+            Log.warn("auth: readBlockedNoteFolders is now hiddenNoteFolders; those folders are hidden entirely")
+            folders += legacy
+        }
+        var seen = Set<String>()
+        return HiddenNotes(folders: folders.filter { !$0.isEmpty && seen.insert($0).inserted }, local: local)
+    }
+
+    /// Absent means heartbeat: a fresh install tells a model who wrote and
+    /// when, never what, until the owner chooses otherwise. A mode that is
+    /// present but not recognised fails closed to `off`: a typo must not
+    /// quietly widen what a model can read.
     static func parseMessagesRead(_ raw: JSONObject?) -> MessagesRead {
-        guard let raw else { return .full }
+        guard let raw else { return .heartbeat }
         let handles = Set((raw["fullReadHandles"] as? [String] ?? []).map(normalizeHandle))
-        let modeText = raw.string("mode") ?? "full"
+        let local = raw.bool("local") ?? false
+        let modeText = raw.string("mode") ?? "heartbeat"
         guard let mode = MessagesRead.Mode(rawValue: modeText.lowercased()) else {
             Log.warn("auth: messagesRead.mode is not full, heartbeat or off; reads are off until fixed")
-            return MessagesRead(mode: .off, fullReadHandles: handles)
+            return MessagesRead(mode: .off, fullReadHandles: handles, local: local)
         }
-        return MessagesRead(mode: mode, fullReadHandles: handles)
+        return MessagesRead(mode: mode, fullReadHandles: handles, local: local)
     }
 
     // MARK: - Checking

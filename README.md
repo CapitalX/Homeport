@@ -28,7 +28,7 @@ Homeport is for people who keep their lives in Apple's apps, use an AI assistant
 
 - **You have a Mac that stays on, and you work from other devices.** An always-on Mac at home, and a Linux laptop, a Windows PC, a phone or a server-side agent that should be able to reach your calendar, reminders, contacts and notes. This is what Homeport does that stdio-only servers can't: it serves over Tailscale, with no API keys to manage and nothing on the public internet.
 - **You want your AI to actually manage your Apple apps, not just read them.** Recurrence and alarm writes, full contact editing with duplicate merging, bulk reminder cleanup. And permissions that don't break after every rebuild.
-- **You're wary of handing an AI your messages and contacts.** Externally authored text is fenced as untrusted, sending is restricted to an allowlist, the audit log records actions but never content, Notes folders can be made write-only.
+- **You're wary of handing an AI your messages and contacts.** Externally authored text is fenced as untrusted, sending is restricted to an allowlist, the audit log records actions but never content, Messages are a heartbeat (who wrote and when, never what) until you say otherwise, and Notes folders can be hidden entirely.
 
 **Probably not for you if** you want a one-click install (you build it and create your own signing certificate), you don't have a Mac to run it on, you want it inside a web app like claude.ai (it deliberately stays on your tailnet), or you only need "what's on my calendar" on a single Mac — a simpler stdio server will do.
 
@@ -85,7 +85,7 @@ Recurrence and timed alarms, plus **bulk operations** that apply one change acro
 Search across name, nickname, organization, job title, **email and phone** — phone matching ignores formatting, so `555-0101`, `(555) 0101` and `+15555550101` all find the same person. Duplicate detection groups by shared phone or email; merge takes the union of all fields. Updates use add/remove semantics so an edit never silently destroys values you didn't mention.
 
 ### 📝 Notes
-Create and append with HTML bodies, across every account and folder. Search returns metadata and snippets; full bodies require an explicit read, so a broad query can't accidentally dump your entire notes database into a context window. Individual folders can be marked **write-only** (see [Security](#-security-model)).
+Create and append with HTML bodies, across every account and folder. Search returns metadata and snippets; full bodies require an explicit read, so a broad query can't accidentally dump your entire notes database into a context window. Individual folders can be **hidden** from a model altogether (see [Security](#-security-model)).
 
 ### 💬 Messages
 Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
@@ -174,7 +174,7 @@ transaction by id, without enumerating accounts or folders. Append still reads t
 current body from the app before setting it, preserving edits since the snapshot.
 Writes are never retried automatically. After a write, unchanged database files cause
 app fallback for up to five seconds while Notes flushes its changes. Title-based
-append requires a unique readable match; use `noteId` to disambiguate. Title-based app fallback is refused when the read-block policy names a path.
+append requires a unique match; use `noteId` to disambiguate. Title-based app fallback is refused when the hidden-folder policy names a path.
 
 The database layout is undocumented. The mapper follows the entity/relationship
 layout described by [Apple Cloud Notes Parser](https://github.com/threeplanetssoftware/apple_cloud_notes_parser),
@@ -189,13 +189,14 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 | `messages_chats` | Conversations by recency with unread counts, last message and who sent it; `awaitingReply` for threads waiting on you |
 | `messages_send` | Send an iMessage — allowlisted recipients only |
 
-What `messages_query` and `messages_chats` return is set on the Mac, not by the caller:
+What `messages_query` and `messages_chats` return is set on the Mac, not by the caller. **Heartbeat is the default**: until you change it, a model learns who wrote and when, never what.
 
 ```bash
 ./pipeline/messages-access.sh                  # show the mode
-./pipeline/messages-access.sh mode heartbeat   # who wrote and when, never what
-./pipeline/messages-access.sh allow +15555550100   # ...except this person, in full
+./pipeline/messages-access.sh allow +15555550100   # this person's messages in full
+./pipeline/messages-access.sh mode full        # every message in full
 ./pipeline/messages-access.sh mode off         # reads refuse outright
+./pipeline/messages-access.sh mode heartbeat   # back to the default
 ```
 
 In heartbeat mode every row keeps `date`, `direction`, `handle`, `contact` (when Contacts knows the handle), `isGroup`, `hasAttachments`, and has `text: null, redacted: true`. `search` is refused unless pinned to an enrolled handle, since a match would reveal the text. The policy file is re-read within two seconds of a change.
@@ -295,14 +296,14 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
     "my-laptop": { "address": "100.100.100.100", "scopes": ["read", "write"] },
     "my-phone":  { "address": "100.100.100.101", "scopes": ["read"] }
   },
-  "readBlockedNoteFolders": ["Private"],
+  "hiddenNoteFolders": { "folders": ["Journal", "Work/Compensation"], "local": false },
   "allowedRecipients": ["+15555550100"],
-  "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"] },
+  "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"], "local": false },
   "filesRoots": ["~/Documents", "~/Desktop/Shared"]
 }
 ```
 
-`messagesRead` and `filesRoots` are enforced on every transport, stdio included, like the Notes read block and the recipient allowlist. Edits to `policy.json` take effect within two seconds; no restart.
+`hiddenNoteFolders` also accepts a plain list. `messagesRead`, `hiddenNoteFolders` and `filesRoots` are enforced on every transport, stdio included, like the recipient allowlist. Edits to `policy.json` take effect within two seconds; no restart. The `local` flags are reserved: they are parsed and reported by `bridge_ping` but nothing acts on them yet. They are the switch for a future local model that would be allowed to see hidden folders and read messages in full while remote callers stay on the heartbeat. (A `readBlockedNoteFolders` key from an older policy is still read, and those folders are now hidden rather than write-only.)
 
 Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no scopes it enrolls **read-only**. A missing or malformed policy **rejects everything** — it fails closed.
 
@@ -346,7 +347,9 @@ Classification is a static table over every registered tool that **fails closed*
 
 **📓 The audit log records metadata, never content.** One JSON object per line, rotated at 5 MB × 5 generations. It answers *who did what to which record* — never what it said. Message bodies, note contents and search terms are deliberately excluded.
 
-**🚫 Folders can be write-only.** Any folder in `readBlockedNoteFolders` can be written to but never read from, enforced on every transport including local stdio.
+**🚫 Folders can be hidden.** Any folder in `hiddenNoteFolders` (a name, or a path like `Work/Compensation`, subfolders included) does not exist as far as a model can tell: it is left out of `notes_folders` and `notes_query`, and reading, appending to, moving into or creating in it answers with the same "not found" text as an id that was never valid. Error text that would name a hidden folder is replaced. Enforced on every transport including local stdio, and in effect within two seconds of editing `policy.json`.
+
+**💬 Messages are a heartbeat by default.** With no `messagesRead` in `policy.json`, a model learns that a message arrived, when, from which handle and contact, never what it said. `full` and `off` are deliberate choices, and `fullReadHandles` opens one person at a time.
 
 ---
 
@@ -416,7 +419,7 @@ Full diagnostics: `./deploy/healthcheck.sh`
 
 **One lane per domain.** Both transports share a dispatcher. Calendar, Reminders (on its own `EKEventStore`), Contacts, Messages, Voice Memos, Maps and Files each run on their own serial queue, so a slow bulk reminders write never sits in front of a calendar read. Notes handlers, warm-up and Apple Events share a separate reservation that a caller may wait for once. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs. Results are compact JSON (`HOMEPORT_PRETTY_JSON=1` indents them).
 
-**One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a read-blocked folder or note are replaced with a generic refusal, since an AppleScript error can echo a note's title back.
+**One exit point.** Every tool result — success, replay or error — leaves through a single function where the note guard, the untrusted envelope and the audit record are applied. Earlier versions built responses at five separate exits and the error paths bypassed the guard — a real leak. Errors from a Notes call that involves a hidden folder or note are replaced with the ordinary not-found text, since an AppleScript error can echo a note's title or folder back.
 
 **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity story.
 

@@ -50,6 +50,9 @@ enum DiagnosticTools {
             let policy = Auth.policy()
             capabilities["messagesRead"] = policy.messagesRead.mode.rawValue
                 + (policy.messagesRead.fullReadHandles.isEmpty ? "" : " (\(policy.messagesRead.fullReadHandles.count) handle(s) enrolled for full read)")
+                + (policy.messagesRead.local ? "; local: true (reserved, no effect yet)" : "")
+            capabilities["hiddenNoteFolders"] = "\(policy.hiddenNotes.folders.count) folder(s)"
+                + (policy.hiddenNotes.local ? "; local: true (reserved, no effect yet)" : "")
             let roots = FilesPolicy.roots(from: policy.filesRoots)
             capabilities["files"] = roots.isEmpty ? "off (no filesRoots in policy.json)" : "ok (\(roots.count) root(s))"
             capabilities["maps"] = "ok (no grant needed; requires network)"

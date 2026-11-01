@@ -16,9 +16,14 @@ final class ReadModeAndPolicyTests: XCTestCase {
 
     // MARK: - Policy parsing
 
-    func testMessagesReadDefaultsToFullAndFailsClosedOnATypo() {
-        XCTAssertEqual(Auth.parseMessagesRead(nil), .full)
+    func testMessagesReadDefaultsToHeartbeatAndFailsClosedOnATypo() {
+        XCTAssertEqual(Auth.parseMessagesRead(nil), .heartbeat)
+        XCTAssertEqual(Auth.parseMessagesRead([:]).mode, .heartbeat)
+        XCTAssertEqual(Auth.parseMessagesRead(["mode": "full"]).mode, .full)
         XCTAssertEqual(Auth.parseMessagesRead(["mode": "heartbeat"]).mode, .heartbeat)
+        // Reserved for a future local model: parsed, reported, not acted on.
+        XCTAssertTrue(Auth.parseMessagesRead(["mode": "heartbeat", "local": true]).local)
+        XCTAssertFalse(Auth.parseMessagesRead(["mode": "heartbeat"]).local)
         XCTAssertEqual(Auth.parseMessagesRead(["mode": "Off"]).mode, .off)
         XCTAssertEqual(Auth.parseMessagesRead(["mode": "hartbeat"]).mode, .off, "an unknown mode must not widen reads")
         let parsed = Auth.parseMessagesRead(["mode": "heartbeat", "fullReadHandles": ["+1 555-000-0001", "Someone@example.com"]])
@@ -34,8 +39,31 @@ final class ReadModeAndPolicyTests: XCTestCase {
         XCTAssertEqual(policy.messagesRead.mode, .heartbeat)
         XCTAssertEqual(policy.filesRoots, ["~/Documents"])
         let legacy = Auth.parsePolicy(["allowedUsers": [], "nodes": [:]])
-        XCTAssertEqual(legacy.messagesRead, .full)
+        XCTAssertEqual(legacy.messagesRead, .heartbeat, "a fresh policy reads Messages as a heartbeat")
         XCTAssertTrue(legacy.filesRoots.isEmpty)
+        XCTAssertEqual(legacy.hiddenNotes, .none)
+    }
+
+    func testHiddenNoteFoldersAcceptAListOrAnObjectAndFoldInTheOldKey() {
+        XCTAssertEqual(Auth.parseHiddenNotes(["hiddenNoteFolders": ["Journal", "", "Work/Pay"]]).folders, ["Journal", "Work/Pay"])
+        let object = Auth.parseHiddenNotes(["hiddenNoteFolders": ["folders": ["Journal"], "local": true] as JSONObject])
+        XCTAssertEqual(object.folders, ["Journal"])
+        XCTAssertTrue(object.local, "reserved for a future local model; nothing acts on it yet")
+        // The former write-only list is now hidden: strictly more private, never less.
+        let folded = Auth.parseHiddenNotes(["readBlockedNoteFolders": ["Private"], "hiddenNoteFolders": ["Journal", "Private"]])
+        XCTAssertEqual(folded.folders, ["Journal", "Private"])
+        XCTAssertFalse(folded.local)
+        XCTAssertEqual(Auth.parseHiddenNotes([:]), .none)
+    }
+
+    func testHiddenReadLooksLikeNotFound() {
+        let out = NoteGuard.filter(tool: "notes_read", args: ["id": "n1"],
+                                   value: ["id": "n1", "folder": "Journal", "folderPath": "Journal", "body": "secret"],
+                                   hiddenFolders: ["Journal"], isHiddenId: { _ in false }) as! JSONObject
+        XCTAssertEqual(out.bool("notFound"), true)
+        XCTAssertNil(out["body"])
+        XCTAssertEqual(NoteGuard.scrubError(tool: "notes_read", args: ["id": "n1"], message: "Can't get note in Journal",
+                                            hiddenFolders: ["Journal"], isHiddenId: { _ in false }), NoteGuard.notFoundError)
     }
 
     // MARK: - Heartbeat rows

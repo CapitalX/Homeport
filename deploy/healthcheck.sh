@@ -246,9 +246,11 @@ import json,sys
 d=json.load(open('$POLICY'))
 assert d.get('allowedUsers'), 'no allowedUsers'
 assert d.get('nodes'), 'no nodes'
-print('%d user(s), %d node(s), %d blocked folder(s), %d allowed recipient(s)' % (
-    len(d['allowedUsers']), len(d['nodes']),
-    len(d.get('readBlockedNoteFolders',[])), len(d.get('allowedRecipients',[]))))" 2>/dev/null)"; then
+h=d.get('hiddenNoteFolders') or d.get('readBlockedNoteFolders') or []
+if isinstance(h, dict): h=h.get('folders') or []
+print('%d user(s), %d node(s), %d hidden notes folder(s), %d allowed recipient(s), messages %s' % (
+    len(d['allowedUsers']), len(d['nodes']), len(h), len(d.get('allowedRecipients',[])),
+    (d.get('messagesRead') or {}).get('mode','heartbeat')))" 2>/dev/null)"; then
     ok "policy.json parses and is populated"
     note "$POLICY_SUMMARY"
 else

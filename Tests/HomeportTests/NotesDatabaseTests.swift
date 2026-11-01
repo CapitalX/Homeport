@@ -285,8 +285,8 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertEqual(snapshot.notes.first { $0.id == id(201) }?.snippet, "")
         let descendant = try XCTUnwrap(snapshot.notes.first { $0.id == id(111) })
         let filtered = NoteGuard.filter(tool: "notes_read", args: [:], value: descendant.body(text: "private"),
-            blockedFolders: ["Ideas"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
-        XCTAssertEqual(filtered.bool("denied"), true)
+            hiddenFolders: ["Ideas"], isHiddenId: { _ in false }) as! JSONObject
+        XCTAssertEqual(filtered.bool("notFound"), true)
     }
 
     func testMacOS27ConflictingFolderVariantsFailClosed() throws {
@@ -365,33 +365,42 @@ final class NotesDatabaseTests: XCTestCase {
         try fixture.note(100, folder: 10)
         try fixture.note(101, folder: 12, text: "Private text", title: "Private title")
         let snapshot = try NotesDatabase(source: fixture.url).snapshot()
-        var protected = Set<String>()
-        func filter(_ tool: String, _ value: JSONObject) -> JSONObject {
-            NoteGuard.filter(tool: tool, args: [:], value: value, blockedFolders: ["Private"],
-                isProtectedId: { protected.contains($0) }, registerId: { protected.insert($0) }) as! JSONObject
+        var hidden = Set<String>()
+        func filter(_ tool: String, _ value: JSONObject, args: JSONObject = [:]) -> JSONObject {
+            NoteGuard.filter(tool: tool, args: args, value: value, hiddenFolders: ["Private"],
+                isHiddenId: { hidden.contains($0) }, registerId: { hidden.insert($0) }) as! JSONObject
         }
         let rows = snapshot.notes.map { $0.metadata(text: $0.text!) }
         let query = filter("notes_query", ["notes": rows])
         XCTAssertEqual(query.int("count"), 1)
-        XCTAssertEqual(query.int("suppressed"), 1)
+        XCTAssertNil(query["suppressed"], "a hidden note leaves no count behind")
         let privateNote = snapshot.notes[1]
-        XCTAssertEqual(filter("notes_read", privateNote.body(text: privateNote.text!)).bool("denied"), true)
-        _ = filter("notes_create", ["created": ["id": privateNote.id, "folder": "Private"]])
-        XCTAssertTrue(protected.contains(privateNote.id))
+        let read = filter("notes_read", privateNote.body(text: privateNote.text!))
+        XCTAssertEqual(read.bool("notFound"), true)
+        XCTAssertNil(read["body"])
+        XCTAssertFalse("\(read)".contains("Private"), "the reply must not name the folder")
+        _ = filter("notes_create", ["created": ["id": privateNote.id, "folder": "Private"]], args: ["folder": "Private"])
+        XCTAssertTrue(hidden.contains(privateNote.id))
         var replay = privateNote.body(text: privateNote.text!)
         replay["folder"] = "Ideas"
         replay["folderPath"] = "Ideas"
-        XCTAssertEqual(filter("notes_read", replay).bool("denied"), true, "Moved notes and replays stay protected by id")
+        XCTAssertEqual(filter("notes_read", replay).bool("notFound"), true, "Moved notes and replays stay hidden by id")
         let append = filter("notes_append", ["note": ["id": privateNote.id, "title": privateNote.title]])
-        XCTAssertNil(append.object("note")?.string("title"))
+        XCTAssertEqual(append.bool("notFound"), true)
+        XCTAssertNil(append["note"])
         let folders = filter("notes_folders", ["folders": snapshot.folderMetadata])["folders"] as! [JSONObject]
-        XCTAssertEqual(folders.first { $0.string("folder") == "Private" }?.bool("readable"), false)
+        XCTAssertNil(folders.first { $0.string("folder") == "Private" }, "a hidden folder is not listed at all")
+        XCTAssertFalse(folders.isEmpty)
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: privateNote.title,
-            folder: "Private", account: nil, blockedFolders: ["Private"], isProtected: { _ in false }))
+            folder: "Private", account: nil, hiddenFolders: ["Private"], isHidden: { _ in false }))
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: privateNote.title,
-            folder: nil, account: nil, blockedFolders: ["Private"], isProtected: { _ in false }))
+            folder: nil, account: nil, hiddenFolders: ["Private"], isHidden: { _ in false }))
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: "A note",
-            folder: nil, account: nil, blockedFolders: [], isProtected: { _ in true }))
+            folder: nil, account: nil, hiddenFolders: [], isHidden: { _ in true }))
+        // The folder tree itself drops hidden folders, so nothing can target them.
+        let tree = NoteFolders.from(snapshot, hidden: ["Private"])
+        XCTAssertNil(tree.first { $0.name == "Private" })
+        XCTAssertThrowsError(try NoteFolders.resolve("Private", account: nil, in: tree))
     }
 
     func testNestedPathPolicyAndWriteClassification() throws {
@@ -400,10 +409,10 @@ final class NotesDatabaseTests: XCTestCase {
         let snapshot = try NotesDatabase(source: fixture.url).snapshot()
         let note = snapshot.notes[0]
         let out = NoteGuard.filter(tool: "notes_read", args: [:], value: note.body(text: note.text!),
-            blockedFolders: ["Ideas/Drafts"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
-        XCTAssertEqual(out.bool("denied"), true)
+            hiddenFolders: ["Ideas/Drafts"], isHiddenId: { _ in false }) as! JSONObject
+        XCTAssertEqual(out.bool("notFound"), true)
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: note.title,
-            folder: note.folder.id, account: nil, blockedFolders: ["Drafts"], isProtected: { _ in false }))
+            folder: note.folder.id, account: nil, hiddenFolders: ["Drafts"], isHidden: { _ in false }))
         XCTAssertEqual(Auth.requiredScope(forTool: "notes_append"), .write)
     }
 
@@ -418,9 +427,9 @@ final class NotesDatabaseTests: XCTestCase {
                 return [:]
             })
         let filtered = NoteGuard.filter(tool: "notes_query", args: [:], value: ["notes": result],
-            blockedFolders: ["Private"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+            hiddenFolders: ["Private"], isHiddenId: { _ in false }) as! JSONObject
         XCTAssertEqual(filtered.int("count"), 0)
-        XCTAssertEqual(filtered.int("suppressed"), 1)
+        XCTAssertNil(filtered["suppressed"])
     }
 
     func testBodySearchFallbackMetadataCannotHideMoveIntoBlockedFolder() throws {
@@ -434,9 +443,9 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertEqual(result[0].string("folder"), "Private")
         XCTAssertNil(result[0].string("folderPath"))
         let filtered = NoteGuard.filter(tool: "notes_query", args: [:], value: ["notes": result],
-            blockedFolders: ["Private"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
+            hiddenFolders: ["Private"], isHiddenId: { _ in false }) as! JSONObject
         XCTAssertEqual(filtered.int("count"), 0)
-        XCTAssertEqual(filtered.int("suppressed"), 1)
+        XCTAssertNil(filtered["suppressed"])
     }
 
     func testPathPoliciesFailClosedWithoutResolvedPaths() throws {
@@ -444,17 +453,17 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertNoThrow(try NotesStore.requireLeafPolicyForFallback("Private"))
         let body: JSONObject = ["id": id(100), "folder": "Drafts", "body": "private"]
         let result = NoteGuard.filter(tool: "notes_read", args: [:], value: body,
-            blockedFolders: ["Ideas/Drafts"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
-        XCTAssertEqual(result.bool("denied"), true)
+            hiddenFolders: ["Ideas/Drafts"], isHiddenId: { _ in false }) as! JSONObject
+        XCTAssertEqual(result.bool("notFound"), true)
         let fixture = try Fixture()
         let snapshot = try NotesDatabase(source: fixture.url).snapshot()
         let parent = try snapshot.resolveFolder("Ideas", account: "Cloud")
         XCTAssertThrowsError(try NotesStore.validateFolderRename(resolved: parent, requested: parent.id,
-            blockedFolders: ["Ideas/Drafts"]))
+            hiddenFolders: ["Ideas/Drafts"]))
         XCTAssertThrowsError(try NotesStore.validateFolderRename(resolved: nil, requested: "Ideas",
-            blockedFolders: ["Private"]))
+            hiddenFolders: ["Private"]))
         XCTAssertNoThrow(try NotesStore.validateFolderRename(resolved: parent, requested: parent.id,
-            blockedFolders: ["Private"]))
+            hiddenFolders: ["Private"]))
     }
 
     func testSnapshotRejectsDatabaseAndSidecarSymlinks() throws {
@@ -539,8 +548,8 @@ final class NotesDatabaseTests: XCTestCase {
         try fixture.note(100, folder: 11)
         let note = try XCTUnwrap(NotesDatabase(source: fixture.url).snapshot().notes.first)
         let result = NoteGuard.filter(tool: "notes_read", args: [:], value: note.body(text: "private"),
-            blockedFolders: ["Ideas"], isProtectedId: { _ in false }, registerId: { _ in }) as! JSONObject
-        XCTAssertEqual(result.bool("denied"), true)
+            hiddenFolders: ["Ideas"], isHiddenId: { _ in false }) as! JSONObject
+        XCTAssertEqual(result.bool("notFound"), true)
     }
 
     func testSchemaVariantsPreservePrivacyAndAccountOwnership() throws {

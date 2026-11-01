@@ -54,17 +54,17 @@ final class NoteFoldersTests: XCTestCase {
         }
     }
 
-    /// Keep defensive scrubbing of nested protected folder and id arguments.
-    func testScrubberSeesNestedProtectedArguments() {
-        func scrub(_ tool: String, _ args: JSONObject, protected: Set<String> = []) -> String {
+    /// Keep defensive scrubbing of nested hidden folder and id arguments.
+    func testScrubberSeesNestedHiddenArguments() {
+        func scrub(_ tool: String, _ args: JSONObject, hidden: Set<String> = []) -> String {
             NoteGuard.scrubError(tool: tool, args: args, message: "boom",
-                                 blockedFolders: ["Private"], isProtectedId: { protected.contains($0) })
+                                 hiddenFolders: ["Private"], isHiddenId: { hidden.contains($0) })
         }
-        XCTAssertEqual(scrub("notes_query", ["ids": ["a"], "to": "Work/Private"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_query", ["moves": [["fromFolder": "Private", "to": "X"]]]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_query", ["ids": ["n1"], "to": "X"], protected: ["n1"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_query", ["action": "move", "folder": "A", "parent": "Private"]), NoteGuard.withheldError)
-        XCTAssertEqual(scrub("notes_query", ["action": "create", "paths": ["A", "Private/B"]]), NoteGuard.withheldError)
+        XCTAssertEqual(scrub("notes_query", ["ids": ["a"], "to": "Work/Private"]), NoteGuard.notFoundError)
+        XCTAssertEqual(scrub("notes_query", ["moves": [["fromFolder": "Private", "to": "X"]]]), NoteGuard.notFoundError)
+        XCTAssertEqual(scrub("notes_query", ["ids": ["n1"], "to": "X"], hidden: ["n1"]), NoteGuard.notFoundError)
+        XCTAssertEqual(scrub("notes_query", ["action": "move", "folder": "A", "parent": "Private"]), NoteGuard.notFoundError)
+        XCTAssertEqual(scrub("notes_query", ["action": "create", "paths": ["A", "Private/B"]]), NoteGuard.notFoundError)
         XCTAssertEqual(scrub("notes_query", ["ids": ["a"], "to": "Work"]), "boom")
     }
 

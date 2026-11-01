@@ -5,8 +5,8 @@
 # nothing needs a restart.
 #
 #   ./messages-access.sh                      show the current mode and the enrolled handles
-#   ./messages-access.sh mode full            message text is returned (the default)
-#   ./messages-access.sh mode heartbeat       a model learns THAT someone wrote, when, from which
+#   ./messages-access.sh mode full            message text is returned
+#   ./messages-access.sh mode heartbeat       the default: a model learns THAT someone wrote, when, from which
 #                                             number or address (and which contact, when Contacts
 #                                             knows it), and whether there was an attachment --
 #                                             never what was said
@@ -30,8 +30,8 @@ import json, pathlib, re, sys
 path = pathlib.Path(sys.argv[1])
 args = sys.argv[2:]
 doc = json.loads(path.read_text())
-section = doc.setdefault("messagesRead", {"mode": "full", "fullReadHandles": []})
-section.setdefault("mode", "full")
+section = doc.setdefault("messagesRead", {"mode": "heartbeat", "fullReadHandles": []})
+section.setdefault("mode", "heartbeat")
 section.setdefault("fullReadHandles", [])
 
 def normalize(handle):
