@@ -5,6 +5,12 @@ import Foundation
 // started: launchd's Umask key covers the agent, this covers stdio clients too.
 umask(0o077)
 
+// `Homeport policy ...` edits policy.json and exits. It touches no framework,
+// so it runs before the disclaim re-exec and needs no grant.
+if CommandLine.arguments.dropFirst().first == "policy" {
+    exit(PolicyCommand.run(Array(CommandLine.arguments.dropFirst(2))))
+}
+
 // STEP 0: One-shot permission bootstrap, launched as a real app via `open`.
 // Must come before the disclaim re-exec: a disclaimed process has no GUI
 // session, and macOS will not raise a TCC prompt for one. See PermissionGrant.

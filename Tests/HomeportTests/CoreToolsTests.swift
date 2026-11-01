@@ -23,7 +23,8 @@ final class CoreToolsTests: XCTestCase {
         XCTAssertEqual(Set(MCPServer.registeredToolNames), expected)
         XCTAssertEqual(Set(Auth.toolScopes.keys), expected)
         XCTAssertEqual(Set(Untrusted.toolTrust.keys), expected)
-        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "destroy"])
+        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "destroy", "admin"])
+        XCTAssertFalse(Auth.toolScopes.values.contains(.admin), "no tool may require admin: the settings page is not a tool")
     }
 
     func testVoiceMemoSchemasOnlyOfferMetadataAndExistingTranscripts() throws {

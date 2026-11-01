@@ -81,7 +81,10 @@ final class MCPServer {
     /// is not read-only even though its default action lists.
     static func annotations(for name: String, schema: JSONObject) -> JSONObject {
         func rank(_ s: Auth.Scope) -> Int {
-            switch s { case .read: return 0; case .write: return 1; case .message: return 2; case .destroy: return 3 }
+            switch s {
+            case .read: return 0; case .write: return 1; case .message: return 2; case .destroy: return 3
+            case .admin: return 4   // never on a tool; see CoreToolsTests
+            }
         }
         let scopes = Auth.actionScopes[name].map { Array($0.values) } ?? [Auth.requiredScope(forTool: name)]
         let worst = scopes.max { rank($0) < rank($1) } ?? .write

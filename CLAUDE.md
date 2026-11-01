@@ -21,6 +21,7 @@ BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/upd
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
 ./pipeline/add-device.sh <node> [read,write,message,destroy]   # enroll a tailnet device (default: read)
 ./pipeline/messages-access.sh [mode full|heartbeat|off | allow <handle> | revoke <handle>]   # how much of Messages a model may read; no restart
+bin/Homeport.app/Contents/MacOS/Homeport policy show|hide-folder|unhide-folder|messages|files-root|local ...   # every policy.json edit, validated; `policy help`
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
 ./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"   # every PR's change note
 ```
@@ -114,6 +115,7 @@ tracked by the same watchdog. Ping reports `warm` and `notesLane` without waitin
 | `Auth` | `Auth.swift` | what that node may do (`policy.json` scopes; **fails closed**) | HTTP only |
 | `NoteGuard` | `NoteGuard.swift` | may this Notes folder be *seen at all* (`hiddenNoteFolders`: left out of listings, "not found" on every read and write, never named in an error; `requireVisible` runs before any id-targeted Apple Event and `NoteFolders` drops hidden folders from the tree). The former `readBlockedNoteFolders` (write-only) is folded in and read as hidden. | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
+| `Admin` | `Admin.swift`, `AdminPage.swift` | the settings page at `/admin`: same identity headers, plus the `admin` scope (`Auth.authorizeAdmin`); POSTs need a same-origin `Origin` and JSON. Not a tool, so no model has a route to it. Writes go through `PolicyFile`, like the `policy` subcommand; audited by shape only | HTTP only |
 | recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
 
@@ -191,11 +193,14 @@ subset of that schema), so reading and acting share one mental model.
 |---|---|
 | `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `hiddenNoteFolders` (a list, or `{folders, local}`; `readBlockedNoteFolders` is read as an alias), `allowedRecipients`, `messagesRead` (`mode` heartbeat/full/off + `fullReadHandles` + `local`), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; no `messagesRead` ⇒ heartbeat; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. The `local` flags are parsed and reported, never acted on: reserved for a future local model. Re-read within two seconds of a change (`Auth.policyRecheck`). |
 | `~/Library/Application Support/homeport/jobs/` | finished `bridge_job` results, one JSON file each, kept an hour (HTTP service only) |
+| login keychain, service `dev.homeport.bridge.local-model` | the local model's bearer token (`Keychain`). The only secret Homeport stores; never in policy.json, and nothing reads it yet |
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |
 | `~/Library/Logs/homeport.{out,err}.log` | daemon output |
 | `/Library/Keychains/System.keychain` | the code-signing identity, installed by `deploy/install-signing-identity.sh`. It lives in the **system** keychain on purpose: an SSH session's default keychain is the system one, it cannot unlock `login.keychain`, and a user search list set with `security list-keychains` is ignored — so an identity in a user keychain is invisible to `codesign` over SSH and it silently ad-hoc signs instead. |
 
 `ContactsStore.allContacts()` is the one way to enumerate the address book: cached until Contacts posts a change from elsewhere or 60 s pass. This server's own create/update/delete calls `recordLocalWrite` to patch the cache (and ignores the echo notification for two seconds); a merge still invalidates. Use it rather than a fresh `CNContactFetchRequest`. `MessageTools.contactNames` resolves handles to names from the same cache and never prompts for Contacts.
+
+`PolicyFile` is the only code that writes policy.json (the `policy` subcommand and `/admin` both use it); it keeps keys it does not know, writes atomically at 0600, and `Auth.parsePolicy` stays the only reader. `localModel` (`endpoint`, `headerName`, `headerValue`) and the two `local` flags are saved and reported, never acted on.
 
 `FilesPolicy` is the boundary for `files_*` and `voicememos_export`: resolve every path through `FilesPolicy.resolve` (tilde, `..`, symlinks, non-existent destinations via their nearest existing ancestor) and never touch the filesystem from a path a caller supplied directly.
 
