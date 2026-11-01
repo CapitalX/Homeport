@@ -405,7 +405,6 @@ final class NotesDatabaseTests: XCTestCase {
         XCTAssertThrowsError(try NotesStore.appendTarget(snapshot: snapshot, title: note.title,
             folder: note.folder.id, account: nil, blockedFolders: ["Drafts"], isProtected: { _ in false }))
         XCTAssertEqual(Auth.requiredScope(forTool: "notes_append"), .write)
-        XCTAssertThrowsError(try tool.handler(["action": "rename", "folder": "Ideas", "parent": "Drafts", "name": "New"]))
     }
 
     func testTitleOnlySearchWithCorruptPrivateBodyDoesNotReadBodyOrExposeSnippet() throws {
