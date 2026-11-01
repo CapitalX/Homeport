@@ -106,6 +106,7 @@ enum Untrusted {
         // A recording of anyone but the owner speaking is externally authored.
         "voicememos_list": .untrusted,
         "voicememos_transcript": .untrusted,
+        "voicememos_transcribe": .untrusted,
         "voicememos_export": .untrusted,
 
         // Conversation names and last messages are other people's text.

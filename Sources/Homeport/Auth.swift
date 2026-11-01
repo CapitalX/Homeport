@@ -67,6 +67,7 @@ enum Auth {
         "notes_attachments": .read,
 
         "voicememos_list": .read,      "voicememos_transcript": .read,
+        "voicememos_transcribe": .read,
         "voicememos_export": .write,
 
         "messages_query": .read,       "messages_chats": .read,
