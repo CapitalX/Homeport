@@ -270,7 +270,12 @@ enum MessagesStore {
     /// instead of decoded one by one.
     static func count(_ db: OpaquePointer, _ filter: Filter) throws -> Int {
         let (clause, binds) = whereClause(filter)
-        let stmt = try prepare(db, "SELECT COUNT(*) \(joins) \(clause)", binds: binds)
+        var countJoins = "FROM message m"
+        if clause.contains("h.") { countJoins += " LEFT JOIN handle h ON m.handle_id = h.ROWID" }
+        // Keep the multiplicity of messages in several chats, just like query.
+        countJoins += " LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID"
+        if clause.contains("c.") { countJoins += " LEFT JOIN chat c ON c.ROWID = cmj.chat_id" }
+        let stmt = try prepare(db, "SELECT COUNT(*) \(countJoins) \(clause)", binds: binds)
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else {
             throw ToolError("Could not count messages: \(String(cString: sqlite3_errmsg(db)))")
