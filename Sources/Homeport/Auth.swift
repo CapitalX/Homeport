@@ -50,21 +50,34 @@ enum Auth {
         "reminders_bulk_update": .write,
 
         "calendar_calendars": .read,   "calendar_query": .read,
+        "calendar_freebusy": .read,
         "calendar_create_event": .write, "calendar_update_event": .write,
         "calendar_delete_event": .write,
 
         "contacts_query": .read,       "contacts_groups": .read,
         "contacts_duplicates": .read,  "contacts_merge": .destroy,
         "contacts_create": .write,     "contacts_update": .write,
-        "contacts_delete": .destroy,
+        "contacts_delete": .destroy,   "contacts_me": .read,
+        "contacts_vcard": .read,
 
         "notes_folders": .read,        "notes_query": .read,
         "notes_read": .read,           "notes_create": .write,
-        "notes_append": .write,
+        "notes_append": .write,        "notes_update": .write,
+        "notes_attachments": .read,
 
         "voicememos_list": .read,      "voicememos_transcript": .read,
+        "voicememos_export": .write,
 
-        "messages_query": .read,       "messages_send": .message,
+        "messages_query": .read,       "messages_chats": .read,
+        "messages_send": .message,
+
+        // Apple's servers, not this Mac's data; nothing is written anywhere.
+        "maps_search": .read,          "maps_geocode": .read,
+        "maps_directions": .read,
+
+        // Read-only inside policy.json's filesRoots (FilesPolicy fails closed).
+        "files_list": .read,           "files_search": .read,
+        "files_recent": .read,         "files_read": .read,
 
         // Both are .read for themselves; what they RUN is checked per nested
         // call by `requiredScopes`, so a read-only node can batch reads and
@@ -82,6 +95,10 @@ enum Auth {
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
                             "merge": .destroy, "delete": .destroy],
+        "notes_folders": ["list": .read, "create": .write, "rename": .write],
+        // Deleting a group keeps its contacts, but it is still a whole container.
+        "contacts_groups": ["list": .read, "create": .write, "rename": .write,
+                            "addMember": .write, "removeMember": .write, "delete": .destroy],
     ]
 
     /// Unknown tool names require `write`, so a tool added later without a table
@@ -124,6 +141,40 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
+        /// How much of Messages a model may read. Enforced in the tool
+        /// handlers (every transport), like the recipient allowlist.
+        let messagesRead: MessagesRead
+        /// Directories the `files_*` tools (and `voicememos_export`) may touch.
+        /// Empty means none: the file tools fail closed.
+        let filesRoots: [String]
+    }
+
+    /// `messagesRead` in policy.json.
+    ///
+    /// - `full`: message text is returned (the default, and the behaviour
+    ///   before this setting existed).
+    /// - `heartbeat`: a model learns THAT a message arrived, when, from which
+    ///   handle (and which contact, when Contacts can say), whether it carried
+    ///   an attachment, but never what it said. Handles in `fullReadHandles`
+    ///   are the exception: their messages come back in full.
+    /// - `off`: `messages_query` and `messages_chats` refuse.
+    ///
+    /// Like `allowedRecipients`, the per-contact list holds literal handles,
+    /// never names: a name can be re-pointed by editing a contact.
+    struct MessagesRead: Equatable {
+        enum Mode: String { case full, heartbeat, off }
+        let mode: Mode
+        let fullReadHandles: Set<String>
+
+        static let full = MessagesRead(mode: .full, fullReadHandles: [])
+
+        func allowsText(from handle: String?) -> Bool {
+            switch mode {
+            case .full: return true
+            case .off: return false
+            case .heartbeat: return handle.map { fullReadHandles.contains(Auth.normalizeHandle($0)) } ?? false
+            }
+        }
     }
 
     /// Canonical form for comparing message handles.
@@ -140,14 +191,33 @@ enum Auth {
     }
 
     private static var cachedPolicy: Policy?
+    private static var policyStamp: Date?
+    private static var policyChecked = Date.distantPast
     private static let policyLock = NSLock()
+    /// How often the file's modification time is looked at. A stat every two
+    /// seconds is free; it is what lets `messages-access.sh` and
+    /// `add-device.sh` take effect without a restart.
+    static let policyRecheck: TimeInterval = 2
 
     static func policy() -> Policy {
         policyLock.lock(); defer { policyLock.unlock() }
-        if let cachedPolicy { return cachedPolicy }
+        let now = Date()
+        if let cachedPolicy {
+            guard now.timeIntervalSince(policyChecked) >= policyRecheck else { return cachedPolicy }
+            policyChecked = now
+            let stamp = modificationDate(policyURL)
+            guard stamp != policyStamp else { return cachedPolicy }
+            Log.info("auth: policy file changed; reloading")
+        }
+        policyChecked = now
+        policyStamp = modificationDate(policyURL)
         let loaded = loadPolicy()
         cachedPolicy = loaded
         return loaded
+    }
+
+    private static func modificationDate(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
     private static func loadPolicy() -> Policy {
@@ -157,7 +227,7 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], readBlockedNoteFolders: [],
-                          allowedRecipients: [])
+                          allowedRecipients: [], messagesRead: .full, filesRoots: [])
         }
         return parsePolicy(root)
     }
@@ -173,11 +243,31 @@ enum Auth {
         }
         let blocked = root["readBlockedNoteFolders"] as? [String] ?? []
         let recipients = Set((root["allowedRecipients"] as? [String] ?? []).map(normalizeHandle))
+        let messagesRead = parseMessagesRead(root.object("messagesRead"))
+        // Roots are kept as written (a leading ~ allowed); FilesPolicy
+        // resolves them against the real filesystem at call time.
+        let roots = (root["filesRoots"] as? [String] ?? []).filter { !$0.isEmpty }
         Log.info("auth: policy loaded — \(users.count) user(s), \(byAddress.count) node(s)"
             + ", \(blocked.count) read-blocked notes folder(s)"
-            + ", \(recipients.count) allowed message recipient(s)")
+            + ", \(recipients.count) allowed message recipient(s)"
+            + ", messages read mode \(messagesRead.mode.rawValue)"
+            + ", \(roots.count) files root(s)")
         return Policy(allowedUsers: users, byAddress: byAddress, readBlockedNoteFolders: blocked,
-                      allowedRecipients: recipients)
+                      allowedRecipients: recipients, messagesRead: messagesRead, filesRoots: roots)
+    }
+
+    /// Absent means full (the behaviour before the setting existed). A mode
+    /// that is present but not recognised fails closed to `off`: a typo must
+    /// not quietly widen what a model can read.
+    static func parseMessagesRead(_ raw: JSONObject?) -> MessagesRead {
+        guard let raw else { return .full }
+        let handles = Set((raw["fullReadHandles"] as? [String] ?? []).map(normalizeHandle))
+        let modeText = raw.string("mode") ?? "full"
+        guard let mode = MessagesRead.Mode(rawValue: modeText.lowercased()) else {
+            Log.warn("auth: messagesRead.mode is not full, heartbeat or off; reads are off until fixed")
+            return MessagesRead(mode: .off, fullReadHandles: handles)
+        }
+        return MessagesRead(mode: mode, fullReadHandles: handles)
     }
 
     // MARK: - Checking

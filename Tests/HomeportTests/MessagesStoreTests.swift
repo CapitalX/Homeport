@@ -19,16 +19,20 @@ final class MessagesStoreTests: XCTestCase {
             PRAGMA journal_mode=WAL;
             PRAGMA wal_autocheckpoint=0;
             CREATE TABLE handle(ROWID INTEGER PRIMARY KEY, id TEXT);
-            CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, display_name TEXT, chat_identifier TEXT);
+            CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, display_name TEXT, chat_identifier TEXT,
+              service_name TEXT DEFAULT 'iMessage');
             CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
               date INTEGER, is_from_me INTEGER, handle_id INTEGER, item_type INTEGER DEFAULT 0,
               service TEXT, associated_message_type INTEGER DEFAULT 0, associated_message_guid TEXT,
               associated_message_emoji TEXT, cache_has_attachments INTEGER DEFAULT 0,
-              is_sent INTEGER DEFAULT 1, error INTEGER DEFAULT 0);
+              is_sent INTEGER DEFAULT 1, error INTEGER DEFAULT 0, is_read INTEGER DEFAULT 1);
             CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
             CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, filename TEXT, transfer_name TEXT,
+              mime_type TEXT, total_bytes INTEGER);
+            CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
             INSERT INTO handle VALUES (1, '+15550000001'), (2, '+15550000002');
-            INSERT INTO chat VALUES (1, '', '+15550000001'), (2, '', '+15550000002');
+            INSERT INTO chat(ROWID, display_name, chat_identifier) VALUES (1, '', '+15550000001'), (2, '', '+15550000002');
             INSERT INTO chat_handle_join VALUES (1, 1), (2, 2);
             """)
         let now = Int64((Date().timeIntervalSince1970 - 978_307_200) * 1_000_000_000)
@@ -63,15 +67,15 @@ final class MessagesStoreTests: XCTestCase {
 
     func testCountMatchesRowsWithoutTheLimit() throws {
         let db = try reader(); defer { sqlite3_close(db) }
-        XCTAssertEqual(try MessagesStore.count(db, handle: nil, sinceDays: nil), 120)
-        XCTAssertEqual(try MessagesStore.query(db, handle: nil, sinceDays: nil, limit: 500).count, 120)
-        XCTAssertEqual(try MessagesStore.count(db, handle: "0000002", sinceDays: nil), 40)
-        XCTAssertEqual(try MessagesStore.query(db, handle: "0000002", sinceDays: nil, limit: 500).count, 40)
+        XCTAssertEqual(try MessagesStore.count(db, .init()), 120)
+        XCTAssertEqual(try MessagesStore.query(db, .init(limit: 500)).count, 120)
+        XCTAssertEqual(try MessagesStore.count(db, .init(handle: "0000002")), 40)
+        XCTAssertEqual(try MessagesStore.query(db, .init(handle: "0000002", limit: 500)).count, 40)
     }
 
     func testLimitAndNewestFirst() throws {
         let db = try reader(); defer { sqlite3_close(db) }
-        let page = try MessagesStore.query(db, handle: nil, sinceDays: nil, limit: 5)
+        let page = try MessagesStore.query(db, .init(limit: 5))
         XCTAssertEqual(page.map(\.rowId), [120, 119, 118, 117, 116])
         XCTAssertEqual(page.first?.text, "hello 120")
     }
@@ -81,14 +85,14 @@ final class MessagesStoreTests: XCTestCase {
     /// connection (the delivery check polls on one connection).
     func testSeesUncheckpointedWritesOnTheSameConnection() throws {
         let db = try reader(); defer { sqlite3_close(db) }
-        XCTAssertEqual(try MessagesStore.count(db, handle: nil, sinceDays: nil), 120)
+        XCTAssertEqual(try MessagesStore.count(db, .init()), 120)
         try exec("""
             INSERT INTO message(ROWID, guid, text, date, is_from_me, handle_id, service)
             VALUES (121, 'g121', 'new', 9223372036854775000, 1, 1, 'iMessage');
             INSERT INTO chat_message_join VALUES (1, 121);
             """)
-        XCTAssertEqual(try MessagesStore.count(db, handle: nil, sinceDays: nil), 121)
-        XCTAssertEqual(try MessagesStore.query(db, handle: nil, sinceDays: nil, limit: 1).first?.text, "new")
+        XCTAssertEqual(try MessagesStore.count(db, .init()), 121)
+        XCTAssertEqual(try MessagesStore.query(db, .init(limit: 1)).first?.text, "new")
     }
 
     func testLatestOutgoingPicksTheNewestSentRowInThatChat() throws {
@@ -110,7 +114,7 @@ final class MessagesStoreTests: XCTestCase {
     func testReaderCannotWrite() throws {
         let db = try reader(); defer { sqlite3_close(db) }
         XCTAssertEqual(sqlite3_exec(db, "DELETE FROM message", nil, nil, nil), SQLITE_READONLY)
-        XCTAssertEqual(try MessagesStore.count(db, handle: nil, sinceDays: nil), 120)
+        XCTAssertEqual(try MessagesStore.count(db, .init()), 120)
     }
 
     func testOpenFailsCleanlyOnSomethingThatIsNotChatDB() throws {
@@ -118,6 +122,41 @@ final class MessagesStoreTests: XCTestCase {
         try Data("not a database".utf8).write(to: other)
         XCTAssertNil(MessagesStore.openReadOnly(other))
         XCTAssertNil(MessagesStore.openReadOnly(dir.appendingPathComponent("missing.db")))
+    }
+
+    func testSearchSinceAndChatFilters() throws {
+        let db = try reader(); defer { sqlite3_close(db) }
+        XCTAssertEqual(try MessagesStore.count(db, .init(search: "hello 11")), 11, "11, 110...119")
+        XCTAssertEqual(try MessagesStore.query(db, .init(search: "hello 120", limit: 5)).map(\.rowId), [120])
+        // `since` is an instant; rows are one second apart ending now.
+        XCTAssertEqual(try MessagesStore.count(db, .init(since: Date().addingTimeInterval(-10.9))), 11)
+        XCTAssertEqual(try MessagesStore.count(db, .init(chat: "2")), 40)
+        XCTAssertEqual(try MessagesStore.count(db, .init(chat: "+15550000002")), 40)
+        XCTAssertEqual(try MessagesStore.count(db, .init(handle: "0000002", search: "hello 12")), 2, "12 and 120 are both handle 2's")
+    }
+
+    func testAttachmentsListTheFilesOfOneMessage() throws {
+        let db = try reader(); defer { sqlite3_close(db) }
+        try exec("""
+            UPDATE message SET cache_has_attachments = 1 WHERE ROWID = 7;
+            INSERT INTO attachment VALUES (1, '~/Library/Messages/Attachments/ab/IMG_0001.heic', 'IMG_0001.heic', 'image/heic', 2048);
+            INSERT INTO message_attachment_join VALUES (7, 1);
+            """)
+        let files = MessagesStore.attachments(db, messageId: 7)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files.first?.name, "IMG_0001.heic")
+        XCTAssertEqual(files.first?.mimeType, "image/heic")
+        XCTAssertEqual(files.first?.bytes, 2048)
+        XCTAssertTrue(MessagesStore.attachments(db, messageId: 8).isEmpty)
+    }
+
+    func testWhereClauseBindsEveryTextValueInOrder() {
+        let (sql, binds) = MessagesStore.whereClause(.init(handle: "555", search: "hi", chat: "chat1"))
+        XCTAssertEqual(binds, ["%555%", "%hi%", "chat1"])
+        XCTAssertTrue(sql.contains("h.id LIKE ?1"))
+        XCTAssertTrue(sql.contains("m.text LIKE ?2"))
+        XCTAssertTrue(sql.contains("c.chat_identifier = ?3"))
+        XCTAssertTrue(sql.hasPrefix("WHERE m.item_type = 0"))
     }
 
     func testDecodesTypedstreamBody() {
