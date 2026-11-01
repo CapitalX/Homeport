@@ -64,7 +64,7 @@ final class PolicyFileTests: XCTestCase {
         XCTAssertEqual(file.messagesRead.mode, .full)
         XCTAssertTrue(file.messagesRead.local)
         XCTAssertEqual(file.messagesRead.fullReadHandles.count, 2, "setting the mode keeps the handles")
-        try file.revokeHandle("555 000 0101")
+        try file.revokeHandle("+1 (555) 000-0101")
         XCTAssertEqual(file.messagesRead.fullReadHandles, ["someone@example.com"])
         XCTAssertThrowsError(try file.revokeHandle("+15550009999"))
         try file.write()
