@@ -16,7 +16,7 @@
 # work permanently. Run once, with sudo. Idempotent.
 set -uo pipefail
 
-NAME="Apple MCP Bridge"
+NAME="Homeport"
 SYS=/Library/Keychains/System.keychain
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo: sudo $0" >&2; exit 1; }
@@ -30,7 +30,7 @@ fi
 # Refuse to mint a SECOND cert with this common name.
 #
 # deploy/bootstrap-host.sh creates the same identity in a user keychain. If both
-# scripts run, `codesign -s "Apple MCP Bridge"` becomes literally ambiguous
+# scripts run, `codesign -s "Homeport"` becomes literally ambiguous
 # ("matches ... and ...") and every build fails -- or worse, resolves to the
 # other cert, which changes the app's designated requirement and drops all five
 # privacy grants at once. Full Disk Access has no prompt to re-fire.

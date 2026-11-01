@@ -37,6 +37,8 @@ is the on-host counterpart: it checks the installation rather than the tools.
 
 ### Signing is the TCC identity
 
+Hosts set up before this change have an identity named "Apple MCP Bridge"; set `CODESIGN_IDENTITY="Apple MCP Bridge"` there, or recreate the identity (which drops every grant: re-run `--grant` and re-add Full Disk Access).
+
 Every grant the app holds — Calendar, Reminders, Contacts, Full Disk Access, Automation for Notes and
 for Messages — is matched against its **designated requirement**, which for a self-signed identity is
 `identifier "dev.homeport.bridge" and certificate root = H"<cert sha1>"`. Change the
@@ -47,9 +49,9 @@ certificate and all of them stop matching at once. Four consequences, all enforc
   deliberately, delete the pin and rebuild — then re-run `--grant` and re-add Full Disk Access by hand,
   because FDA has no prompt to re-fire.
 - **Identities resolve by SHA-1, preferring the system keychain**, never by common name.
-  `deploy/bootstrap-host.sh` puts an "Apple MCP Bridge" cert in a user keychain and
+  `deploy/bootstrap-host.sh` puts a "Homeport" cert in a user keychain and
   `deploy/install-signing-identity.sh` puts one in the system keychain; a host that ran both has two
-  certs with the same name, and `codesign -s "Apple MCP Bridge"` then fails outright with
+  certs with the same name, and `codesign -s "Homeport"` then fails outright with
   `ambiguous (matches … and …)`. `install-signing-identity.sh` now refuses to mint a duplicate
   without `--force`.
 - **The build stages and swaps.** Signing happens on `bin/.stage-Homeport.app`, and the installed

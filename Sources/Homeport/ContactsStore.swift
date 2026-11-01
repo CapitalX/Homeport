@@ -106,7 +106,7 @@ final class ContactsStore {
 
         throw ToolError("""
         Contacts access is not granted. Grant it in System Settings ▸ Privacy & Security ▸ Contacts \
-        and enable "Apple MCP Bridge" (or "Homeport"). If it is missing or stuck, reset and retry: \
+        and enable "Homeport". If it is missing or stuck, reset and retry: \
         `tccutil reset AddressBook` then trigger this tool again.
         """)
     }

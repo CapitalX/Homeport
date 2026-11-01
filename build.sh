@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build (and sign) the Apple MCP Bridge single binary.
+# Build (and sign) the Homeport single binary.
 #
 # The binary embeds its own Info.plist into the __TEXT,__info_plist Mach-O
 # section via a linker flag, so EventKit/Contacts permission prompts carry the
@@ -9,7 +9,7 @@
 # Signing:
 #   - Set CODESIGN_IDENTITY to a "Developer ID Application: ..." (or Apple
 #     Development) identity for a STABLE TCC identity that survives rebuilds.
-#   - Otherwise the "Apple MCP Bridge" self-signed identity is used if one is
+#   - Otherwise the "Homeport" self-signed identity is used if one is
 #     installed (deploy/install-signing-identity.sh), and only failing that do we
 #     ad-hoc sign (-). Ad-hoc changes the code hash on every rebuild, so macOS
 #     may ask you to re-grant Calendar/Reminders/Contacts access after each one.
@@ -82,7 +82,7 @@ trap cleanup EXIT
 # Signing by common name is not safe here. A host that has run BOTH
 # deploy/bootstrap-host.sh (user keychain) and deploy/install-signing-identity.sh
 # (system keychain) ends up with two self-signed certs both called
-# "Apple MCP Bridge", and `codesign -s "Apple MCP Bridge"` then fails outright
+# "Homeport", and `codesign -s "Homeport"` then fails outright
 # with `ambiguous (matches ... and ...)`. Worse than failing: if it ever
 # resolved to the OTHER cert, the designated requirement changes and all five
 # privacy grants drop -- and Full Disk Access cannot be re-prompted, only
@@ -106,7 +106,7 @@ identity_hashes() {  # $1 = common name; prints one SHA-1 per line
 }
 
 echo "==> Resolving signing identity"
-WANTED="${CODESIGN_IDENTITY:-Apple MCP Bridge}"
+WANTED="${CODESIGN_IDENTITY:-Homeport}"
 SIGN_ID=""
 if [[ "$WANTED" =~ ^[0-9A-Fa-f]{40}$ ]]; then
     SIGN_ID="$WANTED"                       # already a hash; nothing to resolve

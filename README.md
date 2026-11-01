@@ -43,7 +43,7 @@ Homeport is for people who keep their lives in Apple's apps, use an AI assistant
 git clone https://github.com/CapitalX/homeport.git
 cd homeport
 
-sudo ./deploy/install-signing-identity.sh   # one-time: creates a local signing identity
+sudo ./deploy/install-signing-identity.sh   # one-time: creates the Homeport signing identity
 ./build.sh                                  # compile, bundle, sign
 ./deploy/install-bridge.sh                  # load the LaunchAgent
 ```
@@ -435,6 +435,8 @@ tccutil reset Calendar dev.homeport.bridge   # works
 **Why entitlements are mandatory.** Under the hardened runtime, macOS denies privacy-protected resources **silently** when the matching entitlement is absent — no prompt, no error, status stays `notDetermined` forever. Info.plist usage strings are necessary but not sufficient; both halves must be present.
 
 **Why signing identity matters.** With a real identity the grant records as `identifier + certificate leaf`, which survives rebuilds. Ad-hoc signing records a `cdhash` instead, pinned to one build — so every rebuild silently drops all permissions.
+
+Hosts set up before this change have an identity named "Apple MCP Bridge"; set `CODESIGN_IDENTITY="Apple MCP Bridge"` there, or recreate the identity (which drops every grant: re-run `--grant` and re-add Full Disk Access).
 
 **Granting over SSH.** TCC prompts need a GUI session and `open` fails with `error -600` from SSH. A launchd agent bootstrapped into the `gui/<uid>` domain *does* run inside that session, which is how `--grant` can be driven on a headless machine. Full Disk Access remains the exception — it must be added by hand, once.
 
