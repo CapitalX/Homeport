@@ -142,6 +142,8 @@ enum MessageTools {
                     + "and restart the bridge. This list is edited by hand on purpose.")
             }
 
+            // The default must never be the irreversible outward-facing action.
+            let confirmed = (args["confirmSend"] as? Bool) ?? false
             guard confirmed else {
                 return [
                     "sent": false,

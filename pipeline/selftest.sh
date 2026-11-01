@@ -239,7 +239,7 @@ r=subprocess.run(['curl','-s','-m','60','-X','POST','$ENDPOINT','-d',
   '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'],capture_output=True,text=True)
 t=json.loads(r.stdout)['result']['tools']
 need=['messages_send','notes_create','notes_append','contacts_merge','contacts_delete',
-      'calendar_delete_event','reminders_create','calendar_create_event','notes_create']
+      'calendar_delete_event','reminders_create','calendar_create_event']
 have={x['name'] for x in t if 'idempotencyKey' in x['inputSchema'].get('properties',{})}
 print('ok' if all(n in have for n in need) else 'missing: '+str([n for n in need if n not in have]))")
 [[ "$out" == "ok" ]] && green "idempotencyKey declared on all mutating tools" \
