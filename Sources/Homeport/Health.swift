@@ -19,6 +19,9 @@ enum BridgeLoad {
     private static var errors = 0
     private static let startedAt = Date()
 
+    /// Initialize the lazy timestamp in the serving process, before its first ping.
+    static func start() { _ = startedAt }
+
     @discardableResult
     static func begin(tool: String, caller: String?, job: String? = nil) -> UUID {
         lock.lock(); defer { lock.unlock() }
