@@ -58,7 +58,7 @@ final class EventKitStore {
         }
         return ToolError("""
         \(name) access is not fully granted (status: \(statusText)). \
-        Grant it in System Settings ▸ Privacy & Security ▸ \(name) and enable "Apple MCP Bridge" (or "Homeport"). \
+        Grant it in System Settings ▸ Privacy & Security ▸ \(name) and enable "Homeport". \
         If it is missing from that list or stuck, reset and retry: `tccutil reset \(reset)` then trigger this tool again.
         """)
     }

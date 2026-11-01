@@ -15,7 +15,7 @@
 # Safe to re-run.
 set -uo pipefail
 
-NAME="Apple MCP Bridge"
+NAME="Homeport"
 CFGDIR="$HOME/.config/homeport"
 KC="$CFGDIR/signing.keychain"
 PASSFILE="$CFGDIR/signing-keychain-password"
