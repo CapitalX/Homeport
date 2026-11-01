@@ -149,7 +149,7 @@ n=$(call reminders_lists '{}' | q "len(o['lists'])")
 
 echo
 echo "=== all tool families respond ==="
-for t in reminders_lists calendar_calendars contacts_groups notes_folders notes_query voicememos_list messages_query contacts_duplicates bridge_ping; do
+for t in reminders_lists calendar_calendars contacts_groups notes_folders notes_query voicememos_list messages_query messages_chats contacts_duplicates bridge_ping; do
     out=$(call "$t" '{}')
     [[ "$out" == __* ]] && red "$t -> ${out:0:70}" || green "$t"
 done

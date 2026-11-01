@@ -25,6 +25,12 @@ let package = Package(
                 // framework. AVFoundation + libsqlite3 back the Voice Memos
                 // reader.
                 .linkedFramework("AVFoundation"),
+                // Places and travel times; Spotlight (MDQuery) and PDF text for
+                // the file tools. None of these needs a TCC grant.
+                .linkedFramework("MapKit"),
+                .linkedFramework("CoreLocation"),
+                .linkedFramework("CoreServices"),
+                .linkedFramework("PDFKit"),
                 .linkedLibrary("sqlite3")
             ]
         ),

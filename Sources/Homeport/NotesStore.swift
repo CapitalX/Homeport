@@ -102,7 +102,7 @@ enum NotesStore {
         var results: [JSONObject] = []
         for note in snapshot.notes {
             if let folder, !folder.isEmpty, !note.folder.matches(folder) { continue }
-            let titleMatches = query.map { $0.isEmpty || note.title.contains($0) } ?? true
+            let titleMatches = query.map { $0.isEmpty || note.title.localizedCaseInsensitiveContains($0) } ?? true
             if !titleMatches && !searchBody { continue }
             let text: String
             var fallback: JSONObject?
@@ -121,7 +121,8 @@ enum NotesStore {
             }
             if let query, !query.isEmpty {
                 let currentTitle = fallback?.string("title") ?? note.title
-                if !currentTitle.contains(query) && !(searchBody && text.contains(query)) { continue }
+                if !currentTitle.localizedCaseInsensitiveContains(query)
+                    && !(searchBody && text.localizedCaseInsensitiveContains(query)) { continue }
             }
             var metadata = note.metadata(text: text)
             if let fallback {
@@ -399,6 +400,87 @@ enum NotesStore {
             throw ToolError("No unique readable note matches that title. Use noteId from notes_query.")
         }
         return note
+    }
+
+    /// Replace a note's body, rename it, or move it to another folder, by id.
+    /// Any combination; the receipt reports where the note ended up.
+    static func update(noteId: String, title: String?, bodyHTML: String?, folder: String?, account: String?) throws -> JSONObject {
+        defer { invalidateAfterWrite() }
+        var statements: [String] = []
+        if let bodyHTML {
+            // Notes takes the first line as the title; keep the current one
+            // unless a new one was given.
+            if let title {
+                statements.append("set body of theNote to \(quote("<h1>\(title)</h1>" + bodyHTML))")
+            } else {
+                statements.append("set body of theNote to \"<h1>\" & (name of theNote) & \"</h1>\" & \(quote(bodyHTML))")
+            }
+        } else if let title {
+            statements.append("set name of theNote to \(quote(title))")
+        }
+        var destination: NoteFolder?
+        if let folder, !folder.isEmpty {
+            let resolved = try NoteFolders.resolve(folder, account: account)
+            destination = resolved
+            statements.append("move theNote to folder id \(quote(resolved.id))")
+        }
+        guard !statements.isEmpty else {
+            throw ToolError("Nothing to change: pass `body`, `title` or `folder`.")
+        }
+        let source = """
+        tell application "Notes"
+            set theNote to note id \(quote(noteId))
+            \(statements.joined(separator: "\n    "))
+            set theNote to note id \(quote(noteId))
+            set f to container of theNote
+            return (id of theNote) & \(quote(separator)) & (name of theNote) & \(quote(separator)) & (name of f)
+        end tell
+        """
+        let fields = try split(run(source)).first ?? []
+        guard fields.count >= 2 else { throw ToolError("Could not find the note to update.") }
+        var result: JSONObject = ["id": fields[0], "title": fields[1], "updated": true]
+        if fields.count >= 3 { result["folder"] = fields[2] }
+        if let destination {
+            result["folderPath"] = destination.path
+            result["moved"] = true
+        }
+        if bodyHTML != nil { result["bodyReplaced"] = true }
+        return NoteLinks.annotate(result)
+    }
+
+    /// The attachments of one note: id, name and content identifier. Contents
+    /// stay in Notes; this says what is there.
+    static func attachments(noteId: String) throws -> JSONObject {
+        let source = """
+        tell application "Notes"
+            set n to note id \(quote(noteId))
+            set f to container of n
+            set out to (id of n) & \(quote(separator)) & (name of n) & \(quote(separator)) & (name of f) & \(quote(recordSeparator))
+            repeat with a in attachments of n
+                try
+                    set aname to name of a
+                on error
+                    set aname to ""
+                end try
+                try
+                    set cid to content identifier of a
+                on error
+                    set cid to ""
+                end try
+                set out to out & (id of a) & \(quote(separator)) & aname & \(quote(separator)) & cid & \(quote(recordSeparator))
+            end repeat
+            return out
+        end tell
+        """
+        let rows = try split(run(source))
+        guard let head = rows.first, head.count >= 3 else { throw ToolError("Note not found for id: \(noteId).") }
+        let files = rows.dropFirst().filter { $0.count >= 3 }.map { r -> JSONObject in
+            var o: JSONObject = ["id": r[0]]
+            if !r[1].isEmpty { o["name"] = r[1] }
+            if !r[2].isEmpty { o["contentIdentifier"] = r[2] }
+            return o
+        }
+        return ["id": head[0], "title": head[1], "folder": head[2], "count": files.count, "attachments": files]
     }
 
     /// Create or rename only. Notes does not safely script folder moves/deletes.

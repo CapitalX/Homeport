@@ -185,11 +185,48 @@ enum AuditLog {
             return d
 
         case "contacts_delete", "contacts_merge",
-             "reminders_delete", "calendar_delete_event", "notes_append":
+             "reminders_delete", "calendar_delete_event", "notes_append", "notes_update":
             var d: [String: Any] = [:]
             for key in ["id", "noteId", "keepId", "deleteId", "folder"] {
                 if let v = args.string(key) { d[key] = v }
             }
+            if tool == "notes_update" {
+                if args.string("body") != nil { d["bodyReplaced"] = args.bool("confirmReplace") == true }
+                if args.string("title") != nil { d["renamed"] = true }
+            }
+            return d
+
+        case "notes_folders", "contacts_groups":
+            // Container changes: what happened to which container, never a
+            // member's details.
+            let action = args.string("action") ?? "list"
+            guard action != "list" else { return [:] }
+            var d: [String: Any] = ["action": action]
+            for key in ["name", "folder", "parent", "groupId", "contactId"] {
+                if let v = args.string(key) { d[key] = v }
+            }
+            if action == "delete" { d["confirmed"] = args.bool("confirmDelete") == true }
+            return d
+
+        case "messages_query", "messages_chats":
+            // Whether text was readable at the time matters after the fact;
+            // the search string is content and stays out.
+            var d: [String: Any] = ["readMode": Auth.policy().messagesRead.mode.rawValue]
+            if args.string("search") != nil { d["searched"] = true }
+            if let chat = args.string("chatId") { d["chatId"] = chat }
+            return d
+
+        case "voicememos_export":
+            var d: [String: Any] = [:]
+            if let v = args.string("id") { d["id"] = v }
+            if let v = args.string("destination") { d["destination"] = v }
+            return d
+
+        case "files_read", "files_list":
+            // Which file was read is the fact worth keeping; a search query
+            // is the user's words and is not.
+            var d: [String: Any] = [:]
+            if let path = args.string("path") { d["path"] = path }
             return d
 
         case "bridge_batch":

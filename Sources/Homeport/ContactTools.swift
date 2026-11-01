@@ -11,7 +11,9 @@ enum ContactTools {
         deleteTool,
         groupsTool,
         duplicatesTool,
-        mergeTool
+        mergeTool,
+        meTool,
+        vcardTool
     ]
 
     // MARK: contacts_query
@@ -81,6 +83,7 @@ enum ContactTools {
             "phones": Schema.array("Phone numbers", items: Schema.freeObject("{label,value}")),
             "emails": Schema.array("Email addresses", items: Schema.freeObject("{label,value}")),
             "urls": Schema.array("URLs", items: Schema.freeObject("{label,value}")),
+            "postalAddresses": Schema.array("Postal addresses", items: Schema.freeObject("{label, street, city, state, postalCode, country}")),
             "birthday": Schema.freeObject("{month, day, year?}")
         ]),
         handler: { args in
@@ -91,12 +94,14 @@ enum ContactTools {
             // `emails` / `urls` lists are simply the initial values -- route
             // them through the same set* path the edit helpers implement.
             var seeded = args
-            for (from, to) in [("phones", "setPhones"), ("emails", "setEmails"), ("urls", "setUrls")] {
+            for (from, to) in [("phones", "setPhones"), ("emails", "setEmails"), ("urls", "setUrls"),
+                               ("postalAddresses", "setPostalAddresses")] {
                 if let v = args.array(from) { seeded[to] = v }
             }
             try applyPhoneEdits(contact, seeded)
             try applyEmailEdits(contact, seeded)
             try applyUrlEdits(contact, seeded)
+            try applyPostalEdits(contact, seeded)
 
             guard !contact.givenName.isEmpty || !contact.familyName.isEmpty || !contact.organizationName.isEmpty else {
                 throw ToolError("Provide at least one of givenName, familyName, or organization.")
@@ -105,7 +110,7 @@ enum ContactTools {
             let save = CNSaveRequest()
             save.add(contact, toContainerWithIdentifier: nil)
             try cs.store.execute(save)
-            cs.invalidateContacts()
+            cs.recordLocalWrite(updated: contact)
             return ["created": contactJSON(contact)]
         }
     )
@@ -144,7 +149,10 @@ enum ContactTools {
             "addUrls": Schema.array("URLs to ADD", items: Schema.freeObject("{label,value}")),
             "removeUrls": Schema.array("URLs to REMOVE", items: Schema.string("url")),
             "setUrls": Schema.array("Replace ALL URLs (needs confirmReplace)", items: Schema.freeObject("{label,value}")),
-            "confirmReplace": Schema.boolean("Required for set*, remove*, or add* onto an existing phone/email/URL"),
+            "addPostalAddresses": Schema.array("Postal addresses to ADD", items: Schema.freeObject("{label, street, city, state, postalCode, country}")),
+            "removePostalAddresses": Schema.array("Postal addresses to REMOVE, matched by street (case-insensitive)", items: Schema.string("street line")),
+            "setPostalAddresses": Schema.array("Replace ALL postal addresses (needs confirmReplace)", items: Schema.freeObject("{label, street, city, state, postalCode, country}")),
+            "confirmReplace": Schema.boolean("Required for set*, remove*, or add* onto an existing phone/email/URL/postal address"),
             "birthday": Schema.freeObject("{month,day,year}")
         ], required: ["id"]),
         handler: { args in
@@ -156,7 +164,7 @@ enum ContactTools {
             }
 
             let confirmed = args.bool("confirmReplace") == true
-            for field in ["setPhones", "setEmails", "setUrls"] where args.array(field) != nil {
+            for field in ["setPhones", "setEmails", "setUrls", "setPostalAddresses"] where args.array(field) != nil {
                 guard confirmed else {
                     throw ToolError(
                         "`\(field)` discards every existing entry on this contact. "
@@ -190,11 +198,12 @@ enum ContactTools {
             try applyPhoneEdits(mutable, args)
             try applyEmailEdits(mutable, args)
             try applyUrlEdits(mutable, args)
+            try applyPostalEdits(mutable, args)
 
             let save = CNSaveRequest()
             save.update(mutable)
             try cs.store.execute(save)
-            cs.invalidateContacts()
+            cs.recordLocalWrite(updated: mutable)
             return ["updated": contactJSON(mutable)]
         }
     )
@@ -234,7 +243,7 @@ enum ContactTools {
             let save = CNSaveRequest()
             save.delete(mutable)
             try cs.store.execute(save)
-            cs.invalidateContacts()
+            cs.recordLocalWrite(deletedId: id)
             return ["deleted": ["id": id, "name": name]]
         }
     )
@@ -392,16 +401,176 @@ enum ContactTools {
 
     // MARK: contacts_groups
 
+    private static func group(byId id: String) throws -> CNGroup {
+        guard let g = try cs.store.groups(matching: CNGroup.predicateForGroups(withIdentifiers: [id])).first else {
+            throw ToolError("No group with id \(id).", hint: "contacts_groups lists them.")
+        }
+        return g
+    }
+
     private static let groupsTool = Tool(
         name: "contacts_groups",
-        description: "List Contacts groups (read-only): id and name for each group.",
+        description: """
+        Contacts groups. action=list (default) returns id, name and member count for each group; \
+        `members: true` with `groupId` lists who is in one. create needs `name`; rename needs \
+        `groupId` and `name`; addMember / removeMember need `groupId` and `contactId`; delete needs \
+        `groupId` and `confirmDelete: true` (the contacts themselves are kept, only the group goes).
+        """,
+        inputSchema: Schema.object([
+            "action": Schema.string("list | create | rename | addMember | removeMember | delete",
+                                    enumValues: ["list", "create", "rename", "addMember", "removeMember", "delete"]),
+            "groupId": Schema.string("The group (from list)"),
+            "name": Schema.string("create: the new group's name; rename: the new name"),
+            "contactId": Schema.string("addMember / removeMember: the contact"),
+            "members": Schema.boolean("list: with groupId, include the member contacts"),
+            "confirmDelete": Schema.boolean("delete: must be true to actually delete the group")
+        ]),
+        handler: { args in
+            try cs.ensureAccess()
+            func json(_ g: CNGroup) -> JSONObject {
+                let count = (try? cs.store.unifiedContacts(matching: CNContact.predicateForContactsInGroup(withIdentifier: g.identifier),
+                                                           keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor]).count) ?? 0
+                return ["id": g.identifier, "name": g.name, "memberCount": count]
+            }
+            switch args.string("action") ?? "list" {
+            case "list":
+                if let id = args.string("groupId"), args.bool("members") == true {
+                    let g = try group(byId: id)
+                    let members = try cs.store.unifiedContacts(
+                        matching: CNContact.predicateForContactsInGroup(withIdentifier: id), keysToFetch: ContactsStore.keys)
+                    return ["group": json(g), "count": members.count, "members": members.map(contactJSON)]
+                }
+                return ["groups": try cs.store.groups(matching: nil).map(json)]
+            case "create":
+                let name = try requireString(args, "name", "the new group's name")
+                let g = CNMutableGroup()
+                g.name = name
+                let save = CNSaveRequest()
+                save.add(g, toContainerWithIdentifier: nil)
+                try cs.store.execute(save)
+                return ["created": ["id": g.identifier, "name": g.name]]
+            case "rename":
+                let name = try requireString(args, "name", "the new name")
+                guard let g = try group(byId: try requireString(args, "groupId", "group id")).mutableCopy() as? CNMutableGroup else {
+                    throw ToolError("Could not open the group for editing.")
+                }
+                let was = g.name
+                g.name = name
+                let save = CNSaveRequest()
+                save.update(g)
+                try cs.store.execute(save)
+                return ["renamed": ["id": g.identifier, "name": name, "was": was]]
+            case "addMember", "removeMember":
+                let action = args.string("action") ?? ""
+                let g = try group(byId: try requireString(args, "groupId", "group id"))
+                let contact = try cs.contact(byId: try requireString(args, "contactId", "contact id"))
+                let save = CNSaveRequest()
+                if action == "addMember" { save.addMember(contact, to: g) } else { save.removeMember(contact, from: g) }
+                try cs.store.execute(save)
+                let key = action == "addMember" ? "added" : "removed"
+                let detail: JSONObject = [
+                    "group": ["id": g.identifier, "name": g.name] as JSONObject,
+                    "contact": ["id": contact.identifier,
+                                "name": CNContactFormatter.string(from: contact, style: .fullName) ?? ""] as JSONObject]
+                return [key: detail]
+            case "delete":
+                let g = try group(byId: try requireString(args, "groupId", "group id"))
+                guard args.bool("confirmDelete") == true else {
+                    return ["deleted": false, "wouldDelete": json(g),
+                            "message": "Not deleted. Re-call with confirmDelete: true. Members are kept; only the group goes."]
+                }
+                guard let m = g.mutableCopy() as? CNMutableGroup else { throw ToolError("Could not open the group.") }
+                let save = CNSaveRequest()
+                save.delete(m)
+                try cs.store.execute(save)
+                return ["deleted": ["id": g.identifier, "name": g.name]]
+            default:
+                throw ToolError("`action` must be list, create, rename, addMember, removeMember or delete.")
+            }
+        }
+    )
+
+    // MARK: contacts_me
+
+    private static let meTool = Tool(
+        name: "contacts_me",
+        description: """
+        The owner's own contact card ("my card" in Contacts): name, phones, emails, addresses, \
+        birthday. The answer to "my address", "my work email" or "my number", so a model never has \
+        to guess which contact is the user. Errors when no card is marked as me.
+        """,
         inputSchema: Schema.object([:]),
         handler: { _ in
             try cs.ensureAccess()
-            let groups = try cs.store.groups(matching: nil)
-            return ["groups": groups.map { ["id": $0.identifier, "name": $0.name] }]
+            do {
+                let me = try cs.store.unifiedMeContactWithKeys(toFetch: ContactsStore.keys)
+                return ["me": contactJSON(me)]
+            } catch {
+                throw ToolError("No contact is marked as the owner's card.",
+                                hint: "In Contacts on the Mac, select your card and choose Card > Make This My Card.")
+            }
         }
     )
+
+    // MARK: contacts_vcard
+
+    private static let vcardTool = Tool(
+        name: "contacts_vcard",
+        description: """
+        Export contacts as vCard 3.0 text (`vcard`), for sharing or moving them elsewhere. `ids` \
+        from contacts_query; up to 50 per call. Notes fields are never included.
+        """,
+        inputSchema: Schema.object([
+            "ids": Schema.array("Contact ids to export", items: Schema.string("contact id"))
+        ], required: ["ids"]),
+        handler: { args in
+            try cs.ensureAccess()
+            let ids = (args.array("ids") ?? []).compactMap { $0 as? String }.filter { !$0.isEmpty }
+            guard !ids.isEmpty else { throw ToolError("`ids` must list at least one contact id.") }
+            guard ids.count <= 50 else { throw ToolError("At most 50 contacts per export; got \(ids.count).") }
+            let keys = ContactsStore.keys + [CNContactVCardSerialization.descriptorForRequiredKeys()]
+            let contacts = try cs.store.unifiedContacts(matching: CNContact.predicateForContacts(withIdentifiers: ids), keysToFetch: keys)
+            let missing = Set(ids).subtracting(contacts.map(\.identifier)).sorted()
+            let data = try CNContactVCardSerialization.data(with: contacts)
+            var out: JSONObject = ["count": contacts.count, "vcard": String(decoding: data, as: UTF8.self)]
+            if !missing.isEmpty { out["notFound"] = missing }
+            return out
+        }
+    )
+
+    // MARK: - Postal addresses
+
+    private static func postalAddress(_ obj: JSONObject) -> CNLabeledValue<CNPostalAddress>? {
+        let a = CNMutablePostalAddress()
+        a.street = obj.string("street") ?? ""
+        a.city = obj.string("city") ?? ""
+        a.state = obj.string("state") ?? ""
+        a.postalCode = obj.string("postalCode") ?? ""
+        a.country = obj.string("country") ?? ""
+        guard !(a.street.isEmpty && a.city.isEmpty && a.postalCode.isEmpty) else { return nil }
+        return CNLabeledValue(label: genericLabel(obj.string("label")), value: a.copy() as! CNPostalAddress)
+    }
+
+    private static func applyPostalEdits(_ contact: CNMutableContact, _ args: JSONObject) throws {
+        if let set = args.array("setPostalAddresses") {
+            contact.postalAddresses = set.compactMap { ($0 as? JSONObject).flatMap(postalAddress) }
+            return
+        }
+        var current = contact.postalAddresses
+        if let remove = args.array("removePostalAddresses") {
+            let targets = Set(remove.compactMap { ($0 as? String)?.lowercased() })
+            current.removeAll { targets.contains($0.value.street.lowercased()) }
+        }
+        if let add = args.array("addPostalAddresses") {
+            let existing = Set(current.map { $0.value.street.lowercased() })
+            for entry in add {
+                guard let obj = entry as? JSONObject, let labeled = postalAddress(obj) else { continue }
+                if existing.contains(labeled.value.street.lowercased()) { continue }
+                current.append(labeled)
+            }
+        }
+        contact.postalAddresses = current
+    }
 
     // MARK: - Field application
 
@@ -584,10 +753,16 @@ enum ContactTools {
         }
         if isAvailable(c, CNContactPostalAddressesKey), !c.postalAddresses.isEmpty {
             o["postalAddresses"] = c.postalAddresses.map { labeled -> JSONObject in
-                [
+                var a: JSONObject = [
                     "label": localized(labeled.label),
                     "value": CNPostalAddressFormatter.string(from: labeled.value, style: .mailingAddress)
                 ]
+                for (key, field) in [("street", labeled.value.street), ("city", labeled.value.city),
+                                     ("state", labeled.value.state), ("postalCode", labeled.value.postalCode),
+                                     ("country", labeled.value.country)] where !field.isEmpty {
+                    a[key] = field
+                }
+                return a
             }
         }
         if isAvailable(c, CNContactBirthdayKey), let bday = c.birthday {
@@ -623,7 +798,8 @@ enum ContactTools {
         let fields: [(String, String, Int, String)] = [
             ("addPhones", "removePhones", existing.phoneNumbers.count, "phone number"),
             ("addEmails", "removeEmails", existing.emailAddresses.count, "email address"),
-            ("addUrls",   "removeUrls",   existing.urlAddresses.count,   "URL")
+            ("addUrls",   "removeUrls",   existing.urlAddresses.count,   "URL"),
+            ("addPostalAddresses", "removePostalAddresses", existing.postalAddresses.count, "postal address")
         ]
 
         for (addKey, removeKey, existingCount, label) in fields {

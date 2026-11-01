@@ -59,6 +59,7 @@ enum Untrusted {
         // `notes` is unbounded. Update/delete re-emit the stored event, so an
         // untouched malicious field returns even on an unrelated edit.
         "calendar_query": .untrusted,
+        "calendar_freebusy": .untrusted,
         "calendar_calendars": .untrusted,
         "calendar_create_event": .untrusted,
         "calendar_update_event": .untrusted,
@@ -85,6 +86,8 @@ enum Untrusted {
         "notes_folders": .untrusted,
         "notes_create": .untrusted,
         "notes_append": .untrusted,
+        "notes_update": .untrusted,
+        "notes_attachments": .untrusted,
 
         // Synced/company directories and vCard imports are not owner-authored;
         // custom field labels are free text. (Contact `notes` is never fetched.)
@@ -95,10 +98,30 @@ enum Untrusted {
         "contacts_update": .untrusted,
         "contacts_delete": .untrusted,
         "contacts_merge": .untrusted,
+        // The owner's own card is still synced, imported text; a vCard is a
+        // verbatim dump of contact fields.
+        "contacts_me": .untrusted,
+        "contacts_vcard": .untrusted,
 
         // A recording of anyone but the owner speaking is externally authored.
         "voicememos_list": .untrusted,
         "voicememos_transcript": .untrusted,
+        "voicememos_export": .untrusted,
+
+        // Conversation names and last messages are other people's text.
+        "messages_chats": .untrusted,
+
+        // Place names, addresses and route instructions come from Apple's
+        // servers, which is outside this Mac; and a business can name itself.
+        "maps_search": .untrusted,
+        "maps_geocode": .untrusted,
+        "maps_directions": .untrusted,
+
+        // File names and contents are whatever landed on disk, from anywhere.
+        "files_list": .untrusted,
+        "files_search": .untrusted,
+        "files_recent": .untrusted,
+        "files_read": .untrusted,
 
         // Both carry the results of whatever they ran, verbatim. Each nested
         // result was fenced on its own way out; the outer fence is the one that

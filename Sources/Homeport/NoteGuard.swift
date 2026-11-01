@@ -136,15 +136,30 @@ enum NoteGuard {
                 registerId(id)
             }
 
-        case "notes_append":
+        case "notes_append", "notes_update":
             // Both the fresh folder and retained ids protect write receipts:
-            // appending by id must never reveal a blocked note's title.
-            if let note = out["note"] as? JSONObject, protected(note) {
+            // appending to or moving a note by id must never reveal a blocked
+            // note's title. A note moved INTO a blocked folder is registered
+            // so its id stays protected wherever it goes next.
+            if let note = out["note"] as? JSONObject,
+               protected(note) || isBlocked(folder: args.string("folder")) {
                 if let id = note.string("id") { registerId(id) }
                 var scrubbed = note
                 scrubbed["title"] = nil
                 scrubbed["titleWithheld"] = true
                 out["note"] = scrubbed
+            }
+
+        case "notes_attachments":
+            // Attachment names are content.
+            if protected(out) {
+                let folder = out.string("folder") ?? "a read-blocked folder"
+                return [
+                    "denied": true,
+                    "id": out.string("id") ?? "",
+                    "folder": folder,
+                    "message": "Listing attachments of notes in \(folder) is blocked by policy."
+                ] as JSONObject
             }
 
         default:
