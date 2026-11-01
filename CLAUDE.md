@@ -37,6 +37,8 @@ is the on-host counterpart: it checks the installation rather than the tools.
 
 `build.sh` also stops and restarts the `dev.homeport.bridge` LaunchAgent around the copy — overwriting a running hardened-runtime binary gets the process killed for a code-signing violation mid-request.
 
+The bundle includes `Contents/Resources/AppIcon.icns`, referenced by `CFBundleIconFile` and copied before signing.
+
 ### Signing is the TCC identity
 
 Hosts set up before this change have an identity named "Apple MCP Bridge"; set `CODESIGN_IDENTITY="Apple MCP Bridge"` there, or recreate the identity (which drops every grant: re-run `--grant` and re-add Full Disk Access).

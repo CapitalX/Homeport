@@ -158,9 +158,10 @@ fi
 
 echo "==> Staging bundle"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/Contents/MacOS"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp -f "$BINARY" "$STAGE/Contents/MacOS/Homeport"
 cp -f "$PLIST" "$STAGE/Contents/Info.plist"
+cp -f "$ROOT/Sources/Homeport/Resources/AppIcon.icns" "$STAGE/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$STAGE/Contents/PkgInfo"
 
 echo "==> Signing"
