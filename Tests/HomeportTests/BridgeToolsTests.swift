@@ -141,7 +141,7 @@ final class BridgeToolsTests: XCTestCase {
         let server = MCPServer()
         // Hold the queue so the job stays queued until we have cancelled it.
         let gate = DispatchSemaphore(value: 0)
-        BridgeQueue.eventKit.async { gate.wait() }
+        BridgeQueue.reminders.async { gate.wait() }
         defer { gate.signal() }
 
         let started = try payload(try call(server, caller: "laptop", "bridge_job",

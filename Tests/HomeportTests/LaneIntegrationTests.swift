@@ -185,15 +185,16 @@ final class LaneIntegrationTests: XCTestCase {
         KeepWarm.pass(notesWork: {
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
-        }, frameworkWork: {
-            frameworks.fulfill()
-            return ["calendar"]
+        }, frameworkWork: { name in
+            // Called once per lane; one of them is enough to prove the order.
+            if name == "calendar" { frameworks.fulfill() }
+            return name == "calendar"
         })
         wait(for: [entered, frameworks], timeout: 1)
         XCTAssertEqual(BridgeQueue.notes.status.string("state"), "busy")
         XCTAssertEqual(BridgeLoad.inFlight?.tool, "keepwarm_notes")
         KeepWarm.pass(notesWork: { XCTFail("overlapping warm-up must be skipped") },
-                      frameworkWork: { XCTFail("overlapping warm-up must be skipped"); return [] })
+                      frameworkWork: { _ in XCTFail("overlapping warm-up must be skipped"); return false })
         release.signal()
         waitUntil { KeepWarm.last.string("state") == "ok" && BridgeLoad.inFlight == nil }
     }

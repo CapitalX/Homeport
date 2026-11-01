@@ -6,13 +6,18 @@ struct Tool {
     let description: String
     let inputSchema: JSONObject
     let handler: (JSONObject) throws -> Any
+    /// MCP tool annotations (readOnlyHint, destructiveHint, ...), derived from
+    /// the scope tables by `MCPServer.init` rather than written per tool.
+    var annotations: JSONObject? = nil
 
     var advertised: JSONObject {
-        [
+        var out: JSONObject = [
             "name": name,
             "description": description,
             "inputSchema": inputSchema
         ]
+        if let annotations { out["annotations"] = annotations }
+        return out
     }
 }
 
@@ -26,6 +31,15 @@ enum Schema {
         ]
         if !required.isEmpty { schema["required"] = required }
         return schema
+    }
+
+    /// What every date argument accepts, so each tool does not describe it
+    /// differently. `bridge_ping` reports the server's time zone and clock.
+    static let dateForms = "ISO 8601 with offset (2026-03-01T09:00:00-05:00), "
+        + "2026-03-01T09:00 or 2026-03-01 09:00 (server local time), or 2026-03-01 (a whole day)"
+
+    static func date(_ description: String) -> JSONObject {
+        ["type": "string", "description": description + ". Accepts " + dateForms + "."]
     }
 
     static func string(_ description: String, enumValues: [String]? = nil) -> JSONObject {

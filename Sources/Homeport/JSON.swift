@@ -8,7 +8,14 @@ typealias JSONObject = [String: Any]
 /// as an `isError` tool result (not a transport-level JSON-RPC error).
 struct ToolError: Error {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// The next step, when there is a clear one: a tool to call, an argument
+    /// to add. Rendered on its own line so a client can show it apart from
+    /// the error itself.
+    let hint: String?
+    init(_ message: String, hint: String? = nil) {
+        self.message = message
+        self.hint = hint
+    }
 }
 
 /// Fetch a required string argument, or throw an error that NAMES the keys we
@@ -88,8 +95,22 @@ enum JSON {
         return Data("{}".utf8)
     }
 
-    /// Pretty-printed JSON used inside tool text results so the model gets
-    /// readable output.
+    /// The JSON inside a tool text result. Compact by default: pretty-printing
+    /// costs about a third more bytes and tokens on every response over the
+    /// tailnet and a model reads either. `HOMEPORT_PRETTY_JSON=1` restores the
+    /// indented form for a human reading raw output.
+    static let prettyResults = ProcessInfo.processInfo.environment["HOMEPORT_PRETTY_JSON"] == "1"
+
+    static func text(_ value: Any) -> String {
+        if prettyResults { return pretty(value) }
+        if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]),
+           let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return String(describing: value)
+    }
+
+    /// Pretty-printed JSON, for humans.
     static func pretty(_ value: Any) -> String {
         if let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
            let s = String(data: data, encoding: .utf8) {

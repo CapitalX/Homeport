@@ -47,7 +47,14 @@ enum DiagnosticTools {
             capabilities["messages"] = fdaOK ? "ok (chat.db readable)" : "unavailable: Full Disk Access not granted"
             capabilities["voicememos"] = FileManager.default.isReadableFile(
                 atPath: VoiceMemoStore.recordingsURL.path) ? "ok" : "unavailable: Full Disk Access not granted"
+            let policy = Auth.policy()
+            capabilities["messagesRead"] = policy.messagesRead.mode.rawValue
+                + (policy.messagesRead.fullReadHandles.isEmpty ? "" : " (\(policy.messagesRead.fullReadHandles.count) handle(s) enrolled for full read)")
+            let roots = FilesPolicy.roots(from: policy.filesRoots)
+            capabilities["files"] = roots.isEmpty ? "off (no filesRoots in policy.json)" : "ok (\(roots.count) root(s))"
+            capabilities["maps"] = "ok (no grant needed; requires network)"
 
+            let dispatcher = CallDispatcher.shared
             return [
                 "ok": true,
                 "server": "homeport",
@@ -56,11 +63,25 @@ enum DiagnosticTools {
                 "toolCount": Version.toolCount,
                 "transport": Self.transportName(ProcessInfo.processInfo.environment),
                 "time": ISO8601DateFormatter().string(from: Date()),
+                // Relative dates in arguments ("2026-03-01 09:00") are read in this zone.
+                "timeZone": TimeZone.current.identifier,
                 "capabilities": capabilities,
                 "idempotencyKeysCached": Idempotency.count,
                 "notesLane": BridgeQueue.notes.status,
                 "load": BridgeLoad.snapshot(),
-                "warm": KeepWarm.last
+                "warm": KeepWarm.last,
+                // What a client can plan around, instead of learning it from error text.
+                "limits": [
+                    "readSeconds": Int(dispatcher.readBudget),
+                    "writeSeconds": Int(dispatcher.writeBudget),
+                    "jobSeconds": Int(dispatcher.jobBudget),
+                    "jobWaitSeconds": JobStore.maxWaitSeconds,
+                    "jobRetentionSeconds": Int(JobStore.retention),
+                    "idempotencyHours": 6,
+                    "batchMaxCalls": BridgeTools.maxBatchCalls,
+                    "bulkMaxItems": ReminderTools.bulkMaxItems,
+                    "protocolVersions": MCPServer.supportedProtocolVersions
+                ] as JSONObject
             ]
         }
     )
@@ -103,6 +124,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 9
+    static let payload = 10
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

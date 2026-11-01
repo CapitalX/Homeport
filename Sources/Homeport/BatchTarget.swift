@@ -63,7 +63,10 @@ enum BatchTarget {
         }
 
         let status = filter.string("status") ?? "all"
-        var reminders = try ek.fetchReminders(ek.reminderPredicate(in: calendars, status: status))
+        var reminders = try ek.fetchReminders(ek.reminderPredicate(
+            in: calendars, status: status,
+            dueAfter: filter.string("dueAfter").flatMap(DateParse.date),
+            dueBefore: filter.string("dueBefore").flatMap(DateParse.date)))
 
         // `status` defaults to "incomplete" in reminders_query. Here it has no
         // default: a bulk action is not the place to guess which half of the

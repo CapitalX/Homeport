@@ -171,73 +171,92 @@ enum KeepWarm {
         timer = t
     }
 
+    /// Notes is relaunched by a timer pass only while someone is using it. The
+    /// first pass always warms it (that is the one a client's first call would
+    /// otherwise pay); after an hour without a Notes call the ten-minute timer
+    /// leaves Notes.app alone until the next real call wakes it.
+    static let notesIdleAfter: TimeInterval = 3600
+    private static var passes = 0
+
     /// Warm each framework on its own lane; a Notes stall cannot delay EventKit.
     /// One pass at a time, with actual work visible to the watchdog until it ends.
     static func pass(notesWork: @escaping () throws -> Void = {
         try NotesStore.ping()
         NoteGuard.warm()
-    }, frameworkWork: @escaping () -> [String] = warmFrameworks) {
+    }, frameworkWork: @escaping (String) -> Bool = warmFramework) {
         lock.lock()
         guard !running else { lock.unlock(); return }
         running = true
+        passes += 1
+        let warmNotes = passes == 1 || BridgeQueue.notes.usedWithin(notesIdleAfter)
         lastReport = ["state": "running"]
         lock.unlock()
 
         let started = Date()
         let pending = DispatchGroup()
         let reportLock = NSLock()
-        var notes = "ok"
+        var notes = warmNotes ? "ok" : "skipped (idle)"
         var frameworks: [String] = []
-        pending.enter()
-        BridgeQueue.background.async {
-            let token = BridgeLoad.begin(tool: "keepwarm_notes", caller: nil)
-            var failed = false
-            do { try BridgeQueue.notes.perform(notesWork) }
-            catch {
-                failed = true
-                // Keep health output content-free even when an Apple Event fails.
-                reportLock.lock()
-                notes = "unavailable"
-                reportLock.unlock()
+        if warmNotes {
+            pending.enter()
+            BridgeQueue.background.async {
+                let token = BridgeLoad.begin(tool: "keepwarm_notes", caller: nil)
+                var failed = false
+                do { try BridgeQueue.notes.perform(notesWork) }
+                catch {
+                    failed = true
+                    // Keep health output content-free even when an Apple Event fails.
+                    reportLock.lock()
+                    notes = "unavailable"
+                    reportLock.unlock()
+                }
+                BridgeLoad.end(token, isError: failed)
+                pending.leave()
             }
-            BridgeLoad.end(token, isError: failed)
-            pending.leave()
         }
-        pending.enter()
-        BridgeQueue.eventKit.async {
-            let token = BridgeLoad.begin(tool: "keepwarm_frameworks", caller: nil)
-            let warmed = frameworkWork()
-            reportLock.lock()
-            frameworks = warmed
-            reportLock.unlock()
-            BridgeLoad.end(token, isError: false)
-            pending.leave()
+        // Each framework on the lane that serves it, so warming one never
+        // queues behind a call on another.
+        for (name, lane) in [("calendar", BridgeQueue.calendar), ("reminders", BridgeQueue.reminders),
+                             ("contacts", BridgeQueue.contacts)] {
+            pending.enter()
+            lane.async {
+                let token = BridgeLoad.begin(tool: "keepwarm_\(name)", caller: nil)
+                if frameworkWork(name) {
+                    reportLock.lock()
+                    frameworks.append(name)
+                    reportLock.unlock()
+                }
+                BridgeLoad.end(token, isError: false)
+                pending.leave()
+            }
         }
         pending.notify(queue: BridgeQueue.background) {
             reportLock.lock(); defer { reportLock.unlock() }
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             Log.info("warm: notes \(notes); \(frameworks.joined(separator: ", ")) in \(ms) ms")
             lock.lock(); defer { lock.unlock() }
-            lastReport = ["state": notes == "ok" ? "ok" : "degraded",
+            lastReport = ["state": notes == "unavailable" ? "degraded" : "ok",
                           "at": stamp.string(from: started), "ms": ms,
                           "notes": notes, "frameworks": frameworks]
             running = false
         }
     }
 
-    private static func warmFrameworks() -> [String] {
-        // Warm only granted frameworks, without raising permission prompts.
-        var frameworks: [String] = []
-        let ek = EventKitStore.shared
-        for (entity, name) in [(EKEntityType.event, "calendar"), (EKEntityType.reminder, "reminders")]
-        where EKEventStore.authorizationStatus(for: entity) == .fullAccess {
-            _ = ek.store.calendars(for: entity)
-            frameworks.append(name)
-        }
-        if CNContactStore.authorizationStatus(for: .contacts) == .authorized {
+    /// Warm one granted framework, without raising a permission prompt.
+    /// Returns whether it was granted (and so warmed).
+    private static func warmFramework(_ name: String) -> Bool {
+        switch name {
+        case "calendar" where EKEventStore.authorizationStatus(for: .event) == .fullAccess:
+            _ = EventKitStore.shared.store.calendars(for: .event)
+            return true
+        case "reminders" where EKEventStore.authorizationStatus(for: .reminder) == .fullAccess:
+            _ = EventKitStore.reminders.store.calendars(for: .reminder)
+            return true
+        case "contacts" where CNContactStore.authorizationStatus(for: .contacts) == .authorized:
             _ = ContactsStore.shared.store.defaultContainerIdentifier()
-            frameworks.append("contacts")
+            return true
+        default:
+            return false
         }
-        return frameworks
     }
 }
