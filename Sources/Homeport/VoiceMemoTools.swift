@@ -1,7 +1,7 @@
 import Foundation
 
 enum VoiceMemoTools {
-    static let all: [Tool] = [listTool, transcriptTool, exportTool]
+    static let all: [Tool] = [listTool, transcriptTool, transcribeTool, exportTool]
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -143,6 +143,42 @@ enum VoiceMemoTools {
                 }
             }
             return out
+        }
+    )
+
+    // MARK: voicememos_transcribe
+
+    private static let transcribeTool = Tool(
+        name: "voicememos_transcribe",
+        description: """
+        Transcribe a Voice Memo on the Mac, offline, only when it has no embedded transcript.
+        Requires macOS 26+ and an installed speech model. Takes roughly a few seconds per minute
+        of audio; long memos come back as a bridge_job automatically. Results are cached in memory.
+        """,
+        inputSchema: Schema.object([
+            "id": Schema.string("Recording id or filename from voicememos_list"),
+            "maxWords": Schema.integer("Truncate to this many words (default: no limit)")
+        ], required: ["id"]),
+        handler: { args in
+            guard #available(macOS 26, *) else {
+                throw ToolError("On-device transcription requires macOS 26 or later.")
+            }
+            let memo = try VoiceMemoStore.find(id: try requireString(args, "id", "recording id or filename"))
+            let result = try OnDeviceTranscript.transcribe(id: memo.uniqueId, url: memo.url)
+            let transcript = result.value.transcript
+            var text = transcript.text
+            var truncated = false
+            if let maxWords = args.int("maxWords"), maxWords > 0 {
+                let words = text.split(separator: " ")
+                if words.count > maxWords {
+                    text = words.prefix(maxWords).joined(separator: " ")
+                    truncated = true
+                }
+            }
+            return ["id": memo.uniqueId, "file": memo.filename,
+                    "date": dateFormatter.string(from: memo.date), "source": transcript.source.rawValue,
+                    "wordCount": transcript.wordCount, "truncated": truncated, "text": text,
+                    "durationSeconds": result.value.durationSeconds, "cached": result.cached]
         }
     )
 

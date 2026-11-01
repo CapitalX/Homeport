@@ -32,6 +32,11 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(transcript.wordCount, 2)
         XCTAssertEqual(transcript.segments.map(\.start), [0, 0.5])
         XCTAssertEqual(transcript.segments.map(\.end), [0.5, 1])
+        if #available(macOS 26, *) {
+            XCTAssertThrowsError(try OnDeviceTranscript.transcribe(id: "embedded", url: url)) { error in
+                XCTAssertTrue((error as? ToolError)?.hint?.contains("voicememos_transcript") == true)
+            }
+        }
         XCTAssertEqual(try Data(contentsOf: url), data, "reading must never modify a recording")
     }
 
