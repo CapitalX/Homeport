@@ -7,6 +7,7 @@
 #
 #   BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./selftest.sh
 #   BRIDGE_ENDPOINT=... ./selftest.sh --write    # also exercise write paths
+#   SELFTEST_TIMING=/tmp/t.txt ...                # also time every call (tool, seconds, bytes)
 #
 # Run it from ANOTHER enrolled tailnet device, pointed at the bridge host.
 # Read-only mode writes nothing and is safe to run any time, including right
@@ -66,9 +67,13 @@ green(){ printf '\033[32m  OK\033[0m   %s\n' "$1"; PASS=$((PASS+1)); }
 red(){   printf '\033[31mFAIL\033[0m   %s\n' "$1"; FAIL=$((FAIL+1)); }
 info(){  printf '\033[33m  ..\033[0m   %s\n' "$1"; }
 
+TIMING="${SELFTEST_TIMING:-}"
+
 # call <tool> <json-args>  -> raw tool text on stdout
 call() {
-    curl -s -m 120 -X POST "$ENDPOINT" \
+    local timing=()
+    [[ -n "$TIMING" ]] && timing=(-w "%{stderr}$1 %{time_total} %{size_download}\n")
+    curl -s -m 120 -X POST "$ENDPOINT" ${timing[@]+"${timing[@]}"} 2>>"${TIMING:-/dev/null}" \
         -H 'Content-Type: application/json' \
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
     | python3 -c '
@@ -112,7 +117,23 @@ cleanup() {
         | q "'\n'.join(c['id'] for c in o.get('contacts',[]))")
     while read -r id; do [[ -n "$id" && "$id" != __* ]] && call contacts_delete "{\"id\":\"$id\",\"confirmDelete\":true}" >/dev/null; done <<< "$ids"
 }
-trap cleanup EXIT
+# Per-tool totals, slowest first, when SELFTEST_TIMING is set.
+timing_summary() {
+    [[ -n "$TIMING" && -s "$TIMING" ]] || return 0
+    echo; echo "=== timing (from $TIMING) ==="
+    python3 - "$TIMING" <<'PY'
+import sys, statistics
+by = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if len(parts) == 3:
+        by.setdefault(parts[0], []).append(float(parts[1]) * 1000)
+print(f"{'tool':28} {'calls':>5} {'p50 ms':>8} {'max ms':>8} {'total ms':>9}")
+for tool, ms in sorted(by.items(), key=lambda kv: -sum(kv[1])):
+    print(f"{tool:28} {len(ms):5} {statistics.median(ms):8.0f} {max(ms):8.0f} {sum(ms):9.0f}")
+PY
+}
+trap 'cleanup; timing_summary' EXIT
 
 # `tailscale serve` stamps Tailscale-User-Login only on requests that arrive
 # from a PEER. A request this node makes to its own serve endpoint carries no
