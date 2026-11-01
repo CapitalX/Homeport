@@ -9,10 +9,12 @@ import Foundation
 /// Event. Warm-up and nested Apple Events never wait.
 final class NotesLane {
     static let busyMessage = "BUSY: Notes is busy, try again in a moment."
+    static let stuckMessage = "BUSY: Notes is not responding. Try again in a moment."
     private let execution = NSRecursiveLock()
     private let stateLock = NSLock()
     private var depth = 0
     private var since: Date?
+    private var activeCall: CallDeadline?
     private var lastCallMS: Int?
     private var lastUsed: Date?
     private var waiting = Set<String>()
@@ -25,6 +27,12 @@ final class NotesLane {
     /// Admission now, or after waiting as `caller` until `deadline`.
     func perform<T>(waitingAs caller: String?, until deadline: Date?, _ work: () throws -> T) throws -> T {
         var acquired = execution.try()
+        if !acquired {
+            stateLock.lock()
+            let stuck = activeCall?.remaining == 0
+            stateLock.unlock()
+            guard !stuck else { throw ToolError(Self.stuckMessage) }
+        }
         if !acquired, let caller, let deadline, deadline > Date() {
             stateLock.lock()
             let admitted = waiting.insert(caller).inserted
@@ -37,7 +45,10 @@ final class NotesLane {
         }
         guard acquired else { throw ToolError(Self.busyMessage) }
         stateLock.lock()
-        if depth == 0 { since = Date() }
+        if depth == 0 {
+            since = Date()
+            activeCall = CallDeadline.current
+        }
         depth += 1
         lastUsed = Date()
         stateLock.unlock()
@@ -47,6 +58,7 @@ final class NotesLane {
             if depth == 0 {
                 lastCallMS = Int(Date().timeIntervalSince(since!) * 1000)
                 since = nil
+                activeCall = nil
             }
             stateLock.unlock()
             execution.unlock()
@@ -62,7 +74,7 @@ final class NotesLane {
 
     var status: JSONObject {
         stateLock.lock(); defer { stateLock.unlock() }
-        return ["state": since == nil ? "idle" : "busy",
+        return ["state": since == nil ? "idle" : (activeCall?.remaining == 0 ? "stuck" : "busy"),
                 "busySince": since.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
                 "lastCallMs": lastCallMS as Any? ?? NSNull(),
                 "waiting": waiting.count]
@@ -215,13 +227,13 @@ final class CallDispatcher {
     }
 
     /// `unavailable` builds the reply for a call that missed its deadline:
-    /// whether it was Notes, whether work had started, and the deadline itself
+    /// the fixed Notes refusal (if any), whether work had started, and the deadline itself
     /// so a started read can be adopted as a job.
     func submit(_ msg: JSONObject, caller: String? = nil, work: @escaping () -> JSONObject?,
                 backgroundJob: Bool = false,
                 cancelled: @escaping () -> Bool = { false },
                 beforeStart: @escaping () -> Bool = { true },
-                unavailable: @escaping (_ notes: Bool, _ started: Bool, _ call: CallDeadline) -> JSONObject,
+                unavailable: @escaping (_ notesMessage: String?, _ started: Bool, _ call: CallDeadline) -> JSONObject,
                 completion: @escaping (JSONObject?) -> Void) {
         let tool = msg.string("method") == "tools/call" ? msg.object("params")?.string("name") : nil
         // Metadata and health checks do no application work and never queue behind it.
@@ -233,7 +245,9 @@ final class CallDispatcher {
             : budget(tool: tool, arguments: MCPServer.arguments(in: msg.object("params") ?? [:]))
         let call = CallDeadline(seconds: seconds, parent: parent, isBackground: background, cancelled: cancelled)
         let timeout = DispatchWorkItem {
-            if let started = call.expire() { completion(unavailable(isNotes, started, call)) }
+            if let started = call.expire() {
+                completion(unavailable(isNotes ? NotesLane.busyMessage : nil, started, call))
+            }
         }
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
         // Waiting for the Notes lane must leave time to do the work.
@@ -251,7 +265,11 @@ final class CallDispatcher {
                 let reply: JSONObject?
                 if isNotes {
                     do { reply = try self.notes.perform(waitingAs: owner, until: waitUntil, admittedWork) }
-                    catch { reply = unavailable(true, false, call) }
+                    catch {
+                        let message = (error as? ToolError)?.message == NotesLane.stuckMessage
+                            ? NotesLane.stuckMessage : NotesLane.busyMessage
+                        reply = unavailable(message, false, call)
+                    }
                 } else {
                     reply = admittedWork()
                 }

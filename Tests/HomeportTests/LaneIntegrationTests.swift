@@ -38,6 +38,51 @@ final class LaneIntegrationTests: XCTestCase {
         wait(for: [done], timeout: 3)
     }
 
+    func testNotesFailFastAfterHolderDeadlineAndRecoverWhenItReturns() throws {
+        let lane = CallDispatcher(notes: NotesLane(), eventKit: DispatchQueue(label: "test.stuck.eventkit"),
+                                  readBudget: 1.1)
+        let entered = expectation(description: "Notes entered")
+        let timedOut = expectation(description: "holder deadline")
+        timedOut.assertForOverFulfill = true
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let server = MCPServer(tools: [
+            tool("notes_folders") { _ in
+                try lane.notes.perform {
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return ["folders": []]
+            },
+            tool("notes_query") { _ in ["notes": []] },
+            tool("notes_create") { _ in
+                XCTFail("a write must not enter a stuck Notes lane")
+                return [:] as JSONObject
+            }
+        ], dispatcher: lane)
+        server.dispatch(message("notes_folders")) { reply in
+            XCTAssertEqual(reply?.object("result")?.bool("isError"), true)
+            timedOut.fulfill()
+        }
+        wait(for: [entered, timedOut], timeout: 2)
+        XCTAssertEqual(lane.notes.status.string("state"), "stuck")
+        XCTAssertNotNil(lane.notes.status.string("busySince"))
+        for name in ["notes_query", "notes_create"] {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = try call(server, name)
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            XCTAssertEqual(result.bool("isError"), true)
+            let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
+            XCTAssertTrue(text.contains("Error: " + NotesLane.stuckMessage + " This call did not start."), text)
+            XCTAssertLessThan(elapsed, 100)
+            XCTAssertEqual(lane.notes.status.int("waiting"), 0)
+            print("TIMING: \(name) while Notes holder timed out: \(elapsed) ms")
+        }
+        release.signal()
+        waitUntil { lane.notes.status.string("state") == "idle" && BridgeLoad.inFlight == nil }
+        XCTAssertEqual(try call(server, "notes_query").bool("isError"), false)
+    }
+
     func testBatchUsesNotesLaneAndCannotStartWritesAfterItsDeadline() throws {
         let lane = CallDispatcher(notes: NotesLane(), eventKit: DispatchQueue(label: "test.batch.eventkit"),
                                   readBudget: 0.2, writeBudget: 0.3, jobBudget: 0.3)
@@ -99,7 +144,7 @@ final class LaneIntegrationTests: XCTestCase {
         let failed = try payload(call(server, "bridge_job", ["action": "result", "jobId": id]))
         XCTAssertTrue(failed.string("result")?.contains("write may still complete") == true)
         XCTAssertEqual(BridgeLoad.inFlight?.job, id)
-        XCTAssertEqual(lane.notes.status.string("state"), "busy")
+        XCTAssertEqual(lane.notes.status.string("state"), "stuck")
         release.signal()
         waitUntil { lane.notes.status.string("state") == "idle" && BridgeLoad.inFlight == nil }
         let replay = try payload(call(server, "notes_create", ["idempotencyKey": key]))
