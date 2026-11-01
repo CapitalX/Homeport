@@ -6,6 +6,8 @@
     <string>dev.homeport.bridge</string>
     <key>CFBundleName</key>
     <string>Homeport</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleExecutable</key>
     <string>Homeport</string>
     <key>CFBundleVersion</key>

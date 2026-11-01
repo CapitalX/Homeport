@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Homeport: the Dot home glyph on the XTech slate tile (Apple icon grid: 824 px body, radius 185). -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#101318"/>
+  <g transform="translate(512 512) scale(0.78) translate(-512 -512)" fill="none" stroke="#ffffff" stroke-width="44" stroke-linejoin="round">
+    <path d="M232 500 L512 268 L792 500" stroke-linecap="round"/>
+    <path d="M312 486 L312 756 L712 756 L712 486" stroke-linecap="round"/>
+    <rect x="452" y="586" width="120" height="170" rx="16" fill="#ffffff" stroke="none"/>
+  </g>
+</svg>
