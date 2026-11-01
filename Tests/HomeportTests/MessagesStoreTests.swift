@@ -73,6 +73,38 @@ final class MessagesStoreTests: XCTestCase {
         XCTAssertEqual(try MessagesStore.query(db, .init(handle: "0000002", limit: 500)).count, 40)
     }
 
+    func testCountPreservesChatMultiplicityForEveryFilter() throws {
+        try exec("""
+            INSERT INTO chat_message_join VALUES (2, 119), (999, 119), (2, 500);
+            DELETE FROM chat_message_join WHERE message_id = 118;
+            UPDATE message SET handle_id = 999 WHERE ROWID = 117;
+            """)
+        let db = try reader(); defer { sqlite3_close(db) }
+        let since = try XCTUnwrap(MessagesStore.query(db, .init(search: "hello 115")).first).date
+        let cases: [(String, MessagesStore.Filter, Int)] = [
+            ("no filter", .init(), 122),
+            ("handle", .init(handle: "0000001"), 82),
+            ("search", .init(search: "hello 11"), 13),
+            ("since", .init(since: since), 8),
+            ("since days", .init(sinceDays: 1), 122),
+            ("later cutoff", .init(sinceDays: 1, since: since), 8),
+            ("chat row", .init(chat: "2"), 41),
+            ("chat identifier", .init(chat: "+15550000002"), 41),
+            ("missing chat", .init(chat: "999"), 0),
+            ("combined", .init(handle: "0000001", search: "hello 119", chat: "2"), 1),
+            ("empty filters", .init(handle: "", search: "", chat: ""), 122),
+            ("no matches", .init(search: "absent"), 0)
+        ]
+        for (label, filter, expected) in cases {
+            var unbounded = filter
+            unbounded.limit = 500
+            let rows = try MessagesStore.query(db, unbounded)
+            XCTAssertEqual(rows.count, expected, label)
+            XCTAssertEqual(try MessagesStore.count(db, filter), rows.count, label)
+        }
+        XCTAssertEqual(try MessagesStore.query(db, .init(search: "hello 119")).map(\.rowId), [119, 119, 119])
+    }
+
     func testLimitAndNewestFirst() throws {
         let db = try reader(); defer { sqlite3_close(db) }
         let page = try MessagesStore.query(db, .init(limit: 5))
