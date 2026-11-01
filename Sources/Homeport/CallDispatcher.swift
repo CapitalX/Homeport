@@ -86,7 +86,7 @@ final class CallDeadline {
         work()
     }
 
-    /// Do not start another Apple Event or summary write after a transport timeout.
+    /// Do not start another Apple Event after a transport timeout.
     static var current: CallDeadline? { Thread.current.threadDictionary[contextKey] as? CallDeadline }
 
     static func check() throws { try current?.checkRemaining() }
@@ -98,13 +98,12 @@ final class CallDeadline {
     }
 }
 
-/// Used by BOTH transports. EventKit and its observer keep their existing queue;
-/// Notes and summary work cannot occupy it. Ping never waits for either lane.
+/// Used by BOTH transports. EventKit keeps its existing queue;
+/// Notes work cannot occupy it. Ping never waits for either lane.
 final class CallDispatcher {
     static let shared = CallDispatcher()
     let notes: NotesLane
     private let eventKit: DispatchQueue
-    private let summaries = DispatchQueue(label: "dev.homeport.summaries")
     private let workers = DispatchQueue(label: "dev.homeport.calls", attributes: .concurrent)
     private let deadlines = DispatchQueue(label: "dev.homeport.deadlines", attributes: .concurrent)
     let readBudget: TimeInterval
@@ -145,7 +144,7 @@ final class CallDispatcher {
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
         // Orchestration waits on child replies without occupying a framework lane.
         let queue = isNotes || tool.hasPrefix("bridge_") ? workers
-            : ((tool == "voicememos_summarize" || tool == "messages_needs_reply") ? summaries : eventKit)
+            : eventKit
         queue.async {
             guard call.begin() else { return }
             call.withContext {

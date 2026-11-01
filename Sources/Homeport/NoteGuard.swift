@@ -136,22 +136,6 @@ enum NoteGuard {
                 registerId(id)
             }
 
-        case "notes_move":
-            if let moved = out["moved"] as? [JSONObject] {
-                out["moved"] = moved.map { row -> JSONObject in
-                    guard row.string("id").map(isProtectedId) == true
-                            || isBlocked(folder: row.string("from")) else { return row }
-                    var safe = row
-                    safe["title"] = nil
-                    safe["titleWithheld"] = true
-                    return safe
-                }
-            }
-            // Keep the original single-note receipt guarded too.
-            if var note = out["note"] as? JSONObject, protected(note) {
-                note["title"] = nil; note["titleWithheld"] = true; out["note"] = note
-            }
-
         case "notes_append":
             // Both the fresh folder and retained ids protect write receipts:
             // appending by id must never reveal a blocked note's title.
@@ -161,23 +145,6 @@ enum NoteGuard {
                 scrubbed["title"] = nil
                 scrubbed["titleWithheld"] = true
                 out["note"] = scrubbed
-            }
-
-        case "voicememos_summarize":
-            // `confidential` in SummaryTools is CATEGORY-based, so a category
-            // filed into a blocked folder would otherwise return its full
-            // summary text inline, ungated.
-            let target = args.string("folder")
-            if let note = out["note"] as? JSONObject,
-               (isBlocked(folder: note.string("folder") ?? target) || isBlocked(folder: note.string("folderPath"))),
-               let id = note.string("id") {
-                registerId(id)
-            }
-            if isBlocked(folder: target) || (out["note"] as? JSONObject).map(protected) == true {
-                out["summary"] = nil
-                out["title"] = nil
-                out["withheld"] = "summary and title suppressed: "
-                    + "\(target ?? "target folder") is read-blocked by policy."
             }
 
         default:
@@ -217,10 +184,8 @@ enum NoteGuard {
                            blockedFolders: [String],
                            isProtectedId: (String) -> Bool) -> String {
         guard !blockedFolders.isEmpty,
-              tool.hasPrefix("notes_") || tool == "voicememos_summarize" else { return message }
-        // Folder arguments may be paths ("A/B") and the organize tools take
-        // several (`to`, `fromFolder`, `parent`, `paths`, nested `moves`), so
-        // check every component of every folder-ish string.
+              tool.hasPrefix("notes_") else { return message }
+        // Defensively scrub protected folder and id references, including nested arguments.
         let folderKeys = ["folder", "to", "fromFolder", "parent", "path", "name"]
         var folderRefs = folderKeys.compactMap { args.string($0) } + (args.stringArray("paths") ?? [])
         var noteIds = [args.string("id"), args.string("noteId")].compactMap { $0 } + (args.stringArray("ids") ?? [])

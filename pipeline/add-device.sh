@@ -7,11 +7,10 @@
 #
 #   ./add-device.sh <device-name> [scopes]
 #
-# scopes: comma-separated from read,write,message,run,destroy  (default: read)
+# scopes: comma-separated from read,write,message,destroy  (default: read)
 #   read     query/list only
 #   write    create/update, and deleting one item
 #   message  send iMessages -- grant deliberately, it is outward-facing
-#   run      run shortcuts (only those named in allowedShortcuts) -- grant deliberately
 #   destroy  delete or merge whole calendars, lists or contacts; bulk deletes
 #
 # The default is read-only on purpose: a client that reads other people's text
@@ -84,7 +83,7 @@ DEVICE="${1:-}"
 SCOPES="${2:-read}"
 
 if [[ -z "$DEVICE" ]]; then
-    echo "usage: $0 <device-name> [read,write,message,run,destroy]" >&2
+    echo "usage: $0 <device-name> [read,write,message,destroy]" >&2
     echo "       $0 --remove <device-name>" >&2
     echo "" >&2
     echo "Enrolled:" >&2
@@ -137,10 +136,10 @@ python3 - "$POLICY" "$DEVICE" "$ADDRESS" "$SCOPES" "$OWNER" <<'PY'
 import json, sys, pathlib
 policy, device, address, scopes, owner = sys.argv[1:6]
 scopes = [s for s in scopes.split(",") if s]
-valid = {"read", "write", "message", "run", "destroy"}
+valid = {"read", "write", "message", "destroy"}
 bad = [s for s in scopes if s not in valid]
 if bad:
-    sys.exit(f"unknown scope(s): {', '.join(bad)} (valid: read, write, message, run, destroy)")
+    sys.exit(f"unknown scope(s): {', '.join(bad)} (valid: read, write, message, destroy)")
 
 p = pathlib.Path(policy); doc = json.loads(p.read_text())
 doc.setdefault("allowedUsers", [])

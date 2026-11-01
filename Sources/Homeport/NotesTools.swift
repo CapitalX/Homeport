@@ -1,7 +1,7 @@
 import Foundation
 
 enum NotesTools {
-    static let all: [Tool] = [foldersTool, queryTool, readTool, createTool, appendTool] + NotesOrganizeTools.all
+    static let all: [Tool] = [foldersTool, queryTool, readTool, createTool, appendTool]
 
     // MARK: notes_folders
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Framework ownership shared by transport dispatch and the background observer.
+/// Framework ownership shared by transport dispatch and keep-warm work.
 enum BridgeQueue {
     /// Serialises EventKit / Contacts access; Notes never runs here.
     static let eventKit = DispatchQueue(label: "dev.homeport.bridge.dispatch")

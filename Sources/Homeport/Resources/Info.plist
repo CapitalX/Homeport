@@ -43,29 +43,6 @@
     <key>NSAppleEventsUsageDescription</key>
     <string>Homeport reads and writes your Apple Notes on behalf of your local AI assistant.</string>
 
-    <!-- A local OpenAI-compatible model is reached over plain HTTP. ATS blocks
-         cleartext by default, so it is allowed only for localhost and local
-         networking (NSAllowsLocalNetworking, which admits .local names and
-         private/tailnet address literals) rather than switching on
-         NSAllowsArbitraryLoads, which would permit cleartext to anywhere.
-         Any other cleartext host needs its domain added here: exception
-         domains match hostnames only. -->
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-        <key>NSExceptionDomains</key>
-        <dict>
-            <key>localhost</key>
-            <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
-        </dict>
-    </dict>
-
-    <!-- On-device speech recognition, for transcribing Mac-recorded voice
-         memos that carry no embedded transcript. Audio never leaves the Mac. -->
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Homeport transcribes your voice memos on this Mac, using Apple's on-device speech model.</string>
-
     <!-- Contacts access. -->
     <key>NSContactsUsageDescription</key>
     <string>Homeport reads and writes your Contacts on behalf of your local AI assistant.</string>

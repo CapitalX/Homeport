@@ -19,7 +19,7 @@ final class BridgeToolsTests: XCTestCase {
     /// The tool text, with the untrusted fence stripped back to its JSON.
     private func payload(_ result: JSONObject) throws -> JSONObject {
         let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
-        return try XCTUnwrap(LocalLLM.extractJSON(text), text)
+        return try XCTUnwrap(testPayload(text), text)
     }
 
     private func text(_ result: JSONObject) -> String {
@@ -196,7 +196,7 @@ final class BridgeToolsTests: XCTestCase {
     }
 
     func testStartingAJobCostsTheScopeOfTheToolItRuns() {
-        XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "shortcuts_run"]), [.read, .run])
+        XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "contacts_delete"]), [.read, .destroy])
         XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "messages_send"]), [.read, .message])
         XCTAssertEqual(scopes("bridge_job", ["action": "start", "tool": "bridge_batch",
                                              "arguments": ["calls": [["tool": "notes_create"]]] as JSONObject]),
@@ -219,7 +219,7 @@ final class BridgeToolsTests: XCTestCase {
         }
         XCTAssertTrue(allowed([["tool": "reminders_query"], ["tool": "bridge_ping"]]))
         XCTAssertFalse(allowed([["tool": "reminders_query"], ["tool": "reminders_create"]]))
-        XCTAssertFalse(allowed([["tool": "bridge_job", "arguments": ["action": "start", "tool": "shortcuts_run"]]]))
+        XCTAssertFalse(allowed([["tool": "bridge_job", "arguments": ["action": "start", "tool": "contacts_delete"]]]))
     }
 
     // MARK: - Load and watchdog

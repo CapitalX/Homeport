@@ -93,7 +93,7 @@
       "id": "server",
       "type": "backend",
       "label": "MCPServer",
-      "sublabel": "39 tools · one serial queue",
+      "sublabel": "33 tools · domain lanes",
       "pos": [
         710,
         280
@@ -190,25 +190,11 @@
     {
       "id": "media",
       "type": "database",
-      "label": "Voice Memos · Shortcuts",
-      "sublabel": "on-device Speech · shortcuts CLI",
+      "label": "Voice Memos",
+      "sublabel": "library · embedded transcripts",
       "pos": [
         980,
         480
-      ],
-      "size": [
-        180,
-        64
-      ]
-    },
-    {
-      "id": "llm",
-      "type": "external",
-      "label": "Local model",
-      "sublabel": "OpenAI-compatible · optional",
-      "pos": [
-        980,
-        600
       ],
       "size": [
         180,
@@ -235,7 +221,7 @@
     },
     {
       "kind": "security-group",
-      "label": "127.0.0.1 only",
+      "label": "Unix socket · peer UID",
       "wraps": [
         "listener"
       ]
@@ -296,14 +282,6 @@
       "to": "media"
     },
     {
-      "id": "to-llm",
-      "from": "server",
-      "to": "llm",
-      "label": "route · summarize",
-      "variant": "dashed",
-      "labelDy": 70
-    },
-    {
       "id": "outbound",
       "from": "server",
       "to": "respond",
@@ -345,8 +323,8 @@
       "title": "Stays on your Mac",
       "items": [
         "One signed binary owns every privacy grant",
-        "Speech runs on-device",
-        "Summaries use a local model, if you add one"
+        "Voice Memos are read-only",
+        "Existing embedded transcripts only"
       ]
     }
   ]

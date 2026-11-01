@@ -19,7 +19,6 @@ APP="$ROOT/bin/Homeport.app"
 BIN="$APP/Contents/MacOS/Homeport"
 PIN="$ROOT/deploy/signing-identity.pin"
 AGENT="dev.homeport.bridge"
-WATCHER="dev.homeport.voicememo-watch"
 PLIST="$HOME/Library/LaunchAgents/$AGENT.plist"
 POLICY="$HOME/Library/Application Support/homeport/policy.json"
 PORT="${HTTP_PORT:-8765}"
@@ -284,30 +283,6 @@ d=json.load(sys.stdin)
 for k,v in sorted(d['capabilities'].items()): print('%s=%s' % (k,v))" 2>/dev/null)
     VER="$(printf '%s' "$PING" | python3 -c "import json,sys;d=json.load(sys.stdin);print('%s, %d tools' % (d['version'], d['toolCount']))" 2>/dev/null || true)"
     [[ -n "$VER" ]] && ok "server reports $VER"
-fi
-
-echo
-echo "=== the voice-memo watcher ==="
-WPY="$HOME/Library/Application Support/homeport/voicememo-watch.py"
-if [[ -f "$WPY" ]]; then ok "watcher script installed"; else
-    warn "no watcher at $WPY — run ./pipeline/install.sh (optional component)"
-fi
-if launchctl print "gui/$(id -u)/$WATCHER" >/dev/null 2>&1; then
-    ok "$WATCHER is loaded"
-    WINT="$(plutil -extract ProgramArguments.0 raw -o - "$HOME/Library/LaunchAgents/$WATCHER.plist" 2>/dev/null || true)"
-    note "watcher interpreter: ${WINT:-<none>}"
-    # Existence is not enough: /usr/bin/python3 is the Command Line Tools shim
-    # and, with the CLT gone, it exits non-zero while trying to raise a GUI
-    # installer prompt that nobody under launchd will ever see.
-    if [[ -x "$WINT" ]] && "$WINT" -c 'import sys, json, urllib.request' >/dev/null 2>&1; then
-        ok "watcher interpreter runs ($WINT)"
-    elif [[ -x "$WINT" ]]; then
-        bad "watcher interpreter '$WINT' exists but cannot run — re-run ./pipeline/install.sh"
-    else
-        bad "watcher interpreter '$WINT' is missing — the job fails silently at every firing"
-    fi
-else
-    warn "$WATCHER not loaded (optional component)"
 fi
 
 echo

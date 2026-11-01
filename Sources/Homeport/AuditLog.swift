@@ -109,9 +109,6 @@ enum AuditLog {
     /// would leak the first time someone adds a parameter.
     static func detail(tool: String, args: JSONObject) -> [String: Any] {
         switch tool {
-        case "messages_needs_reply":
-            return ["dryRun": args.bool("dryRun") ?? false, "seed": args.bool("seed") ?? false]
-
         case "messages_send":
             var d: [String: Any] = ["confirmed": args.bool("confirmSend") == true]
             if let to = args.string("to") { d["to"] = Auth.normalizeHandle(to) }
@@ -188,15 +185,12 @@ enum AuditLog {
             return d
 
         case "contacts_delete", "contacts_merge",
-             "reminders_delete", "calendar_delete_event", "notes_append", "notes_move":
+             "reminders_delete", "calendar_delete_event", "notes_append":
             var d: [String: Any] = [:]
             for key in ["id", "noteId", "keepId", "deleteId", "folder"] {
                 if let v = args.string(key) { d[key] = v }
             }
             return d
-
-        case "notes_folder":
-            return args.string("action").map { ["action": $0] } ?? [:]
 
         case "bridge_batch":
             // Each nested call writes its own line; this one says what the

@@ -6,7 +6,7 @@ The build loop (Simplify PRs, test set, scoreboard) and the Ponytail coding rule
 
 ## What this is
 
-A single self-contained Swift binary that is **both** an MCP server and the EventKit/Contacts/Notes/Voice-Memos/Messages/Shortcuts engine behind it. `bridge_ping` reports the running version and `toolCount`. The server needs no Node and no Python runtime (the optional watcher and deploy scripts use Python 3), and no library/executable split — that is a deliberate design constraint, not an accident: one binary means exactly one code-signing identity owns the macOS TCC grant, which is the whole reason this project exists (see `README.md` § "Why another Apple MCP server?").
+A single self-contained Swift binary that is **both** an MCP server and the EventKit/Contacts/Notes/Voice-Memos/Messages engine behind it. `bridge_ping` reports the running version and `toolCount`. The server needs no Node and no Python runtime (deploy scripts use Python 3), and no library/executable split — that is a deliberate design constraint, not an accident: one binary means exactly one code-signing identity owns the macOS TCC grant, which is the whole reason this project exists (see `README.md` § "Why another Apple MCP server?").
 
 ## Commands
 
@@ -19,7 +19,7 @@ swift test --filter UntrustedTests/testEveryRegisteredToolIsClassified   # one t
 BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./pipeline/selftest.sh   # end-to-end — RUN FROM ANOTHER TAILNET NODE (prints its own totals)
 BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/update/delete
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
-./pipeline/add-device.sh <node> [read,write,message,run,destroy]   # enroll a tailnet device (default: read)
+./pipeline/add-device.sh <node> [read,write,message,destroy]   # enroll a tailnet device (default: read)
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
 ./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"   # every PR's change note
 ```
@@ -85,7 +85,7 @@ server has both. `MCPServer.callTool` runs one nested call through `handleToolCa
 `BridgeTools` holds only the schemas and the `JobStore`. Batches coordinate on background workers and dispatch
 children onto their domain lanes, preserving order and inheriting the batch's remaining deadline. A batch with any
 mutating child gets the write budget. Jobs use the same dispatcher with an independent 20-minute background budget (the watchdog ceiling), inherited
-by their batch children, so long model/shortcut work can finish. They can be cancelled until their lane admits them. Job status/result/list/cancel never wait behind application work.
+by their batch children, so long batches can finish. They can be cancelled until their lane admits them. Job status/result/list/cancel never wait behind application work.
 Jobs are owned by the caller slot (`BridgeTools.owner`, same shape as `Idempotency`'s), kept an hour, in memory only.
 A stored job result was filtered by `NoteGuard` when produced and is not re-filtered on read, unlike an idempotency
 replay; the hour of retention is the window. Nesting is one level: a batch may not contain a batch or a job; a job
@@ -112,7 +112,6 @@ tracked by the same watchdog. Ping reports `warm` and `notesLane` without waitin
 | `NoteGuard` | `NoteGuard.swift` | may this Notes content be *returned* (`readBlockedNoteFolders`) | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
 | recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
-| shortcut allowlist | `Auth.Policy.allowedShortcuts` | may `shortcuts_run` run this one | the real boundary for running; `run` scope gates it on HTTP |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
 
 `Auth` and `NoteGuard`/recipient-allowlist live at different places on purpose: `Auth` only runs for HTTP, so any rule that must also hold for stdio is enforced at the shared chokepoint or in the tool handler instead.
@@ -139,12 +138,11 @@ the other turns into a red build rather than a field the bulk path rejects as un
 ### Conventions that are not negotiable
 
 - **stdout is the JSON-RPC stream.** All diagnostics go to stderr via `Log` (prefix `[homeport]`).
-- **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story. Nothing shells out to a JSON tool either; parsing is `JSONSerialization` throughout. **The one exception is `/usr/bin/shortcuts`**, which has no in-process equivalent: it is spawned only from `ShortcutsTools.runCLI`, always with a hard deadline. Do not add a second call site, and do not use that one as precedent for anything touching a TCC-guarded domain.
-- **Domain lanes and deadlines.** Both transports enter `MCPServer.dispatch` / `CallDispatcher`: reads get 15 seconds and writes 45 seconds, including queue time. EventKit and Contacts stay on `BridgeQueue.eventKit`; Notes handlers, warm-up and Apple Events use `BridgeQueue.notes`, rejecting contention immediately. Summaries have their own serial queue and hop to EventKit for reminders. `bridge_ping` bypasses application queues and never probes Notes or the model synchronously. Shared mutable state must be locked. A transport timeout cannot cancel an Apple Event: retain its lane until it returns, suppress late replies, and still cache guarded late successes for idempotency replay. Only fixed, content-free deadline/busy messages use `respondTool`'s unavailable outcome, which must never enumerate Notes for error scrubbing.
+- **No shelling out.** Notes is driven by in-process `NSAppleScript`, never `osascript` — shelling out would attribute the Automation grant to `osascript` and fragment the single-identity TCC story. Nothing shells out to a JSON tool either; parsing is `JSONSerialization` throughout.
+- **Domain lanes and deadlines.** Both transports enter `MCPServer.dispatch` / `CallDispatcher`: reads get 15 seconds and writes 45 seconds, including queue time. EventKit and Contacts stay on `BridgeQueue.eventKit`; Notes handlers, warm-up and Apple Events use `BridgeQueue.notes`, rejecting contention immediately. `bridge_ping` bypasses application queues and never probes Notes synchronously. Shared mutable state must be locked. A transport timeout cannot cancel an Apple Event: retain its lane until it returns, suppress late replies, and still cache guarded late successes for idempotency replay. Only fixed, content-free deadline/busy messages use `respondTool`'s unavailable outcome, which must never enumerate Notes for error scrubbing.
 - **No version bumps; add a change note.** A pull request never edits `server.json`'s `version`, `Version.current` or `CHANGELOG.md`: it adds `changes/<topic>.md` with `./scripts/change-notes add <topic> --fix|--feature "<what changed for the user>"`, and main's release step writes the version and the changelog (a feature makes a minor release, fixes a patch). CI checks this on every pull request (`scripts/change-notes check`); a change users won't notice gets the `no-release-note` label instead. `Version.payload` is not the release version: raise it in the pull request that changes a response shape. `scripts/change-notes` is a copy of a shared tool: don't edit it here.
 - **Read-only against Voice Memos.** `CloudRecordings.db` is copied (with `-wal`/`-shm`) to a temp dir and read there; never opened in place.
-- **Summaries in a confidential category never return to the caller.** They are written straight into Notes. `confirmMayLeaveMachine: true` is the deliberate escape hatch. This rule is enforced in code — do not "helpfully" return the text.
-- Destructive tools require an explicit flag: `confirmDelete` for event, reminder and contact deletion, `confirm` for merges and `shortcuts_run`, `confirmReplace` for replacing or adding to a contact's phones/emails/URLs (refused with an error, not previewed, without it). Deleting a whole calendar (`calendar_calendars`) or reminder list (`reminders_lists`) with `action: delete` also needs `confirmDelete: true`, and previews how many events or reminders would go with it otherwise.
+- Destructive tools require an explicit flag: `confirmDelete` for event, reminder and contact deletion, `confirm` for merges, `confirmReplace` for replacing or adding to a contact's phones/emails/URLs (refused with an error, not previewed, without it). Deleting a whole calendar (`calendar_calendars`) or reminder list (`reminders_lists`) with `action: delete` also needs `confirmDelete: true`, and previews how many events or reminders would go with it otherwise.
 
 ## Surviving reboots and macOS updates
 
@@ -184,64 +182,23 @@ top of that for the irreversible tool; the two gates are independent and both mu
 Filters speak the `reminders_query` vocabulary exactly (`BatchTargetTests` asserts the field set is a
 subset of that schema), so reading and acting share one mental model.
 
-### Shortcuts (`ShortcutsTools.swift`)
-
-`shortcuts_build` / `_fetch` / `_list` / `_run`, driven by `/usr/bin/shortcuts`. README § Shortcuts has
-the full account; the findings that will bite someone editing this file (measured on macOS 26.6.2):
-
-- **No code can mint an `icloud.com/shortcuts` link** — no API, CLI verb, AppleScript verb or action.
-  Only Shortcuts.app as the account owner writes that CloudKit record. Do not try to automate it;
-  `shortcuts_build` returns a signed file plus the manual step, and `shortcuts_fetch attachTo:` records
-  the link only if the shared name matches the build.
-- **`shortcuts sign` infers type from the input extension.** Write `.wflow`/`.shortcut`, never
-  `.plist`, or it refuses with "isn't in the correct format".
-- **A successful sign proves nothing about the actions.** It validates plist structure only; a fake
-  action identifier signs fine. The result must not imply otherwise.
-- **The file name is the shortcut's name** in the library; nothing in the plist carries one. Artifacts are
-  named by `fileName` (keeps spaces/capitals), and `slug` is only the manifest key and `attachTo` handle.
-- **Opening a signed file on macOS imports it immediately**, no confirmation. AppleScript's `action count`
-  is `0` for any shortcut never opened in the editor, so it is useless as an import check; run the shortcut instead.
-- **Every CLI call goes through `runCLI` with a hard deadline.** `shortcuts run` blocks forever on a
-  shortcut that wants input and `shortcuts sign` blocks with no iCloud session; either would wedge the
-  one serial dispatch queue.
-- **Callers never choose a path.** Output is confined to the outbox (below), or this becomes an
-  arbitrary-file-write primitive over the tailnet. Asset downloads are pinned to `icloud.com` /
-  `icloud-content.com`. `shortcuts_run` requires `confirm: true`.
-- Scopes: `list`/`fetch` are `read`, `build`/`run` are `write`. Trust: `build` is `.trusted` (echoes the
-  caller's own input); `fetch`, `list` and `run` are `.untrusted`, since shared shortcuts are strangers'
-  programs and keep the sharer's chosen name.
-
 ## Runtime files (not in the repo)
 
 | Path | What |
 |---|---|
-| `~/Library/Application Support/homeport/llm.json` | optional `backend` (`http`, `apple`, `auto`), `url`, `model`, `budget` (`http`, `large`, `on-device`), `extractDates`. Environment overrides file; file changes reload without restarting. `deploy/llm.example.json` shows neutral defaults. |
-| `~/Library/Application Support/homeport/circleback.json` | `remindersList`: existing destination for reply follow-ups; required for writes, no compiled-in personal list. |
-| `~/Library/Application Support/homeport/circleback-state.json` | reply-follow-up decisions and reminder ids; private, atomic, reusable across restarts. |
-| `~/Library/Application Support/homeport/routing.json` | optional `captureList` (default Inbox), `excludeLists` (default empty); shared by manual routing and the observer. |
-| `~/Library/Application Support/homeport/organizer-state.json` | routing/scheduling claims, due dates and extracted priorities, corrections and user overrides. |
-| `~/Library/Application Support/homeport/categories.json` | category names, strong/weak vocabulary, windows, optional `metadataFallbackConfidence`, confidentiality, Notes destination, extraction prompt and rendered sections. No file means only unknown. See `deploy/categories.example.json`. |
-| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`, `allowedShortcuts`. Policy, not credentials. Missing/malformed ⇒ reject everything. |
-| `~/Library/Application Support/homeport/places.json` | optional saved places for location alarms: name → `{title?, latitude, longitude, radius?}`. Personal; never commit one. Missing ⇒ every place goes to the map search; malformed ⇒ place lookups error |
-| `~/Library/Application Support/homeport/voicememo-watch.py` | the *installed* copy of the watcher (`pipeline/install.sh` copies it; launchd cannot read the repo copy under some TCC-protected paths) |
-| `~/Library/Application Support/homeport/schedule.json` | `reminders_schedule` policy: hours, work-flag/protected/day-off calendars, list sets. Absent ⇒ neutral stock defaults. Never tracked; `deploy/schedule.example.json` shows every key |
-| `~/Library/Application Support/homeport/shortcuts/` | the Shortcuts outbox: signed `.shortcut`, unsigned `.wflow`, per-build `<slug>.json` manifest, and `fetched-<id>.*` saves. The only place the Shortcuts tools write |
+| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `readBlockedNoteFolders`, `allowedRecipients`. Policy, not credentials. Missing/malformed ⇒ reject everything. |
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |
-| `~/Library/Logs/homeport.{out,err}.log`, `voicememo-watch.log` | daemon + watcher output |
+| `~/Library/Logs/homeport.{out,err}.log` | daemon output |
 | `/Library/Keychains/System.keychain` | the code-signing identity, installed by `deploy/install-signing-identity.sh`. It lives in the **system** keychain on purpose: an SSH session's default keychain is the system one, it cannot unlock `login.keychain`, and a user search list set with `security list-keychains` is ignored — so an identity in a user keychain is invisible to `codesign` over SSH and it silently ad-hoc signs instead. |
 
 `ContactsStore.allContacts()` is the one way to enumerate the address book: cached until Contacts posts a change, one of this server's own writes (`invalidateContacts()` after every `CNSaveRequest`), or 60 s. Use it rather than a fresh `CNContactFetchRequest`.
 
-Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_LLM_URL`, `HOMEPORT_LLM_MODEL`, `HOMEPORT_LLM_BACKEND`, `HOMEPORT_LLM_BUDGET`, `HOMEPORT_LLM_CONFIG` (optional settings-file override), `HOMEPORT_EXTRACT_DATES`, `HOMEPORT_RAW` (suppress the untrusted envelope — env var, never a tool argument, so a talked-into model cannot set it), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_AUTO_ROUTE` (opt in to routing reminders as they land; off by default).
+Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_RAW` (suppress the untrusted envelope for scripted callers), `HOMEPORT_NO_DISCLAIM`.
 
 ## Host-specific paths
 
 The repo root is not fixed — derive paths from it rather than copying them out of the docs. `deploy/install-bridge.sh`
-generates the LaunchAgent from wherever the checkout actually is, and `pipeline/voicememo-watch.py` resolves the binary via
-`HOMEPORT_BIN`, which `pipeline/install.sh` writes into its LaunchAgent.
-
-The "TCC blocks launchd from reading `~/Desktop`" rationale in `pipeline/install.sh` only applies under that path, but copying
-the watcher out of the repo is still the installed behaviour regardless.
+generates the LaunchAgent from the current checkout.
 
 ## Getting a GUI-only thing done over SSH
 
@@ -328,46 +285,9 @@ Specific things to check, because they are easy to overlook:
 - **Time-window rules** — a recurring weekday-and-clock rule discloses a routine.
 - **Code comments**, including ones explaining what was removed.
 
-The structural fix is the one applied here: taxonomy is **configuration, not
-code**. A stock build ships zero categories and classifies everything as
-`unknown`. The operator's real `categories.json` lives in Application Support
-and is never tracked. If a future feature wants to know something about its
-operator, it should read it from config rather than embed it.
+Configuration and fixtures must remain neutral; never embed operator-specific defaults.
 
-### Verify a stock build knows nothing
-
-```bash
-printf '%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | HOMEPORT_NO_DISCLAIM=1 HOMEPORT_RAW=1 ./.build/debug/Homeport \
-  | python3 -c 'import json,sys
-for l in sys.stdin:
-    if l.startswith("{"):
-        m=json.loads(l)
-        if m.get("id")==2:
-            for t in m["result"]["tools"]:
-                if t["name"]=="voicememos_list":
-                    print(t["inputSchema"]["properties"]["category"]["enum"])'
-```
-
-Must print `['unknown']`.
-
-### Reply follow-ups and Notes organization
-
-`messages_needs_reply` is a write tool with `dryRun` and `seed`. It reads a private copy of
-recent direct iMessage threads, considers only known contacts, waits two hours, and sends
-message text only to the configured model. It runs alongside summaries; Contacts and
-Reminders work hops to the EventKit lane with the caller's deadline. Use `bridge_job` for
-large runs. State saves after each decision so a later failure does not repeat earlier work.
-
-`notes_move` supports `id`/`ids` + `to`, `fromFolder` + `to` + `expectedCount`, and nested
-`moves`. Original `noteId` + `folder` calls remain valid. `notes_folder` adds path creation
-and safe folder rebuilding for moves; old empty folders remain for manual removal.
-Read-blocked sources, destinations, descendants and reserved folders remain guarded.
-macOS account-scoped Notes stores and known schema variants use private snapshots;
-unsupported bodies still fall back to the app. Title-only searches use stored snippets,
-and attachment-bearing body searches use decoded surrounding text, excluding embedded
-object contents. Full reads still ask Notes for embedded content. Deep links are added
-when the synchronized note identifier is available; a newly created note may need a later
-read after the database flushes.
+Notes reads support account-scoped database snapshots and known schema variants. Unsupported
+bodies fall back to the app. Title-only searches use stored snippets; attachment-bearing body
+searches decode surrounding text. Full reads ask Notes for embedded content. Deep links appear
+when a synchronized note identifier is available, sometimes after a later database flush.

@@ -90,8 +90,7 @@ enum BridgeLoad {
 enum Watchdog {
     enum Verdict { case fine, warn, exit }
 
-    /// Longer than any call is allowed to take: a local-model call waits up to
-    /// 15 minutes (`LocalLLM.complete`), a shortcut up to 5, a Notes event 45 s.
+    /// Background jobs share this ceiling; direct calls have shorter deadlines.
     static let ceiling: TimeInterval = 20 * 60
     /// From here on the call is logged as the thing everyone is waiting for.
     static let warnAfter: TimeInterval = 60

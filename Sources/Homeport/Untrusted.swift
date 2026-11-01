@@ -50,7 +50,6 @@ enum Untrusted {
         // Echoes back the `to`/`body` the caller just supplied. Nothing is read
         // from the message store on this path.
         "messages_send": .trusted,
-        "messages_needs_reply": .untrusted,
 
         // Highest exposure: an unbounded body from anyone who knows the number,
         // plus group names and reaction strings any participant can set.
@@ -78,8 +77,6 @@ enum Untrusted {
         "reminders_delete": .untrusted,
         "reminders_bulk_delete": .untrusted,
         "reminders_bulk_update": .untrusted,
-        "reminders_route": .untrusted,
-        "reminders_schedule": .untrusted,
 
         // `notes_read` with html:true is the single largest raw-text field in
         // the server. Folder and account names come back on every listing.
@@ -88,8 +85,6 @@ enum Untrusted {
         "notes_folders": .untrusted,
         "notes_create": .untrusted,
         "notes_append": .untrusted,
-        "notes_move": .untrusted,
-        "notes_folder": .untrusted,
 
         // Synced/company directories and vCard imports are not owner-authored;
         // custom field labels are free text. (Contact `notes` is never fetched.)
@@ -101,26 +96,9 @@ enum Untrusted {
         "contacts_delete": .untrusted,
         "contacts_merge": .untrusted,
 
-        // A recording of anyone but the owner speaking is externally authored,
-        // and `voicememos_summarize` returns model output derived from it.
+        // A recording of anyone but the owner speaking is externally authored.
         "voicememos_list": .untrusted,
         "voicememos_transcript": .untrusted,
-        "voicememos_transcribe": .untrusted,
-        "voicememos_summarize": .untrusted,
-
-        // Echoes back the action list the caller just supplied, plus paths and a
-        // digest this server computed. Nothing is read from outside.
-        "shortcuts_build": .trusted,
-
-        // shortcuts_fetch is the only tool in the server that reads the open
-        // internet: the name and every action parameter are authored by whoever
-        // shared the link, and a shortcut is a program, so its text is
-        // adversarial by default. A library name is no safer -- anything
-        // imported from a share link keeps the sharer's chosen name -- and a
-        // shortcut's output is whatever it decided to print.
-        "shortcuts_fetch": .untrusted,
-        "shortcuts_list": .untrusted,
-        "shortcuts_run": .untrusted,
 
         // Both carry the results of whatever they ran, verbatim. Each nested
         // result was fenced on its own way out; the outer fence is the one that
@@ -136,8 +114,8 @@ enum Untrusted {
 
     /// Suppresses the envelope so scripted callers get parseable JSON.
     ///
-    /// This is an environment variable and not a tool argument on purpose. The
-    /// pipeline spawns this binary as a subprocess and owns its environment; a
+    /// This is an environment variable and not a tool argument on purpose. A
+    /// scripted caller owns the environment of its subprocess; a
     /// model that has been talked into something cannot set one. A `raw: true`
     /// argument would hand the attacker the bypass directly.
     ///

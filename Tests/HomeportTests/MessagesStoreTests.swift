@@ -61,26 +61,6 @@ final class MessagesStoreTests: XCTestCase {
         try XCTUnwrap(MessagesStore.openReadOnly(url))
     }
 
-    func testReplyThreadsExcludeGroupsReactionsSystemRowsAndSMS() throws {
-        let db = try reader(); defer { sqlite3_close(db) }
-        let threads = try MessagesStore.recentDirectThreads(db, sinceDays: 7, perThread: 2)
-        XCTAssertEqual(threads.count, 2)
-        XCTAssertTrue(threads.allSatisfy { $0.messages.count == 2 })
-        XCTAssertEqual(threads.first { $0.handle == "+15550000002" }?.last.rowId, 120)
-        try exec("""
-            UPDATE message SET associated_message_type = 2000 WHERE ROWID = 120;
-            UPDATE message SET service = 'SMS' WHERE ROWID = 117;
-            UPDATE message SET item_type = 2 WHERE ROWID = 114;
-            INSERT INTO chat_handle_join VALUES (1, 2);
-            """)
-        let filtered = try MessagesStore.recentDirectThreads(db, sinceDays: 7, perThread: 2)
-        XCTAssertEqual(filtered.count, 1)
-        XCTAssertEqual(filtered[0].handle, "+15550000002")
-        XCTAssertEqual(filtered[0].messages.map(\.rowId), [111, 108])
-        try exec("UPDATE message SET date = 0")
-        XCTAssertTrue(try MessagesStore.recentDirectThreads(db, sinceDays: 7).isEmpty)
-    }
-
     func testCountMatchesRowsWithoutTheLimit() throws {
         let db = try reader(); defer { sqlite3_close(db) }
         XCTAssertEqual(try MessagesStore.count(db, handle: nil, sinceDays: nil), 120)

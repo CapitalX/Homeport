@@ -13,9 +13,7 @@ enum ReminderTools {
         completeTool,
         deleteTool,
         bulkUpdateTool,
-        bulkDeleteTool,
-        routeTool,
-        scheduleTool
+        bulkDeleteTool
     ]
 
     // MARK: reminders_lists
@@ -291,7 +289,7 @@ enum ReminderTools {
 
     private static let createTool = Tool(
         name: "reminders_create",
-        description: "Create a reminder. `title` required. Optional: `list`/`listId` (defaults to the default list), `notes`, `due` (ISO or yyyy-MM-dd; add a time for a timed reminder), `priority` (none|high|medium|low), `url`, `recurrence` object, `alarms` array. Recurrence: {frequency:daily|weekly|monthly|yearly, interval, until:\"ISO/yyyy-MM-dd\" (end date) OR count:N (occurrences) — not both, daysOfWeek:[MO,TU...], daysOfMonth:[..]}. Unknown recurrence fields error out rather than being dropped. Alarms: [{relativeOffset seconds, negative = before due}] or [{absoluteDate ISO}] or a place, which fires on the phone: [{location: \"place name or address\" | {title, latitude, longitude, radius? metres}, proximity: arrive (default) | leave}]. Place text is looked up (saved places first, then a map search); if it matches more than one place nothing is created and the candidates are returned to retry with coordinates.",
+        description: "Create a reminder. `title` required. Optional: `list`/`listId` (defaults to the default list), `notes`, `due` (ISO or yyyy-MM-dd; add a time for a timed reminder), `priority` (none|high|medium|low), `url`, `recurrence` object, `alarms` array. Recurrence: {frequency:daily|weekly|monthly|yearly, interval, until:\"ISO/yyyy-MM-dd\" (end date) OR count:N (occurrences) — not both, daysOfWeek:[MO,TU...], daysOfMonth:[..]}. Unknown recurrence fields error out rather than being dropped. Alarms: [{relativeOffset seconds, negative = before due}] or [{absoluteDate ISO}].",
         inputSchema: Schema.object([
             "title": Schema.string("Reminder title"),
             "list": Schema.string("Target list name"),
@@ -501,7 +499,7 @@ enum ReminderTools {
 
     private static let updateTool = Tool(
         name: "reminders_update",
-        description: "Update a reminder by `id`. Provide any of: `title`, `notes`, `due` (or set `clearDue`:true), `priority`, `url`, `list`/`listId` (move it), `recurrence` (or `clearRecurrence`:true), `alarms` (replaces all; or `clearAlarms`:true), `completed`. Alarm shapes are the same as reminders_create, including {location, proximity: arrive|leave}; use `addAlarms` to add a place trigger without touching the others.",
+        description: "Update a reminder by `id`. Provide any of: `title`, `notes`, `due` (or set `clearDue`:true), `priority`, `url`, `list`/`listId` (move it), `recurrence` (or `clearRecurrence`:true), `alarms` (replaces all; or `clearAlarms`:true), `completed`. Alarm shapes are the same as reminders_create, use `addAlarms` to add a timed alarm without touching the others.",
         inputSchema: Schema.object([
             "id": Schema.string("Reminder id (calendarItemIdentifier)"),
             "title": Schema.string("New title"),
@@ -515,9 +513,9 @@ enum ReminderTools {
             "recurrence": Schema.freeObject("New recurrence rule"),
             "clearRecurrence": Schema.boolean("Remove recurrence"),
             "alarms": Schema.array("Replacement alarms", items: Schema.freeObject("Alarm")),
-            "addAlarms": Schema.array("Alarms to ADD, e.g. [{relativeOffset:-600}] or [{location:\"place\", proximity:\"arrive\"}]", items: Schema.freeObject("{relativeOffset}|{absoluteDate}|{location, proximity}")),
-            "removeAlarms": Schema.array("Alarms to REMOVE (matched by offset/date, or place + direction)", items: Schema.freeObject("{relativeOffset}|{absoluteDate}|{location, proximity}")),
-            "setAlarms": Schema.array("Replace ALL alarms (needs confirmReplace)", items: Schema.freeObject("{relativeOffset}|{absoluteDate}|{location, proximity}")),
+            "addAlarms": Schema.array("Alarms to ADD, e.g. [{relativeOffset:-600}]", items: Schema.freeObject("{relativeOffset}|{absoluteDate}")),
+            "removeAlarms": Schema.array("Alarms to REMOVE (matched by offset/date)", items: Schema.freeObject("{relativeOffset}|{absoluteDate}")),
+            "setAlarms": Schema.array("Replace ALL alarms (needs confirmReplace)", items: Schema.freeObject("{relativeOffset}|{absoluteDate}")),
             "confirmReplace": Schema.boolean("Required to be true when using setAlarms"),
             "clearAlarms": Schema.boolean("Remove all alarms"),
             "completed": Schema.boolean("Mark completed/incomplete")
@@ -825,337 +823,6 @@ enum ReminderTools {
         }
     )
 
-    // MARK: reminders_route
-
-    private static let routeTool = Tool(
-        name: "reminders_route",
-        description: """
-        File everything sitting in your capture list into the right lists, using a LOCAL model and \
-        your own library as the examples. Nothing leaves the machine.
-
-        Two things happen every run, in this order. First it RECONCILES: for every reminder it \
-        previously moved, it compares the current list, due date and title against what it recorded \
-        at the time. Anything you changed since is a correction — that reminder is pinned and never \
-        touched again, and a routing correction is kept as a training example so the same mistake \
-        is not repeated. Then it ROUTES what is left.
-
-        A move only happens when the model, asked three times, names the same list every time. \
-        Otherwise the reminder stays where it is with the vote reported and is marked low priority \
-        (shown as `!` in Reminders.app), because a reminder left in your inbox is one you were already going to see, while a \
-        misfiled one is one you have to go hunting for.
-
-        `dryRun` defaults TRUE. It proposes and reconciles but moves nothing.
-        """,
-        inputSchema: Schema.object([
-            "dryRun": Schema.boolean("Propose without moving anything (default true)"),
-            "from": Schema.string("Capture list to drain (default routing.json captureList, otherwise Inbox)"),
-            "marginThreshold": Schema.number("Deprecated — confidence is now unanimity across 3 samples, not a probability gap."),
-            "limit": Schema.integer("Maximum reminders to consider in one run (default 25)"),
-            "excludeLists": Schema.array("Lists that are never routing destinations, besides the capture list (default routing.json excludeLists, otherwise none)",
-                                         items: Schema.string("List name"))
-        ]),
-        handler: { args in
-            try ek.ensureAccess(.reminder)
-            let source = args.string("from") ?? Router.config.captureList
-            let dryRun = args.bool("dryRun") ?? true
-            let margin = args.double("marginThreshold") ?? Router.defaultMargin
-            let limit = args.int("limit") ?? 25
-            let excluded = Set((args.array("excludeLists")?.compactMap { $0 as? String })
-                               ?? Array(Router.config.excludeLists))
-
-            let all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil))
-
-            // Reconcile FIRST. Routing before reconciling would re-decide a
-            // reminder the user corrected five minutes ago.
-            var state = OrganizerState.load()
-            let divergences = state.reconcile(against: all)
-
-            guard let sourceCal = ek.reminderList(id: nil, name: source) else {
-                throw ToolError("Capture list `\(source)` not found.")
-            }
-            let destinations = ek.reminderCalendars()
-                .map { $0.title }
-                .filter { $0 != source && !excluded.contains($0) }
-                .sorted()
-            guard !destinations.isEmpty else {
-                throw ToolError("No destination lists (everything is either the source or excluded).")
-            }
-
-            let pending = all
-                .filter { !$0.isCompleted }
-                .filter { $0.calendar?.calendarIdentifier == sourceCal.calendarIdentifier }
-                .filter { !state.isPinned($0.calendarItemIdentifier) }
-                // Already held and unchanged: re-asking costs a model call for the
-                // same answer. A hold IS an answer until the reminder changes.
-                .filter { !state.alreadyHeld($0.calendarItemIdentifier, title: $0.title ?? "") }
-                .prefix(limit)
-
-            // Excludes the capture list and every non-destination, so the
-            // router cannot learn to file things back where they came from.
-            let base = Router.baseExamples(from: all,
-                                           excluding: excluded.union([source]))
-            var moved: [JSONObject] = []
-            var held: [JSONObject] = []
-            var failed: [JSONObject] = []
-
-            for reminder in pending {
-                let title = reminder.title ?? ""
-                guard !title.isEmpty else { continue }
-                let examples = base + Router.correctionExamples(state, for: title)
-                do {
-                    let v = try Router.classifyByVote(title: title, lists: destinations,
-                                                      examples: examples)
-                    let runnerUp = v.tally.filter { $0.key != v.winner }
-                        .max(by: { $0.value < $1.value })?.key
-                    var row: JSONObject = [
-                        "id": reminder.calendarItemIdentifier, "title": title,
-                        "list": v.winner, "votes": "\(v.agreed)/\(v.total)",
-                        "runnerUp": runnerUp ?? ""
-                    ]
-                    guard v.unanimous else {
-                        var marked = false
-                        if !dryRun {
-                            if reminder.priority == 0 {
-                                reminder.priority = 9
-                                if (try? ek.store.save(reminder, commit: true)) != nil { marked = true }
-                            }
-                            state.claims[reminder.calendarItemIdentifier] = OrganizerState.Claim(
-                                routedTo: nil, proposedList: v.winner, capturedIn: source,
-                                markedLowPriority: marked, dueSetTo: nil,
-                                titleHash: OrganizerState.hash(title),
-                                at: OrganizerState.iso(Date()),
-                                confidence: Double(v.agreed) / Double(v.total), runnerUp: runnerUp)
-                        }
-                        var h = row
-                        h["marked"] = marked
-                        let spread = v.tally.sorted { $0.value > $1.value }
-                            .map { "\($0.key) x\($0.value)" }
-                            .joined(separator: ", ")
-                        h["reason"] = "the model did not agree with itself across "
-                            + "\(v.total) samples (\(spread))"
-                        held.append(h)
-                        continue
-                    }
-                    // Same due-date read as the live observer, so the manual and
-                    // automatic paths cannot drift apart.
-                    let extraction = DueExtractor.bestEffort(title: title)
-                    if reminder.dueDateComponents == nil,
-                       let comps = extraction?.components, let due = DueExtractor.claimString(comps) {
-                        row["due"] = due
-                    }
-                    if reminder.priority == 0, let p = extraction?.priority {
-                        row["priority"] = Priority.label(p)
-                    }
-                    if !dryRun {
-                        guard let target = ek.reminderList(id: nil, name: v.winner) else {
-                            throw ToolError("Destination `\(v.winner)` vanished mid-run.")
-                        }
-                        reminder.calendar = target
-                        try CallDeadline.check()
-                        let written = DueExtractor.apply(extraction, to: reminder)
-                        try ek.store.save(reminder, commit: true)
-                        state.claims[reminder.calendarItemIdentifier] = OrganizerState.Claim(
-                            routedTo: v.winner, proposedList: nil, capturedIn: nil,
-                            markedLowPriority: false, dueSetTo: written.dueSetTo,
-                            prioritySetTo: written.prioritySetTo,
-                            titleHash: OrganizerState.hash(title),
-                            at: OrganizerState.iso(Date()),
-                            confidence: Double(v.agreed) / Double(v.total), runnerUp: runnerUp)
-                    }
-                    moved.append(row)
-                } catch let e as ToolError {
-                    failed.append(["title": title, "error": e.message])
-                } catch {
-                    failed.append(["title": title, "error": error.localizedDescription])
-                }
-            }
-
-            // Saved even on a dry run: reconciliation results are real
-            // observations about what you changed, and losing them would mean
-            // re-detecting the same correction forever.
-            try? state.save()
-
-            var out: JSONObject = [
-                "dryRun": dryRun,
-                "from": source,
-                "destinations": destinations,
-                "considered": pending.count,
-                "routed": moved.count,
-                "held": held.count,
-                "corrections": divergences.map { d -> JSONObject in
-                    ["kind": d.kind, "detail": d.detail]
-                },
-                "proposals": moved,
-                "heldBack": held
-            ]
-            if !failed.isEmpty { out["failed"] = failed }
-            out["learned"] = state.corrections.count
-            if dryRun && !moved.isEmpty {
-                out["message"] = "Nothing was moved. Re-run with dryRun:false to apply "
-                    + "\(moved.count) move(s)."
-            }
-            return out
-        }
-    )
-
-    // MARK: reminders_schedule
-
-    private static let scheduleTool = Tool(
-        name: "reminders_schedule",
-        description: """
-        Lay undated and overdue reminders into the days ahead, around what is already on your \
-        calendar. Entirely local and entirely deterministic — no model is involved.
-
-        Windows are local wall-clock: a work window on days an event exists on the work-flag \
-        calendar (its presence is the flag, its duration is ignored — no event means the day was \
-        taken off), plus morning and evening windows for personal lists. Events on protected \
-        calendars, or whose title contains a protected word, subtract from those windows. Hours, \
-        calendars and lists come from the operator's schedule.json; with none, stock defaults \
-        apply (work 09:00-17:00 on a `Work` calendar, `Work` and `Personal` lists).
-
-        It will not overfill. If nine work items do not fit this week they come back as `unplaced` \
-        rather than being packed in at twenty-minute intervals, because a plan nobody can follow is \
-        worse than an honest shortfall.
-
-        `dryRun` defaults TRUE. Applying writes real due dates, which fire notifications — set \
-        `writeDue:false` to plan without them. Anything you have already rescheduled yourself is \
-        pinned and left alone.
-        """,
-        inputSchema: Schema.object([
-            "dryRun": Schema.boolean("Plan without writing due dates (default true)"),
-            "days": Schema.integer("How many days ahead to plan (default 7)"),
-            "slotMinutes": Schema.integer("Minutes reserved per reminder (default 30)"),
-            "writeDue": Schema.boolean("Write the planned time as the due date (default true)"),
-            "limit": Schema.integer("Maximum reminders to place (default 40)")
-        ]),
-        handler: { args in
-            try ek.ensureAccess(.reminder)
-            try ek.ensureAccess(.event)
-            let dryRun = args.bool("dryRun") ?? true
-            let days = max(1, args.int("days") ?? 7)
-            let writeDue = args.bool("writeDue") ?? true
-            var policy = Scheduler.Policy.load()
-            if let m = args.int("slotMinutes") { policy.slotMinutes = max(5, m) }
-            let limit = args.int("limit") ?? 40
-
-            var state = OrganizerState.load()
-            let all = try ek.fetchReminders(ek.store.predicateForReminders(in: nil))
-            let divergences = state.reconcile(against: all)
-
-            func due(_ r: EKReminder) -> Date? {
-                r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
-            }
-            let now = Date()
-            // Undated first, then overdue. Something already scheduled for a
-            // sensible future time is left alone -- re-slotting it every run is
-            // the churn that makes these tools untrustworthy.
-            let candidates = all
-                .filter { !$0.isCompleted }
-                .filter { !state.isPinned($0.calendarItemIdentifier) }
-                .filter { r in
-                    let list = r.calendar?.title ?? ""
-                    return !policy.excludedLists.contains(list)
-                        && (policy.workLists.contains(list) || policy.personalLists.contains(list))
-                }
-                .filter { due($0) == nil || due($0)! < now }
-                .prefix(limit)
-
-            var workQueue = candidates
-                .filter { policy.workLists.contains($0.calendar?.title ?? "") }
-                .map { (id: $0.calendarItemIdentifier, title: $0.title ?? "", list: $0.calendar?.title ?? "") }
-            var personalQueue = candidates
-                .filter { policy.personalLists.contains($0.calendar?.title ?? "") }
-                .map { (id: $0.calendarItemIdentifier, title: $0.title ?? "", list: $0.calendar?.title ?? "") }
-
-            let cal = Calendar.current
-            let horizonEnd = cal.date(byAdding: .day, value: days, to: now) ?? now
-            // From the START of today, not from `now`. Fetching from the current
-            // moment loses this morning's events, and a day whose work block has
-            // already ended then looks like a day off. Placement still refuses
-            // the past -- that is `fill(after:)`'s job, not the fetch's.
-            let horizonStart = cal.startOfDay(for: now)
-            let events = ek.store.events(matching:
-                ek.store.predicateForEvents(withStart: horizonStart, end: horizonEnd, calendars: nil))
-
-            var plan: [JSONObject] = []
-            var placedSlots: [Scheduler.Slot] = []
-            var dayReports: [JSONObject] = []
-            let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime]
-            let human = DateFormatter()
-            human.dateFormat = "EEE MM-dd HH:mm"; human.timeZone = .current
-
-            for offset in 0..<days {
-                guard let day = cal.date(byAdding: .day, value: offset, to: now) else { continue }
-                let w = Scheduler.windows(for: day, events: events, policy: policy)
-                let (workPlaced, workLeft) = Scheduler.fill(
-                    w.work, with: workQueue, slotMinutes: policy.slotMinutes, after: now)
-                workQueue = workLeft
-                let (personalPlaced, personalLeft) = Scheduler.fill(
-                    w.personal, with: personalQueue, slotMinutes: policy.slotMinutes, after: now)
-                personalQueue = personalLeft
-                placedSlots += workPlaced + personalPlaced
-                // Report only time that is still ahead. A window that closed
-                // this morning is not capacity, and counting it makes today look
-                // roomier than it is.
-                func remaining(_ intervals: [Scheduler.Interval]) -> Int {
-                    intervals.reduce(0) { total, i in
-                        let start = max(i.start, now)
-                        guard start < i.end else { return total }
-                        return total + Int(i.end.timeIntervalSince(start) / 60)
-                    }
-                }
-                dayReports.append([
-                    "day": human.string(from: day).prefix(9).description,
-                    "workDay": w.isWorkDay,
-                    "workFreeMinutes": remaining(w.work),
-                    "personalFreeMinutes": remaining(w.personal),
-                    "placed": workPlaced.count + personalPlaced.count
-                ])
-            }
-
-            for slot in placedSlots.sorted(by: { $0.start < $1.start }) {
-                plan.append(["id": slot.reminderId, "title": slot.title, "list": slot.list,
-                             "at": human.string(from: slot.start), "iso": iso.string(from: slot.start)])
-                guard !dryRun, writeDue else { continue }
-                if let reminder = try? ek.reminder(byId: slot.reminderId) {
-                    reminder.dueDateComponents = Calendar.current.dateComponents(
-                        [.year, .month, .day, .hour, .minute], from: slot.start)
-                    if (try? ek.store.save(reminder, commit: true)) != nil {
-                        var claim = state.claims[slot.reminderId]
-                            ?? OrganizerState.Claim(routedTo: nil, proposedList: nil,
-                                                    capturedIn: nil, markedLowPriority: false,
-                                                    dueSetTo: nil,
-                                                    titleHash: OrganizerState.hash(slot.title),
-                                                    at: OrganizerState.iso(Date()),
-                                                    confidence: nil, runnerUp: nil)
-                        claim.dueSetTo = OrganizerState.iso(slot.start)
-                        claim.at = OrganizerState.iso(Date())
-                        state.claims[slot.reminderId] = claim
-                    }
-                }
-            }
-            try? state.save()
-
-            var out: JSONObject = [
-                "dryRun": dryRun,
-                "writeDue": writeDue,
-                "slotMinutes": policy.slotMinutes,
-                "considered": candidates.count,
-                "placed": plan.count,
-                "days": dayReports,
-                "plan": plan,
-                "corrections": divergences.map { ["kind": $0.kind, "detail": $0.detail] }
-            ]
-            let unplaced = workQueue + personalQueue
-            if !unplaced.isEmpty {
-                out["unplaced"] = unplaced.map { ["title": $0.title, "list": $0.list] }
-                out["message"] = "\(plan.count) placed, \(unplaced.count) did not fit in \(days) day(s). "
-                    + "They are reported rather than packed in — widen the horizon or drop some."
-            }
-            return out
-        }
-    )
-
     // MARK: - Shared field application
 
     private static func applyReminderFields(_ reminder: EKReminder, _ args: JSONObject) throws {
@@ -1172,9 +839,8 @@ enum ReminderTools {
             reminder.recurrenceRules = [try Recurrence.rule(from: recurrence)]
         }
         if let alarmArray = args.array("alarms") {
-            // Built before the old ones are cleared: a place that cannot be
-            // resolved must leave the reminder as it was.
-            let alarms = try Alarms.build(from: alarmArray, allowLocation: true)
+            // Validate before clearing existing alarms.
+            let alarms = try Alarms.build(from: alarmArray)
             reminder.alarms = nil
             for alarm in alarms { reminder.addAlarm(alarm) }
         }

@@ -35,10 +35,10 @@ final class IdempotencyTests: XCTestCase {
     func testAnotherCallerNeverSeesTheResult() {
         let k = key()
         let args: JSONObject = ["id": "memo-1"]
-        Idempotency.record(key: k, tool: "voicememos_summarize", caller: "laptop", args: args,
-                           result: ["summary": "private"])
-        XCTAssertTrue(isMiss(Idempotency.replay(key: k, tool: "voicememos_summarize", caller: "phone", args: args)))
-        XCTAssertTrue(isMiss(Idempotency.replay(key: k, tool: "voicememos_summarize", caller: nil, args: args)),
+        Idempotency.record(key: k, tool: "notes_create", caller: "laptop", args: args,
+                           result: ["body": "private"])
+        XCTAssertTrue(isMiss(Idempotency.replay(key: k, tool: "notes_create", caller: "phone", args: args)))
+        XCTAssertTrue(isMiss(Idempotency.replay(key: k, tool: "notes_create", caller: nil, args: args)),
                       "stdio is its own caller")
     }
 
