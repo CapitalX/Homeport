@@ -47,8 +47,13 @@ final class AuditLogTests: XCTestCase {
 
     func testReadToolsRecordNoDetail() {
         XCTAssertTrue(AuditLog.detail(tool: "notes_read", args: ["id": "x"]).isEmpty)
-        XCTAssertTrue(AuditLog.detail(tool: "messages_query", args: ["search": "bank"]).isEmpty,
-                      "a search term is user content and must not be logged")
+        // Messages reads record the read mode in force and THAT a search
+        // happened; the term itself is user content and must not be logged.
+        let detail = AuditLog.detail(tool: "messages_query", args: ["search": "bank"])
+        XCTAssertEqual(detail["searched"] as? Bool, true)
+        XCTAssertNotNil(detail["readMode"] as? String)
+        XCTAssertFalse(detail.values.contains { "\($0)".contains("bank") },
+                       "a search term is user content and must not be logged")
     }
 
     func testRecordWritesOneParseableJSONLine() throws {

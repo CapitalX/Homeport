@@ -244,7 +244,8 @@ enum MessagesStore {
             conditions.append("(m.text LIKE ?\(binds.count))")
         }
         if let chat = f.chat, !chat.isEmpty {
-            if let row = Int(chat) {
+            // Digits only: Int("+15550000002") parses, and that is a handle.
+            if chat.allSatisfy(\.isNumber), let row = Int(chat) {
                 conditions.append("c.ROWID = \(row)")
             } else {
                 binds.append(chat)
