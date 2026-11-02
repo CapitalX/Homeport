@@ -25,8 +25,6 @@ let package = Package(
                 // framework. AVFoundation + libsqlite3 back the Voice Memos
                 // reader.
                 .linkedFramework("AVFoundation"),
-                // Offline, on-device Voice Memos transcription on macOS 26+.
-                .linkedFramework("Speech"),
                 // Places and travel times; Spotlight (MDQuery) and PDF text for
                 // the file tools. None of these needs a TCC grant.
                 .linkedFramework("MapKit"),
