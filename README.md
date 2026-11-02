@@ -206,7 +206,6 @@ In heartbeat mode every row keeps `date`, `direction`, `handle`, `contact` (when
 |---|---|
 | `voicememos_list` | List recordings with metadata |
 | `voicememos_transcript` | Read an existing embedded transcript, with word-level timings when available |
-| `voicememos_transcribe` | Transcribe memos without an embedded transcript offline on the Mac (macOS 26+, installed speech model) |
 | `voicememos_export` | Copy a recording's audio into a configured file root |
 
 ### Maps

@@ -15,7 +15,7 @@ final class CoreToolsTests: XCTestCase {
             "notes_query", "notes_read", "notes_create", "notes_append", "notes_folders",
             "notes_update", "notes_attachments",
             "messages_query", "messages_chats", "messages_send",
-            "voicememos_list", "voicememos_transcript", "voicememos_transcribe", "voicememos_export",
+            "voicememos_list", "voicememos_transcript", "voicememos_export",
             "maps_search", "maps_geocode", "maps_directions",
             "files_list", "files_search", "files_recent", "files_read",
             "bridge_ping", "bridge_batch", "bridge_job"
@@ -27,16 +27,13 @@ final class CoreToolsTests: XCTestCase {
         XCTAssertFalse(Auth.toolScopes.values.contains(.admin), "no tool may require admin: the settings page is not a tool")
     }
 
-    func testVoiceMemoSchemas() throws {
+    func testVoiceMemoSchemasOnlyOfferMetadataAndExistingTranscripts() throws {
         let list = try XCTUnwrap(VoiceMemoTools.all.first { $0.name == "voicememos_list" })
         let transcript = try XCTUnwrap(VoiceMemoTools.all.first { $0.name == "voicememos_transcript" })
         XCTAssertEqual(Set(list.inputSchema.object("properties")!.keys), ["limit", "since"])
         let export = try XCTUnwrap(VoiceMemoTools.all.first { $0.name == "voicememos_export" })
         XCTAssertEqual(Set(export.inputSchema.object("properties")!.keys), ["id", "destination", "filename", "overwrite"])
         XCTAssertEqual(Set(transcript.inputSchema.object("properties")!.keys), ["id", "segments", "maxWords"])
-        let transcribe = try XCTUnwrap(VoiceMemoTools.all.first { $0.name == "voicememos_transcribe" })
-        XCTAssertEqual(Set(transcribe.inputSchema.object("properties")!.keys), ["id", "maxWords"])
-        XCTAssertEqual(transcribe.inputSchema["required"] as? [String], ["id"])
     }
 
     func testHandshakeOnlyAdvertisesTools() {
