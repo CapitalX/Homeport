@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.1 (2026-11-03)
+
+### Fixes
+
+- Release PRs from Securio's current GitHub app pass the change-note check again, so automatic releases go through.
+
 ## 1.14.0 (2026-11-02)
 
 ### Features
