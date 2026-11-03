@@ -54,7 +54,7 @@ CONFIG = ".change-notes.json"
 LABEL = "no-release-note"
 CONFIG_LABEL = "change-notes-config"   # a PR that changes an existing .change-notes.json says so on purpose
 RELEASE_BRANCH = "securio/release-"   # the release step's own PR (Forge); see README
-RELEASE_APP = "securio-xtech[bot]"     # ...opened by Securio's app or the repo owner's account (Forge opens it as the
+RELEASE_APPS = ("securio-xtech[bot]", "forge-xtech[bot]")  # Securio's app: old name, and current since 2026-11-01
                                        # owner so the app can approve it): a branch name alone is anyone's to pick
 DEFAULT_DOCS = ["*.md", "docs/**", "**/*.md"]
 DEFAULT_CI = [".github/**"]
@@ -340,7 +340,7 @@ def release_pr():
     owner_is_person = bool(owner.get("login")) and owner.get("type") == "User"
     if not head_branch().startswith(RELEASE_BRANCH):
         return ""
-    if who == (RELEASE_APP, "Bot"):
+    if who[1] == "Bot" and who[0] in RELEASE_APPS:
         return "app"
     return "owner" if owner_is_person and who == (owner["login"], "User") else ""
 
