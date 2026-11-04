@@ -264,6 +264,16 @@ the timeout result; running writes may still complete, so check the result and r
 Recurrence object: `{ "frequency": "daily|weekly|monthly|yearly", "interval": 1, "until": "2026-12-31", "daysOfWeek": ["MO","WE"], "daysOfMonth": [1,15], "monthsOfYear": [3], "setPositions": [-1] }` — supply **only one** end specifier (`until` OR `count`, e.g. `"count": 10` in place of `until`); a date-only `until` is inclusive of that whole day. Unknown recurrence fields are rejected with an error rather than silently dropped, and create/update echo back the full stored rule (with `until`/`count`/`daysOfWeek` and an `unbounded` flag). To bound an existing runaway series, `calendar_update_event` with a `recurrence` that has `until`/`count`. To trim/split a series at a date, pass `occurrenceDate` (an actual occurrence's date) with `span:"futureEvents"` to `calendar_update_event`/`calendar_delete_event`. (Legacy `end:{count|date}` is still accepted.)
 Alarm object: `{ "relativeOffset": -900 }` (seconds before due/start; negative = before) or `{ "absoluteDate": "2026-08-06T09:00:00Z" }`
 
+Reminders also take location alarms: `{ "location": "Eiffel Tower, Paris", "proximity": "arrive" }`
+or `{ "location": { "title": "Test Landmark", "latitude": 48.8584, "longitude": 2.2945, "radius": 150 }, "proximity": "leave" }`.
+`proximity` defaults to `arrive`; radius is in metres (default 100). These work in reminder create,
+bulk create, update, and `addAlarms` / `removeAlarms` / `setAlarms`. Events accept time alarms only.
+Place text first checks `~/Library/Application Support/homeport/places.json`, then searches Apple Maps
+on the Maps lane. Saved places look like `{"Test Landmark": {"latitude": 48.8584, "longitude": 2.2945, "radius": 150}}`
+and match ignoring case and punctuation. Keep that personal file out of git. Multiple search results
+are refused with candidates to retry using coordinates. Unknown alarm fields are errors. The host
+needs no Location Services grant: the phone does the geofencing after iCloud sync.
+
 ---
 
 ## 🌐 Remote Access over Tailscale

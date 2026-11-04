@@ -129,6 +129,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 10
+    static let payload = 11
     static var toolCount: Int { MCPServer.registeredToolCount }
 }
