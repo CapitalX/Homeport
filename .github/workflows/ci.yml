@@ -1,18 +1,42 @@
 name: CI
 
+# Every check a pull request needs, in one workflow, so one job can sum them up: the `next` branch's ruleset requires
+# only "CI ok" (the last job), which fails closed: a job that should have run but was skipped, failed, cancelled or
+# never started fails it. Work PRs go into `next`; a hotfix PR goes into main; pushes to either run it all again.
+# Nothing here builds a usable binary or ships anything: Homeport ships when the bridge host is rebuilt from main
+# (README, Quick Start), and GitHub Pages publishes main's docs/.
+
 on:
   push:
-    branches: [main]
+    branches: [main, next]
+    # Securio tags main vX.Y.Z when a release ships: the tag's own metadata gets the privacy sweep (the tests already
+    # ran on the same commit)
+    tags: ['v*']
   pull_request:
+    # labeled/unlabeled too: a no-release-note label lands after the PR opens, and the change-note step reads the
+    # labels from the event, so the run that opened the PR never sees it
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per PR: a new push or label cancels the PR's older run. Pushes to main and next always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every job runs on a self-hosted macOS runner, not a hosted machine: hosted macOS minutes are the expensive ones, and
+# a billing block once left these checks unable to start at all. For a pull request, only the repo's two writers and
+# Securio's app (its release and revert PRs) start them; anyone else's PR fails "CI ok".
 
 jobs:
   test:
-    # Runs on a self-hosted macOS runner, not a hosted macOS machine: hosted macOS minutes are
-    # the expensive ones. Only the repo's two writers start it; it builds through team-lock, the runner host's one-at-a-time
-    # Xcode queue, so the timeout includes the wait.
-    if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX"]'), github.event.pull_request.user.login)
+    if: >-
+      github.ref_type != 'tag' &&
+      (github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX","forge-xtech[bot]"]'), github.event.pull_request.user.login))
     runs-on: [self-hosted, macOS, homeport]
+    # it builds through team-lock, the runner host's one-at-a-time Xcode queue, so the timeout includes the wait
     timeout-minutes: 120
     # The runner persists between jobs: a read-only token, and none left behind in the workspace's .git/config.
     permissions:
@@ -22,9 +46,11 @@ jobs:
       TEAM_AGENT: github-actions
       SCRATCH: ${{ github.workspace }}/../homeport-scratch
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: CI ok gate tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Show toolchain
         run: |
           xcodebuild -version
@@ -36,3 +62,77 @@ jobs:
         run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci build' --max-hold 40m -- swift build --build-tests --scratch-path "$SCRATCH"
       - name: Test
         run: ~/Developer/team-tools/bin/team-lock --label 'homeport ci test' --max-hold 40m -- swift test --skip-build --scratch-path "$SCRATCH"
+
+  sweep:
+    # scripts/privacy-sweep.sh: identifiers, git metadata, and -- when the SWEEP_DENYLIST secret is available -- the
+    # maintainer's private vocabulary list. Secrets are withheld from pull requests opened from forks, so those get
+    # the first two checks and a notice; pushes to this repo get all three. Findings print as file:line only, never
+    # the matched text.
+    name: privacy sweep
+    if: github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX","forge-xtech[bot]"]'), github.event.pull_request.user.login)
+    runs-on: [self-hosted, macOS, homeport]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the git-metadata check reads every commit and tag
+          persist-credentials: false
+      - name: Sweep
+        env:
+          SWEEP_DENYLIST: ${{ secrets.SWEEP_DENYLIST }}
+        run: ./scripts/privacy-sweep.sh
+      - name: Change note
+        # A pull request adds a change note (changes/<topic>.md) instead of editing the version or CHANGELOG.md; the
+        # release step writes those. It diffs against the PR's own base (origin/$GITHUB_BASE_REF: next, or main for
+        # a hotfix), which the full fetch above provides.
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/change-notes check
+
+  shellcheck:
+    # The deploy and pipeline scripts are most of the code CI never executes, and where most of the real bugs have
+    # been. Enforced at every severity; any exception is a documented `# shellcheck disable=` in the script itself.
+    if: >-
+      github.ref_type != 'tag' &&
+      (github.event_name != 'pull_request' || contains(fromJSON('["xtech-agent","CapitalX","forge-xtech[bot]"]'), github.event.pull_request.user.login))
+    runs-on: [self-hosted, macOS, homeport]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -S style build.sh deploy/*.sh pipeline/*.sh scripts/*.sh .github/scripts/*.sh
+
+  ci-ok:
+    name: CI ok
+    # The one check the `next` ruleset requires. It runs whatever happened above (always()) and passes only when every
+    # job succeeded; on a tag push, where only the sweep runs, the others may be skipped. A job GitHub never started
+    # (billing, no runner) has no "success" result, so it fails this one; if this job itself can't start, the
+    # required check is missing and the merge stays blocked. Nothing counts as passed by being skipped. The decision
+    # is .github/scripts/ci-ok.sh, tested by test_ci_ok.py in the test job.
+    needs: [test, sweep, shellcheck]
+    if: always()
+    runs-on: [self-hosted, macOS, homeport]
+    timeout-minutes: 10
+    steps:
+      # Before checkout, so an outsider's PR code never reaches the runner; ci-ok.sh refuses it again (tested).
+      - name: Our own accounts only
+        if: >-
+          github.event_name == 'pull_request' &&
+          !contains(fromJSON('["xtech-agent","CapitalX","forge-xtech[bot]"]'), github.event.pull_request.user.login)
+        run: echo "::error::pull requests from other accounts don't run on the self-hosted runner" && exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Every needed job succeeded
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          TEST: ${{ needs.test.result }}
+          SWEEP: ${{ needs.sweep.result }}
+          SHELLCHECK: ${{ needs.shellcheck.result }}
+        run: bash .github/scripts/ci-ok.sh

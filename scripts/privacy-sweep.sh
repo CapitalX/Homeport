@@ -77,8 +77,10 @@ check "no email addresses beyond example domains and noreply" \
 check "no phone numbers outside the 555 range" \
     '(\+?1[ .-]?)?\(?[2-9][0-9]{2}\)?[ .-][0-9]{3}[ .-][0-9]{4}\b' \
     '555'
+# A workflow action pinned to its commit (`uses: owner/repo@<sha> # vX.Y.Z`) is a public git hash, not a certificate.
 check "no certificate hashes" \
-    '\b[0-9A-Fa-f]{40}\b'
+    '\b[0-9A-Fa-f]{40}\b' \
+    '^\.github/workflows/[^:]+:[0-9]+: *(- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9]+(\.[0-9]+)*$'
 
 echo "== git metadata"
 bad="$( { git log --all --format='%ae%n%ce'
