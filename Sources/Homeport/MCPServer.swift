@@ -39,7 +39,7 @@ final class MCPServer {
         self.dispatcher = dispatcher
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all
-            + MessageTools.all + ShortcutsTools.all + MapsTools.all + FilesTools.all
+            + MessageTools.all + MapsTools.all + FilesTools.all
             + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool and `fields` on
         // every list tool, and derive the MCP annotations from the scope tables.
@@ -82,7 +82,7 @@ final class MCPServer {
     static func annotations(for name: String, schema: JSONObject) -> JSONObject {
         func rank(_ s: Auth.Scope) -> Int {
             switch s {
-            case .read: return 0; case .write: return 1; case .message, .run: return 2; case .destroy: return 3
+            case .read: return 0; case .write: return 1; case .message: return 2; case .destroy: return 3
             case .admin: return 4   // never on a tool; see CoreToolsTests
             }
         }
@@ -95,10 +95,10 @@ final class MCPServer {
         return [
             "title": title,
             "readOnlyHint": worst == .read,
-            "destructiveHint": worst == .destroy || worst == .message || worst == .run || confirms,
+            "destructiveHint": worst == .destroy || worst == .message || confirms,
             "idempotentHint": worst == .read,
             // Maps and sending reach beyond this Mac's own data.
-            "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_") || name == "messages_send"
+            "openWorldHint": name.hasPrefix("maps_") || name == "messages_send"
         ]
     }
 

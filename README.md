@@ -1,6 +1,6 @@
 # 🏠 Homeport - An Apple MCP Server
 
-**Your Mac's Calendar, Reminders, Contacts, Notes, Messages, Voice Memos, Shortcuts, Maps and files — available to your AI from any of your devices, with nothing exposed to the internet.**
+**Your Mac's Calendar, Reminders, Contacts, Notes, Messages, Voice Memos, Maps and files — available to your AI from any of your devices, with nothing exposed to the internet.**
 
 Homeport is a Model Context Protocol server that runs headless on a Mac and answers from anywhere on your private Tailscale network.
 
@@ -92,9 +92,6 @@ Read iMessage and SMS history — decoding tapbacks, group chat names, participa
 
 ### 🎙️ Voice Memos
 Reads the recordings library **read-only**, copying the Core Data store to a temp directory rather than opening it in place. iPhone recordings carry a transcript iOS generated on-device — Homeport parses it out of the QuickTime metadata atom, with word-level timings. Recordings without an embedded transcript return an error; Homeport never generates transcripts. A recording's audio can be exported into one of the configured file roots.
-
-### ⚡ Shortcuts
-Build and sign a shortcut from an action list, fetch a public iCloud share link, list the library, and run owner-allowlisted shortcuts with explicit confirmation. Shortcuts have their own lane and work in batches and background jobs.
 
 ### 🗺️ Maps
 Places, addresses and travel times through MapKit: "coffee near the office", "how long to the dentist from here", geocoding both ways. No permission prompt; needs the Mac to be online.
@@ -211,24 +208,6 @@ In heartbeat mode every row keeps `date`, `direction`, `handle`, `contact` (when
 | `voicememos_transcript` | Read an existing embedded transcript, with word-level timings when available |
 | `voicememos_export` | Copy a recording's audio into a configured file root |
 
-### Shortcuts
-| Tool | Description | Scope |
-|---|---|---|
-| `shortcuts_list` | List the library or folders; `fields` selects row keys | `read` |
-| `shortcuts_fetch` | Read a public iCloud share link: name, signing status, actions | `read` |
-| `shortcuts_build` | Write an action list as a workflow and sign a `.shortcut` file | `write` |
-| `shortcuts_run` | Run an exact allowlisted name or identifier; requires `confirm: true` | `run` |
-
-All four tools return untrusted content. Builds and downloads stay in
-`~/Library/Application Support/homeport/shortcuts/`; callers cannot choose an output path.
-Building signs a file, but cannot create an iCloud share link: use the Shortcuts app's share
-sheet, then `shortcuts_fetch` with `attachTo` to verify and record the link. The signer checks
-workflow structure, so open the shortcut to check that its actions resolve before sharing.
-`shortcuts_fetch` with `includeParameters: true` returns actions that can be passed to
-`shortcuts_build` for remixing. Fetch reads from iCloud; signing needs an iCloud session.
-CLI calls have hard deadlines (sign 90 seconds, list 30, run 60 by default and at most 300).
-For a long build or run, use `bridge_job` to get a background result.
-
 ### Maps
 | Tool | Description |
 |---|---|
@@ -329,7 +308,6 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
   },
   "hiddenNoteFolders": { "folders": ["Journal", "Work/Compensation"], "local": false },
   "allowedRecipients": ["+15555550100"],
-  "allowedShortcuts": [],
   "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"], "local": false },
   "filesRoots": ["~/Documents", "~/Desktop/Shared"]
 }
@@ -360,19 +338,10 @@ Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no 
 | `read` | list and query |
 | `write` | create and update, and delete one item (a reminder, an event) |
 | `message` | send iMessages, only to `allowedRecipients` |
-| `run` | run shortcuts, only exact names or identifiers in `allowedShortcuts` |
 | `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
 | `admin` | open the settings page at `/admin` and change this policy file; your own devices only |
 
 `destroy` is separate from `write`: whole-container deletion and merging need an explicit device scope as well as the tool confirmation flag.
-
-`shortcuts_run` always requires `confirm: true` and an exact, case-sensitive entry in `allowedShortcuts`;
-an absent or empty list runs nothing, including over stdio. Only allow shortcuts safe to run on a
-model's request: a shortcut can send messages or act on the physical world. The `run` scope is
-separate from `write`; after upgrading, grant it only to devices you want to run shortcuts.
-Nothing grants it automatically, and new devices still enroll read-only. Policy changes reload
-within two seconds. Neither the summarizer, watchers, Notes organizer, Circle Back, routing nor
-scheduling is part of these tools.
 
 **Tagged devices carry no login.** `tailscale serve` sends no `Tailscale-User-*` headers for a tagged device, so the login is optional. `X-Forwarded-For` is still required — `serve` sets it on every proxied request, tagged callers included — so a request without it did not come through `serve` and is rejected. A user-owned device must still be in `allowedUsers`; a tagged device has no user, so enrollment by address in `policy.json` is its whole gate, and only a tailnet admin can apply tags.
 
