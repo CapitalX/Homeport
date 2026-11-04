@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.2 (2026-11-04)
+
+### Fixes
+
+- Pull requests now target the next branch and one CI ok check sums up every CI job; the README installs from main, the released code.
+
 ## 1.14.1 (2026-11-03)
 
 ### Fixes
