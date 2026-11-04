@@ -271,7 +271,8 @@ final class HTTPTransport {
         Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
 
         let who = Auth.nodeName(for: caller) ?? caller.address
-        server.dispatch(msg, caller: who) { [self] reply in
+        server.dispatch(msg, caller: who, shortcutContext: ShortcutAccess.Context(
+            node: who, authorization: req.headers["authorization"])) { [self] reply in
             // Notifications produce no reply; 202 is the spec's answer for those.
             respond(conn, status: reply == nil ? 202 : 200, json: reply)
         }

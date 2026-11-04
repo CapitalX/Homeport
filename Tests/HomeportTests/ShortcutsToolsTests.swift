@@ -158,15 +158,14 @@ final class ShortcutsToolsTests: XCTestCase {
     // MARK: - Guards on the run path
 
     func testRunRefusesWithoutConfirmation() throws {
-        let saved = ShortcutsTools.allowedShortcuts
-        ShortcutsTools.allowedShortcuts = { ["Turn off lights"] }
-        defer { ShortcutsTools.allowedShortcuts = saved }
-        let run = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
-        XCTAssertThrowsError(try run.handler(["name": "Turn off lights"])) { error in
-            let message = (error as? ToolError)?.message ?? ""
-            XCTAssertTrue(message.contains("confirm:true"), "unhelpful message: \(message)")
+        try withShortcutTestAccess(node: nil, names: ["Turn off lights"]) {
+            let run = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
+            XCTAssertThrowsError(try run.handler(["name": "Turn off lights"])) { error in
+                let message = (error as? ToolError)?.message ?? ""
+                XCTAssertTrue(message.contains("confirm:true"), "unhelpful message: \(message)")
+            }
+            XCTAssertThrowsError(try run.handler(["name": "Turn off lights", "confirm": false]))
         }
-        XCTAssertThrowsError(try run.handler(["name": "Turn off lights", "confirm": false]))
     }
 
     func testBuildRejectsAnEmptyActionList() throws {
@@ -186,22 +185,19 @@ final class ShortcutsToolsTests: XCTestCase {
         }
     }
     func testRunRefusesNamesNotOnTheAllowlist() throws {
-        let saved = ShortcutsTools.allowedShortcuts
-        ShortcutsTools.allowedShortcuts = { ["Allowed"] }
-        defer { ShortcutsTools.allowedShortcuts = saved }
-        let run = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
-        for name in ["Other", "allowed"] {
-            XCTAssertThrowsError(try run.handler(["name": name, "confirm": true])) { error in
-                XCTAssertTrue((error as? ToolError)?.message.contains("nothing ran") == true)
+        try withShortcutTestAccess(node: nil, names: ["Allowed"]) {
+            let run = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
+            for name in ["Other", "allowed"] {
+                XCTAssertThrowsError(try run.handler(["name": name, "confirm": true])) { error in
+                    XCTAssertTrue((error as? ToolError)?.message.contains("nothing ran") == true)
+                }
             }
         }
-        XCTAssertThrowsError(try ShortcutsTools.checkAllowed("Allowed", against: []))
-        XCTAssertNoThrow(try ShortcutsTools.checkAllowed(" Allowed ", against: ["Allowed"]))
     }
 
-    func testAllowlistPolicyDefaultsClosedAndPreservesCase() {
-        XCTAssertTrue(Auth.parsePolicy([:]).allowedShortcuts.isEmpty)
-        XCTAssertTrue(Auth.parsePolicy(["allowedShortcuts": "Allowed"]).allowedShortcuts.isEmpty)
+    func testLegacyShortcutNamesAreRetainedOnlyForMigration() {
+        XCTAssertNil(Auth.parsePolicy([:]).allowedShortcuts)
+        XCTAssertEqual(Auth.parsePolicy(["allowedShortcuts": "Allowed"]).allowedShortcuts, [])
         XCTAssertEqual(Auth.parsePolicy(["allowedShortcuts": [" Allowed ", "", "allowed"]]).allowedShortcuts,
                        ["Allowed", "allowed"])
     }

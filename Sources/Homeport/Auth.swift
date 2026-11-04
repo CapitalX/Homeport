@@ -148,8 +148,8 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
-        /// Exact names permitted by the handler on every transport. Empty runs nothing.
-        let allowedShortcuts: Set<String>
+        /// Legacy names for migration hints only; never authorizes execution.
+        let allowedShortcuts: Set<String>?
         /// How much of Messages a model may read. Enforced in the tool
         /// handlers (every transport), like the recipient allowlist.
         let messagesRead: MessagesRead
@@ -275,7 +275,7 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], hiddenNotes: .none,
-                          allowedRecipients: [], allowedShortcuts: [], messagesRead: .heartbeat, filesRoots: [], localModel: .none)
+                          allowedRecipients: [], allowedShortcuts: nil, messagesRead: .heartbeat, filesRoots: [], localModel: .none)
         }
         return parsePolicy(root)
     }
@@ -307,7 +307,8 @@ enum Auth {
                                     headerName: local.string("headerName") ?? "",
                                     headerValue: local.string("headerValue") ?? "")
         return Policy(allowedUsers: users, byAddress: byAddress, hiddenNotes: hidden,
-                      allowedRecipients: recipients, allowedShortcuts: shortcuts, messagesRead: messagesRead, filesRoots: roots,
+                      allowedRecipients: recipients, allowedShortcuts: root["allowedShortcuts"] == nil ? nil : shortcuts,
+                      messagesRead: messagesRead, filesRoots: roots,
                       localModel: localModel)
     }
 

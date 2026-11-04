@@ -329,7 +329,6 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
   },
   "hiddenNoteFolders": { "folders": ["Journal", "Work/Compensation"], "local": false },
   "allowedRecipients": ["+15555550100"],
-  "allowedShortcuts": [],
   "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"], "local": false },
   "filesRoots": ["~/Documents", "~/Desktop/Shared"]
 }
@@ -360,19 +359,64 @@ Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no 
 | `read` | list and query |
 | `write` | create and update, and delete one item (a reminder, an event) |
 | `message` | send iMessages, only to `allowedRecipients` |
-| `run` | run shortcuts, only exact names or identifiers in `allowedShortcuts` |
+| `run` | run shortcuts authorized for this caller in `shortcuts.json` |
 | `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
 | `admin` | open the settings page at `/admin` and change this policy file; your own devices only |
 
 `destroy` is separate from `write`: whole-container deletion and merging need an explicit device scope as well as the tool confirmation flag.
 
-`shortcuts_run` always requires `confirm: true` and an exact, case-sensitive entry in `allowedShortcuts`;
-an absent or empty list runs nothing, including over stdio. Only allow shortcuts safe to run on a
-model's request: a shortcut can send messages or act on the physical world. The `run` scope is
-separate from `write`; after upgrading, grant it only to devices you want to run shortcuts.
-Nothing grants it automatically, and new devices still enroll read-only. Policy changes reload
-within two seconds. Neither the summarizer, watchers, Notes organizer, Circle Back, routing nor
-scheduling is part of these tools.
+`shortcuts_run` requires `confirm: true`, an exact, case-sensitive name or identifier, and the
+node's `run` scope. Grant that scope deliberately; new devices still enroll read-only.
+
+Caller access lives in `~/Library/Application Support/homeport/shortcuts.json`, separate from
+`policy.json`, and reloads on each call without a restart. The file binds each caller's token
+hash to an enrolled node name and names the callers allowed to run each shortcut. This keeps
+other accounts on the same node from inheriting access. A missing token, wrong node, missing or
+invalid file, or unlisted name refuses the run for both HTTP and stdio callers. Tokens and hashes
+never appear in discovery or job results.
+`shortcuts_list` adds `runnable` to each shortcut; `bridge_ping.shortcuts` lists only this caller's
+runnable entries. Discovery still needs the node's `read` scope.
+
+Start with [examples/shortcuts.example.json](examples/shortcuts.example.json):
+
+<!-- The example's 64 zeros are a placeholder, not a real token hash. Replace them before use.
+     Caller ids, node names and shortcut names are placeholders too. -->
+
+- The example hash is **64 zeros**, a placeholder; replace it with a generated token's SHA-256.
+- `callers.<id>.node` is the exact enrolled name in `policy.json`; each shortcut's `callers` names those ids.
+- Keep the live file owner-only (`chmod 600`); never put a raw token in it or in this repo.
+
+On the bridge host, run `./pipeline/shortcuts-caller.sh example-controller example-node`.
+It adds or rotates that caller's hash at mode 600 and prints the raw token **once**, to stdout,
+for you to paste into that caller's MCP config. On rotation you may omit the node to retain it.
+Then edit the live file's `shortcuts` entries to grant exact names. The helper preserves existing
+entries and refuses invalid files. `HOMEPORT_SHORTCUTS_FILE=/path/to/shortcuts.json` overrides
+the path for both the server and helper.
+
+For manual setup, `openssl rand -hex 32` generates a token. Store its SHA-256 in `tokenSha256`
+(hash the token text **without a trailing newline**, for example with `printf '%s' "$token" |
+openssl dgst -sha256`). Keep the raw token only in the caller's private MCP config. The HTTP
+client sends **Authorization: Bearer** on every request, including job polling:
+
+```bash
+claude mcp add --transport http homeport <url> --header "Authorization: Bearer <token>"
+```
+
+Local stdio still bypasses node scopes, but shortcut execution now requires a token too:
+configure `HOMEPORT_CALLER_TOKEN` in that caller's private MCP environment and use `node: "stdio"`
+for its entry in `shortcuts.json`. The token is removed from the Shortcuts child process's
+environment. It is never a tool argument. Batches and jobs inherit the caller; caches and job
+ownership also distinguish credentials on the same node. Rotating a token leaves its old jobs
+unavailable to the new credential until they expire.
+
+**Migration:** `policy.json`'s `allowedShortcuts` no longer authorizes any run. A missing,
+unreadable or invalid `shortcuts.json` refuses execution for every caller and tells the owner to
+create `~/Library/Application Support/homeport/shortcuts.json` from
+`examples/shortcuts.example.json` and `pipeline/shortcuts-caller.sh`. If `allowedShortcuts` is
+present, the refusal includes a one-line migration hint containing only those shortcut names,
+never tokens. Move the names into caller grants in `shortcuts.json` and remove the legacy key.
+Only allow shortcuts safe to run on a model's request: they can send messages or act on the
+physical world. Policy changes reload within two seconds.
 
 **Tagged devices carry no login.** `tailscale serve` sends no `Tailscale-User-*` headers for a tagged device, so the login is optional. `X-Forwarded-For` is still required — `serve` sets it on every proxied request, tagged callers included — so a request without it did not come through `serve` and is rejected. A user-owned device must still be in `allowedUsers`; a tagged device has no user, so enrollment by address in `policy.json` is its whole gate, and only a tailnet admin can apply tags.
 

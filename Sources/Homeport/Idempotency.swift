@@ -52,7 +52,7 @@ enum Idempotency {
     /// One cache slot per caller. `caller` is the enrolled node name over HTTP
     /// and nil over stdio; the prefixes keep a node named "stdio" apart from it.
     private static func slot(_ key: String, caller: String?) -> String {
-        (caller.map { "http:\($0)" } ?? "stdio") + "\u{0}" + key
+        (caller.map { "http:\($0)" } ?? "stdio") + (ShortcutAccess.current?.partition ?? "") + "\u{0}" + key
     }
 
     /// SHA-256 of the arguments as canonical JSON (sorted keys), so two calls
