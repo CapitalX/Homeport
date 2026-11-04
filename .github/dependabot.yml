@@ -1,10 +1,38 @@
-# The package has no Swift dependencies, so the workflows' own actions are the
-# only thing to keep current.
+# Weekly grouped updates; 7-day cooldown; minor/patch grouped, majors one PR each.
+# Security updates are separate (repo setting) and skip the cooldown.
 version: 2
 updates:
+  - package-ecosystem: swift
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Chicago
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels: [dependencies, no-release-note]
+    commit-message:
+      prefix: deps
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Chicago
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels: [dependencies, no-release-note]
     commit-message:
-      prefix: ci
+      prefix: deps
+    groups:
+      minor-and-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
