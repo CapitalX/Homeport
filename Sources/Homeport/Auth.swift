@@ -21,6 +21,7 @@ enum Auth {
         case read     // list/query only
         case write    // create/update, and deleting one item
         case message  // send an iMessage (outward-facing, so it stands alone)
+        case run      // execute an allowlisted shortcut; never implied by write
         case destroy  // delete or merge a whole calendar, list or contact; bulk deletes
         case admin    // the /admin settings page: edit policy.json itself. Never granted by a tool.
     }
@@ -71,6 +72,10 @@ enum Auth {
 
         "messages_query": .read,       "messages_chats": .read,
         "messages_send": .message,
+
+        // Running arbitrary code has its own scope and a handler allowlist.
+        "shortcuts_list": .read,        "shortcuts_fetch": .read,
+        "shortcuts_build": .write,      "shortcuts_run": .run,
 
         // Apple's servers, not this Mac's data; nothing is written anywhere.
         "maps_search": .read,          "maps_geocode": .read,
@@ -143,6 +148,8 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
+        /// Exact names permitted by the handler on every transport. Empty runs nothing.
+        let allowedShortcuts: Set<String>
         /// How much of Messages a model may read. Enforced in the tool
         /// handlers (every transport), like the recipient allowlist.
         let messagesRead: MessagesRead
@@ -213,6 +220,11 @@ enum Auth {
         }
     }
 
+    /// Case-sensitive: Shortcuts can contain names differing only in case.
+    static func normalizeShortcut(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Canonical form for comparing message handles.
     ///
     /// Phone numbers arrive punctuated in a dozen ways and email addresses are
@@ -263,7 +275,7 @@ enum Auth {
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
             Log.warn("auth: no readable policy; rejecting all HTTP requests")
             return Policy(allowedUsers: [], byAddress: [:], hiddenNotes: .none,
-                          allowedRecipients: [], messagesRead: .heartbeat, filesRoots: [], localModel: .none)
+                          allowedRecipients: [], allowedShortcuts: [], messagesRead: .heartbeat, filesRoots: [], localModel: .none)
         }
         return parsePolicy(root)
     }
@@ -279,6 +291,8 @@ enum Auth {
         }
         let hidden = parseHiddenNotes(root)
         let recipients = Set((root["allowedRecipients"] as? [String] ?? []).map(normalizeHandle))
+        let shortcuts = Set((root["allowedShortcuts"] as? [String] ?? [])
+            .map(normalizeShortcut).filter { !$0.isEmpty })
         let messagesRead = parseMessagesRead(root.object("messagesRead"))
         // Roots are kept as written (a leading ~ allowed); FilesPolicy
         // resolves them against the real filesystem at call time.
@@ -293,7 +307,7 @@ enum Auth {
                                     headerName: local.string("headerName") ?? "",
                                     headerValue: local.string("headerValue") ?? "")
         return Policy(allowedUsers: users, byAddress: byAddress, hiddenNotes: hidden,
-                      allowedRecipients: recipients, messagesRead: messagesRead, filesRoots: roots,
+                      allowedRecipients: recipients, allowedShortcuts: shortcuts, messagesRead: messagesRead, filesRoots: roots,
                       localModel: localModel)
     }
 

@@ -42,7 +42,7 @@ enum Projection {
     static let tools: Set<String> = [
         "calendar_query", "calendar_freebusy", "reminders_query", "contacts_query",
         "contacts_duplicates", "notes_query", "notes_folders", "messages_query", "messages_chats",
-        "voicememos_list", "files_search", "files_list", "files_recent", "maps_search"
+        "voicememos_list", "files_search", "files_list", "files_recent", "maps_search", "shortcuts_list"
     ]
 
     static let schema: JSONObject = Schema.array(

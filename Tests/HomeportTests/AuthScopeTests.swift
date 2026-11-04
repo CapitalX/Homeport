@@ -28,6 +28,18 @@ final class AuthScopeTests: XCTestCase {
         XCTAssertEqual(Auth.defaultScopes, [.read])
     }
 
+    func testShortcutsRunNeedsItsOwnScopeDirectlyAndWhenNested() {
+        let run: JSONObject = ["name": "Allowed", "confirm": true]
+        XCTAssertFalse(allowed(call("shortcuts_run", run), ["read", "write", "message", "destroy"]))
+        XCTAssertTrue(allowed(call("shortcuts_run", run), ["run"]))
+        let batch: JSONObject = ["calls": [["tool": "shortcuts_run", "arguments": run]]]
+        let job: JSONObject = ["action": "start", "tool": "bridge_batch", "arguments": batch]
+        XCTAssertFalse(allowed(call("bridge_batch", batch), ["read", "write"]))
+        XCTAssertFalse(allowed(call("bridge_job", job), ["read", "write"]))
+        XCTAssertTrue(allowed(call("bridge_batch", batch), ["read", "run"]))
+        XCTAssertTrue(allowed(call("bridge_job", job), ["read", "run"]))
+    }
+
     // MARK: - destroy
 
     func testContactDeleteAndMergeNeedDestroy() {

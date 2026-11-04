@@ -31,8 +31,8 @@ final class AlarmTests: XCTestCase {
         place.proximity = .enter
         reminder.addAlarm(place)
         reminder.addAlarm(EKAlarm(relativeOffset: 0))
-        XCTAssertNil(AlarmEdits.signature(place))
-        XCTAssertEqual(Alarms.json(reminder.alarms ?? []).count, 1)
+        XCTAssertTrue(AlarmEdits.signature(place).hasPrefix("loc:"))
+        XCTAssertEqual(Alarms.json(reminder.alarms ?? []).count, 2)
         try AlarmEdits.apply(to: reminder, ["removeAlarms": [["relativeOffset": 0]],
                                           "addAlarms": [["relativeOffset": -60]]])
         XCTAssertEqual(reminder.alarms?.count, 2)
