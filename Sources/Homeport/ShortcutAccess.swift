@@ -1,6 +1,5 @@
 import CoreFoundation
 import CryptoKit
-import Darwin
 import Foundation
 
 /// Caller credentials stay outside tool arguments, audit records and job results.
@@ -62,16 +61,10 @@ enum ShortcutAccess {
     }
 
     private static var invalid: ToolError {
-        ToolError("Shortcut access refused: shortcuts.json is unreadable or invalid; nothing ran. Ask the owner to repair it.")
+        ToolError("Shortcut access refused: shortcuts.json is missing, unreadable or invalid; nothing ran. Ask the owner to create ~/Library/Application Support/homeport/shortcuts.json from examples/shortcuts.example.json and pipeline/shortcuts-caller.sh.")
     }
 
-    /// Only ENOENT enables migration fallback. Unreadable files and broken symlinks fail closed.
-    static func load(_ url: URL) throws -> Config? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return nil }
-            throw invalid
-        }
+    static func load(_ url: URL) throws -> Config {
         guard let data = try? Data(contentsOf: url),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else { throw invalid }
         return try parse(root)
@@ -117,18 +110,20 @@ enum ShortcutAccess {
 
     // Injectable snapshots keep security tests away from the live owner configuration.
     static var policy: () -> Auth.Policy = { Auth.policy() }
-    static var config: () throws -> Config? = { try load(fileURL) }
+    static var config: () throws -> Config = { try load(fileURL) }
 
     static func runnableNames() throws -> Set<String> {
         let context = current ?? .localOrNode(nil)
         guard context.node == nil || policy().byAddress.values.contains(where: {
             $0.node == context.node && $0.scopes.contains(.run)
         }) else { throw ToolError("Shortcut access refused: this node needs the run scope; nothing ran.") }
-        guard let config = try config() else {
-            guard context.node != nil else {
-                throw ToolError("Shortcut access refused: stdio needs shortcuts.json and a caller token; nothing ran.")
-            }
-            return ShortcutsTools.allowedShortcuts()
+        let config: Config
+        do { config = try self.config() }
+        catch {
+            let migration = policy().allowedShortcuts.map {
+                "\nMigration: policy.json allowedShortcuts no longer authorizes runs; move these names to shortcuts.json: \(String(decoding: JSON.line($0.sorted()), as: UTF8.self))"
+            } ?? ""
+            throw ToolError(invalid.message + migration)
         }
         guard let digest = context.digest else {
             throw ToolError("Shortcut access refused: supply Authorization: Bearer <token>; nothing ran.")

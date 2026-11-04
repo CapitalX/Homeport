@@ -195,9 +195,9 @@ final class ShortcutsToolsTests: XCTestCase {
         }
     }
 
-    func testAllowlistPolicyDefaultsClosedAndPreservesCase() {
-        XCTAssertTrue(Auth.parsePolicy([:]).allowedShortcuts.isEmpty)
-        XCTAssertTrue(Auth.parsePolicy(["allowedShortcuts": "Allowed"]).allowedShortcuts.isEmpty)
+    func testLegacyShortcutNamesAreRetainedOnlyForMigration() {
+        XCTAssertNil(Auth.parsePolicy([:]).allowedShortcuts)
+        XCTAssertEqual(Auth.parsePolicy(["allowedShortcuts": "Allowed"]).allowedShortcuts, [])
         XCTAssertEqual(Auth.parsePolicy(["allowedShortcuts": [" Allowed ", "", "allowed"]]).allowedShortcuts,
                        ["Allowed", "allowed"])
     }

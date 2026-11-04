@@ -329,7 +329,6 @@ Authorization lives in `policy.json`, which is **policy, not credentials** — r
   },
   "hiddenNoteFolders": { "folders": ["Journal", "Work/Compensation"], "local": false },
   "allowedRecipients": ["+15555550100"],
-  "allowedShortcuts": [],
   "messagesRead": { "mode": "heartbeat", "fullReadHandles": ["+15555550100"], "local": false },
   "filesRoots": ["~/Documents", "~/Desktop/Shared"]
 }
@@ -372,8 +371,9 @@ node's `run` scope. Grant that scope deliberately; new devices still enroll read
 Caller access lives in `~/Library/Application Support/homeport/shortcuts.json`, separate from
 `policy.json`, and reloads on each call without a restart. The file binds each caller's token
 hash to an enrolled node name and names the callers allowed to run each shortcut. This keeps
-other accounts on the same node from inheriting access. A missing token, wrong node, malformed
-file or unlisted name refuses the run. Tokens and hashes never appear in discovery or job results.
+other accounts on the same node from inheriting access. A missing token, wrong node, missing or
+invalid file, or unlisted name refuses the run for both HTTP and stdio callers. Tokens and hashes
+never appear in discovery or job results.
 `shortcuts_list` adds `runnable` to each shortcut; `bridge_ping.shortcuts` lists only this caller's
 runnable entries. Discovery still needs the node's `read` scope.
 
@@ -409,10 +409,12 @@ environment. It is never a tool argument. Batches and jobs inherit the caller; c
 ownership also distinguish credentials on the same node. Rotating a token leaves its old jobs
 unavailable to the new credential until they expire.
 
-**Deprecated migration fallback:** only when `shortcuts.json` is absent, HTTP nodes with `run`
-may still use `policy.json`'s `allowedShortcuts` without a token. This legacy path cannot separate
-accounts on one node: create `shortcuts.json` before granting that node `run`. An existing empty,
-unreadable or invalid file disables the fallback. Stdio requires the new file and token.
+**Migration:** `policy.json`'s `allowedShortcuts` no longer authorizes any run. A missing,
+unreadable or invalid `shortcuts.json` refuses execution for every caller and tells the owner to
+create `~/Library/Application Support/homeport/shortcuts.json` from
+`examples/shortcuts.example.json` and `pipeline/shortcuts-caller.sh`. If `allowedShortcuts` is
+present, the refusal includes a one-line migration hint containing only those shortcut names,
+never tokens. Move the names into caller grants in `shortcuts.json` and remove the legacy key.
 Only allow shortcuts safe to run on a model's request: they can send messages or act on the
 physical world. Policy changes reload within two seconds.
 

@@ -28,7 +28,7 @@ final class ShortcutAccessTests: XCTestCase {
         let done = expectation(description: "reply")
         var reply: JSONObject?
         server.dispatch(["id": 1, "method": "tools/call", "params": ["name": name, "arguments": args]],
-                        caller: "example-node", shortcutContext: context) { out in
+                        caller: (context ?? ShortcutAccess.current)?.node, shortcutContext: context) { out in
             reply = out?.object("result"); done.fulfill()
         }
         wait(for: [done], timeout: 5)
@@ -85,7 +85,7 @@ final class ShortcutAccessTests: XCTestCase {
             }
             ShortcutAccess.policy = { policy }
             XCTAssertNoThrow(try ShortcutAccess.authorize(" Allowed "))
-            let config = try XCTUnwrap(try ShortcutAccess.config())
+            let config = try ShortcutAccess.config()
             ShortcutAccess.config = { .init(callers: config.callers, shortcuts: ["Allowed": ["someone-else"]]) }
             XCTAssertThrowsError(try ShortcutAccess.authorize("Allowed"))
         }
@@ -121,29 +121,88 @@ final class ShortcutAccessTests: XCTestCase {
         }
     }
 
-    func testFileReloadInvalidFileAndLegacyFallbackOnlyForAbsence() throws {
+    func testMissingAndInvalidFileRefuseHTTPAndStdioWithSetupGuidance() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("shortcuts.json")
         try withShortcutTestAccess(node: "example-node", names: ["Allowed"]) {
-            let legacy = ShortcutsTools.allowedShortcuts
-            defer { ShortcutsTools.allowedShortcuts = legacy }
-            ShortcutsTools.allowedShortcuts = { ["Legacy"] }
             ShortcutAccess.config = { try ShortcutAccess.load(file) }
-            XCTAssertNil(try ShortcutAccess.load(file))
-            XCTAssertNoThrow(try ShortcutAccess.authorize("Legacy"))
+            let real = try XCTUnwrap(ShortcutsTools.all.first { $0.name == "shortcuts_run" })
+            var executions = 0
+            let server = MCPServer(tools: [Tool(name: real.name, description: real.description,
+                inputSchema: real.inputSchema, handler: { _ in executions += 1; return ["ok": true] })])
+            for contents: String? in [nil, "invalid", "{}", ""] {
+                if let contents { try Data(contents.utf8).write(to: file) }
+                XCTAssertThrowsError(try ShortcutAccess.load(file))
+                for node: String? in ["example-node", nil] {
+                    let response = try call(server, "shortcuts_run", ["name": "Allowed", "confirm": true],
+                                            context: .init(node: node, authorization: "Bearer \(fixtureToken)"))
+                    XCTAssertEqual(response.bool("isError"), true)
+                    let text = JSON.text(response)
+                    for guidance in ["nothing ran", "~/Library/Application Support/homeport/shortcuts.json",
+                                     "examples/shortcuts.example.json", "pipeline/shortcuts-caller.sh"] {
+                        XCTAssertTrue(text.contains(guidance), text)
+                    }
+                    XCTAssertFalse(text.contains(fixtureToken))
+                }
+            }
             try Data("{\"version\":1,\"callers\":{},\"shortcuts\":[]}".utf8).write(to: file)
+            XCTAssertThrowsError(try ShortcutAccess.authorize("Allowed"))
+            try FileManager.default.removeItem(at: file)
+            try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: dir.appendingPathComponent("missing").path)
+            XCTAssertThrowsError(try ShortcutAccess.authorize("Allowed"))
+            XCTAssertEqual(executions, 0)
+        }
+    }
+
+    func testLegacyPolicyWithoutFileRefusesHTTPAndStdioWithNamesOnlyMigrationHint() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try withShortcutTestAccess(node: "example-node", names: ["Allowed"]) {
+            ShortcutAccess.config = { try ShortcutAccess.load(file) }
+            for names: [String] in [["Legacy", "Other\nShortcut"], []] {
+                ShortcutAccess.policy = {
+                    Auth.parsePolicy(["allowedShortcuts": names,
+                        "localModel": ["headerValue": "synthetic-private-policy-token"],
+                        "nodes": ["example-node": ["address": "100.100.100.100", "scopes": ["run"]]]])
+                }
+                for node: String? in ["example-node", nil] {
+                    try ShortcutAccess.with(.init(node: node, authorization: "Bearer \(fixtureToken)")) {
+                        XCTAssertThrowsError(try ShortcutAccess.authorize("Legacy")) { error in
+                            let message = (error as? ToolError)?.message ?? ""
+                            let lines = message.components(separatedBy: "\n")
+                            XCTAssertEqual(lines.count, 2, "migration hint must stay on one line")
+                            XCTAssertEqual(lines.last, "Migration: policy.json allowedShortcuts no longer authorizes runs; move these names to shortcuts.json: \(String(decoding: JSON.line(names.sorted()), as: UTF8.self))")
+                            XCTAssertFalse(message.contains(fixtureToken))
+                            XCTAssertFalse(message.contains("synthetic-private-policy-token"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testFileReloadUsesCallerGrantsDespiteLegacyPolicy() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try withShortcutTestAccess(node: "example-node", names: ["Allowed"]) {
+            let caller = try XCTUnwrap(ShortcutAccess.config().callers["controller"])
+            ShortcutAccess.policy = {
+                Auth.parsePolicy(["allowedShortcuts": ["Legacy"],
+                    "nodes": ["example-node": ["address": "100.100.100.100", "scopes": ["run"]]]])
+            }
+            let root: JSONObject = ["version": 1,
+                "callers": ["controller": ["node": caller.node,
+                    "tokenSha256": caller.digest.map { String(format: "%02x", $0) }.joined()]],
+                "shortcuts": [["name": "Allowed", "callers": ["controller"]]]]
+            try Data(JSON.text(root).utf8).write(to: file)
+            ShortcutAccess.config = { try ShortcutAccess.load(file) }
+            XCTAssertNoThrow(try ShortcutAccess.authorize("Allowed"))
             XCTAssertThrowsError(try ShortcutAccess.authorize("Legacy"))
             try Data("invalid".utf8).write(to: file)
-            XCTAssertThrowsError(try ShortcutAccess.authorize("Legacy"))
+            XCTAssertThrowsError(try ShortcutAccess.authorize("Allowed"))
             try FileManager.default.removeItem(at: file)
-            XCTAssertNoThrow(try ShortcutAccess.authorize("Legacy"))
-            try ShortcutAccess.with(.init(node: nil, authorization: "Bearer \(fixtureToken)")) {
-                XCTAssertThrowsError(try ShortcutAccess.authorize("Legacy"), "stdio cannot use the legacy bypass")
-            }
-            try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: dir.appendingPathComponent("missing").path)
-            XCTAssertThrowsError(try ShortcutAccess.load(file))
+            XCTAssertThrowsError(try ShortcutAccess.authorize("Allowed"))
         }
     }
 

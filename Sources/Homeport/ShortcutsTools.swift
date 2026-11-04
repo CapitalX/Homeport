@@ -516,9 +516,6 @@ enum ShortcutsTools {
 
     // MARK: - Helpers
 
-    /// Deprecated policy fallback, only for scoped HTTP nodes without shortcuts.json.
-    static var allowedShortcuts: () -> Set<String> = { Auth.policy().allowedShortcuts }
-
     private struct CLIResult {
         let status: Int32
         let stdout: String
