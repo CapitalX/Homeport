@@ -111,6 +111,12 @@ enum Untrusted {
         // Conversation names and last messages are other people's text.
         "messages_chats": .untrusted,
 
+        // Imported names, fetched workflows, signer errors and execution output.
+        "shortcuts_list": .untrusted,
+        "shortcuts_fetch": .untrusted,
+        "shortcuts_build": .untrusted,
+        "shortcuts_run": .untrusted,
+
         // Place names, addresses and route instructions come from Apple's
         // servers, which is outside this Mac; and a business can name itself.
         "maps_search": .untrusted,

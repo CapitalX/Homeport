@@ -55,6 +55,8 @@ enum DiagnosticTools {
                 + (policy.hiddenNotes.local ? "; local: true (reserved, no effect yet)" : "")
             let roots = FilesPolicy.roots(from: policy.filesRoots)
             capabilities["files"] = roots.isEmpty ? "off (no filesRoots in policy.json)" : "ok (\(roots.count) root(s))"
+            capabilities["shortcuts"] = FileManager.default.isExecutableFile(atPath: "/usr/bin/shortcuts")
+                ? "ok (shortcuts CLI available)" : "unavailable (shortcuts CLI missing)"
             capabilities["maps"] = "ok (no grant needed; requires network)"
             capabilities["localModel"] = (policy.localModel.isConfigured ? "configured (not wired yet)" : "not configured")
                 + (Keychain.hasToken() ? "; token in keychain" : "")
@@ -129,6 +131,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 10
+    static let payload = 11
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

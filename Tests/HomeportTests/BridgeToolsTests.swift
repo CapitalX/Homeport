@@ -78,6 +78,34 @@ final class BridgeToolsTests: XCTestCase {
         XCTAssertTrue(try complaint(Array(repeating: ping, count: BridgeTools.maxBatchCalls + 1)).contains("at most"))
     }
 
+    func testRestoredShortcutsUseTheNestedChokepoint() throws {
+        let saved = ShortcutsTools.allowedShortcuts
+        ShortcutsTools.allowedShortcuts = { ["Allowed"] }
+        defer { ShortcutsTools.allowedShortcuts = saved }
+        let server = MCPServer()
+        let requests: [JSONObject] = [
+            ["tool": "shortcuts_run", "arguments": ["name": "Allowed"]],
+            ["tool": "shortcuts_run", "arguments": ["name": "Denied", "confirm": true]],
+            ["tool": "shortcuts_build", "arguments": ["name": "Empty", "actions": []]],
+            ["tool": "shortcuts_fetch", "arguments": ["link": "bad"]],
+            ["tool": "shortcuts_list", "arguments": ["bogus": true]]
+        ]
+        let batch = try payload(try call(server, caller: "laptop", "bridge_batch", ["calls": requests]))
+        XCTAssertEqual(batch.int("failed"), requests.count)
+        let results = try XCTUnwrap(batch["results"] as? [JSONObject])
+        XCTAssertTrue(results[0].string("result")?.contains("confirm:true") == true)
+        XCTAssertTrue(results[1].string("result")?.contains("nothing ran") == true)
+        XCTAssertTrue(results[4].string("result")?.contains("Unknown argument") == true)
+
+        let started = try payload(try call(server, caller: "laptop", "bridge_job",
+            ["action": "start", "tool": "shortcuts_run", "arguments": ["name": "Allowed"]]))
+        let id = try XCTUnwrap(started.string("jobId"))
+        try waitForJob(id)
+        let completed = try payload(try call(server, caller: "laptop", "bridge_job", ["action": "result", "jobId": id]))
+        XCTAssertEqual(completed.bool("isError"), true)
+        XCTAssertTrue(completed.string("result")?.contains("confirm:true") == true)
+    }
+
     // MARK: - bridge_job
 
     func testJobWaitWakesEveryWaiterPromptlyForEveryTerminalState() throws {
