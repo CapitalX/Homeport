@@ -46,9 +46,11 @@ jobs:
       TEAM_AGENT: github-actions
       SCRATCH: ${{ github.workspace }}/../homeport-scratch
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: CI ok gate tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Show toolchain
         run: |
           xcodebuild -version
@@ -71,7 +73,7 @@ jobs:
     runs-on: [self-hosted, macOS, homeport]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # the git-metadata check reads every commit and tag
           persist-credentials: false
@@ -95,44 +97,42 @@ jobs:
     runs-on: [self-hosted, macOS, homeport]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -S style build.sh deploy/*.sh pipeline/*.sh scripts/*.sh
+          shellcheck -S style build.sh deploy/*.sh pipeline/*.sh scripts/*.sh .github/scripts/*.sh
 
   ci-ok:
     name: CI ok
     # The one check the `next` ruleset requires. It runs whatever happened above (always()) and passes only when every
     # job succeeded; on a tag push, where only the sweep runs, the others may be skipped. A job GitHub never started
     # (billing, no runner) has no "success" result, so it fails this one; if this job itself can't start, the
-    # required check is missing and the merge stays blocked. Nothing counts as passed by being skipped. It checks out
-    # nothing and runs no PR code, only reads the other jobs' results.
+    # required check is missing and the merge stays blocked. Nothing counts as passed by being skipped. The decision
+    # is .github/scripts/ci-ok.sh, tested by test_ci_ok.py in the test job.
     needs: [test, sweep, shellcheck]
     if: always()
     runs-on: [self-hosted, macOS, homeport]
     timeout-minutes: 10
     steps:
+      # Before checkout, so an outsider's PR code never reaches the runner; ci-ok.sh refuses it again (tested).
       - name: Our own accounts only
         if: >-
           github.event_name == 'pull_request' &&
           !contains(fromJSON('["xtech-agent","CapitalX","forge-xtech[bot]"]'), github.event.pull_request.user.login)
         run: echo "::error::pull requests from other accounts don't run on the self-hosted runner" && exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Every needed job succeeded
         env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
           TEST: ${{ needs.test.result }}
           SWEEP: ${{ needs.sweep.result }}
           SHELLCHECK: ${{ needs.shellcheck.result }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: |
-          echo "test=$TEST sweep=$SWEEP shellcheck=$SHELLCHECK ref_type=$REF_TYPE"
-          fail=0
-          [ "$SWEEP" = success ] || { echo "::error::privacy sweep: $SWEEP"; fail=1; }
-          for job in "test=$TEST" "shellcheck=$SHELLCHECK"; do
-            result=${job#*=}
-            if [ "$REF_TYPE" = tag ] && [ "$result" = skipped ]; then continue; fi
-            [ "$result" = success ] || { echo "::error::${job%%=*}: $result"; fail=1; }
-          done
-          exit $fail
+        run: bash .github/scripts/ci-ok.sh
