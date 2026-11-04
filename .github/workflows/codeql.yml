@@ -9,7 +9,7 @@ on:
   # extractor), so it only runs when something it analyses can have changed.
   # The weekly schedule still re-scans unchanged code with newly added queries.
   push:
-    branches: [main]
+    branches: [main, next]
     paths:
       - 'Sources/**'
       - 'Package.swift'

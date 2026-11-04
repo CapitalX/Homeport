@@ -39,7 +39,7 @@ Homeport is for people who keep their lives in Apple's apps, use an AI assistant
 **Requirements:** macOS 14+, the Swift toolchain from Xcode or its command line tools, and an admin account for initial host setup.
 
 ```bash
-git clone https://github.com/CapitalX/homeport.git
+git clone --branch main https://github.com/CapitalX/homeport.git   # main is the released code
 cd homeport
 
 sudo ./deploy/install-signing-identity.sh   # one-time: creates the Homeport signing identity
