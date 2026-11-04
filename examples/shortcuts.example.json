@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "callers": {
+    "example-controller": {
+      "node": "example-node",
+      "tokenSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "shortcuts": [
+    { "name": "Example shortcut", "callers": ["example-controller"] }
+  ]
+}

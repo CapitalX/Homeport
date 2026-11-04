@@ -194,6 +194,7 @@ subset of that schema), so reading and acting share one mental model.
 | Path | What |
 |---|---|
 | `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `hiddenNoteFolders` (a list, or `{folders, local}`; `readBlockedNoteFolders` is read as an alias), `allowedRecipients`, `messagesRead` (`mode` heartbeat/full/off + `fullReadHandles` + `local`), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; no `messagesRead` ⇒ heartbeat; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. The `local` flags are parsed and reported, never acted on: reserved for a future local model. Re-read within two seconds of a change (`Auth.policyRecheck`). |
+| `~/Library/Application Support/homeport/shortcuts.json` | versioned caller hashes bound to node names and exact shortcut grants; re-read at call time, invalid files fail closed. `HOMEPORT_SHORTCUTS_FILE` overrides the path. HTTP uses Authorization: Bearer; stdio uses HOMEPORT_CALLER_TOKEN with node `stdio`. |
 | `~/Library/Application Support/homeport/jobs/` | finished `bridge_job` results, one JSON file each, kept an hour (HTTP service only) |
 | login keychain, service `dev.homeport.bridge.local-model` | the local model's bearer token (`Keychain`). The only secret Homeport stores; never in policy.json, and nothing reads it yet |
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |

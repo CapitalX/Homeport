@@ -65,7 +65,7 @@ enum BridgeTools {
     /// Who owns a job. The enrolled node name over HTTP, nil over stdio; the
     /// prefixes keep a node named "stdio" apart from it (as `Idempotency` does).
     static func owner(_ caller: String?) -> String {
-        caller.map { "http:\($0)" } ?? "stdio"
+        (caller.map { "http:\($0)" } ?? "stdio") + (ShortcutAccess.current?.partition ?? "")
     }
 
     // MARK: bridge_batch

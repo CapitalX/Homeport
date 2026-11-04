@@ -148,7 +148,7 @@ enum Auth {
         /// `contacts_update` can rewrite a stored phone number with no
         /// confirmation, so a name-keyed list would be trivially bypassable.
         let allowedRecipients: Set<String>
-        /// Exact names permitted by the handler on every transport. Empty runs nothing.
+        /// Deprecated fallback for scoped HTTP nodes when shortcuts.json is absent.
         let allowedShortcuts: Set<String>
         /// How much of Messages a model may read. Enforced in the tool
         /// handlers (every transport), like the recipient allowlist.

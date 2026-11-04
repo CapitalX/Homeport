@@ -136,57 +136,67 @@ final class MCPServer {
 
     /// `notify` is where server-initiated messages (progress) go; only stdio
     /// has one. `job` marks a background job's own call.
-    func dispatch(_ msg: JSONObject, caller: String? = nil,
+    func dispatch(_ msg: JSONObject, caller: String? = nil, shortcutContext: ShortcutAccess.Context? = nil,
                   dispatcher: CallDispatcher? = nil, job: String? = nil,
                   notify: Responder? = nil,
                   beforeStart: @escaping () -> Bool = { true },
                   completion: @escaping (JSONObject?) -> Void) {
+        let context = shortcutContext ?? ShortcutAccess.current ?? .localOrNode(caller)
         let started = Date()
         // A call made from inside a batch or job must not be promoted on its
         // own; its parent owns the outcome.
         let nested = CallDeadline.current != nil
         (dispatcher ?? self.dispatcher).submit(msg, caller: caller, work: {
             var reply: JSONObject?
-            self.handle(msg, caller: caller, job: job, notify: notify) { reply = $0 }
+            self.handle(msg, caller: caller, shortcutContext: context, job: job, notify: notify) { reply = $0 }
             return reply
         }, backgroundJob: job != nil,
            cancelled: { job.map { JobStore.shared.isCancelRequested($0) } ?? false },
            beforeStart: beforeStart,
            unavailable: { notesMessage, didStart, call in
-            let params = msg.object("params") ?? [:]
-            let name = params.string("name") ?? ""
-            let args = Self.arguments(in: params)
-            let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
-            var message = notesMessage ?? "TIMEOUT: Call exceeded its deadline. Try again in a moment."
-            if didStart && mutating {
-                message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
-            } else if didStart && job == nil && !nested,
-                      let adopted = try? JobStore.shared.adopt(tool: name, owner: BridgeTools.owner(caller)),
-                      call.adoptLate({ late in
-                          let (text, isError) = Self.toolResult(late)
-                          JobStore.shared.finish(adopted.id, text: text, isError: isError)
-                      }) {
-                // A started read is not thrown away: it keeps running as a
-                // job, and the reply says where its result will be.
-                message = (notesMessage != nil ? "BUSY: Notes is slow." : "TIMEOUT: This read is slow.")
-                    + " It is still running as background job \(adopted.id). Poll bridge_job "
-                    + "{action: status, jobId: \"\(adopted.id)\", waitSeconds: \(JobStore.maxWaitSeconds)} "
-                    + "and read it with action: result."
-            } else if !didStart {
-                message += " This call did not start."
+            ShortcutAccess.with(context) {
+                let params = msg.object("params") ?? [:]
+                let name = params.string("name") ?? ""
+                let args = Self.arguments(in: params)
+                let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
+                var message = notesMessage ?? "TIMEOUT: Call exceeded its deadline. Try again in a moment."
+                if didStart && mutating {
+                    message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
+                } else if didStart && job == nil && !nested,
+                          let adopted = try? JobStore.shared.adopt(tool: name, owner: BridgeTools.owner(caller)),
+                          call.adoptLate({ late in
+                              let (text, isError) = Self.toolResult(late)
+                              JobStore.shared.finish(adopted.id, text: text, isError: isError)
+                          }) {
+                    // A started read is not thrown away: it keeps running as a
+                    // job, and the reply says where its result will be.
+                    message = (notesMessage != nil ? "BUSY: Notes is slow." : "TIMEOUT: This read is slow.")
+                        + " It is still running as background job \(adopted.id). Poll bridge_job "
+                        + "{action: status, jobId: \"\(adopted.id)\", waitSeconds: \(JobStore.maxWaitSeconds)} "
+                        + "and read it with action: result."
+                } else if !didStart {
+                    message += " This call did not start."
+                }
+                var reply: JSONObject = [:]
+                self.respondTool(msg["id"], tool: name, args: args,
+                                 caller: caller, started: started, outcome: .unavailable(message)) { reply = $0 }
+                return reply
             }
-            var reply: JSONObject = [:]
-            self.respondTool(msg["id"], tool: name, args: args,
-                             caller: caller, started: started, outcome: .unavailable(message)) { reply = $0 }
-            return reply
         }, completion: completion)
     }
 
     /// `caller` is the enrolled node name when the request arrived over HTTP.
     /// stdio leaves it nil and audits as "local", which is accurate: reaching
     /// stdio already means being able to run this binary as the user.
-    func handle(_ msg: JSONObject, caller: String? = nil, job: String? = nil,
-                notify: Responder? = nil, respondWith send: Responder) {
+    func handle(_ msg: JSONObject, caller: String? = nil, shortcutContext: ShortcutAccess.Context? = nil,
+                job: String? = nil, notify: Responder? = nil, respondWith send: Responder) {
+        ShortcutAccess.with(shortcutContext ?? ShortcutAccess.current ?? .localOrNode(caller)) {
+            handleMessage(msg, caller: caller, job: job, notify: notify, respondWith: send)
+        }
+    }
+
+    private func handleMessage(_ msg: JSONObject, caller: String?, job: String?,
+                               notify: Responder?, respondWith send: Responder) {
         let method = msg.string("method") ?? ""
         let id = msg["id"]                       // nil for notifications
         let hasId = id != nil && !(id is NSNull)
@@ -287,6 +297,20 @@ final class MCPServer {
             args.removeValue(forKey: "fields")
         }
         let mutating = Auth.requiredScope(forTool: name, arguments: args) != .read
+
+        // Recheck before replay as well as execution: revoked callers cannot read cached output.
+        if name == "shortcuts_run" {
+            do { try ShortcutAccess.authorize(args.string("name") ?? "") }
+            catch let error as ToolError {
+                respondTool(id, tool: name, args: args, caller: caller, started: started,
+                            outcome: .failure(error.message, nil), send)
+                return
+            } catch {
+                respondTool(id, tool: name, args: args, caller: caller, started: started,
+                            outcome: .failure("Shortcut access refused; nothing ran.", nil), send)
+                return
+            }
+        }
 
         if let idempotencyKey, mutating,
            !Idempotency.begin(key: idempotencyKey, caller: caller) {
@@ -456,9 +480,10 @@ final class MCPServer {
             let arguments = args.object("arguments") ?? [:]
             let (job, queuedAhead) = try store.create(tool: tool, owner: owner)
             // The job has its own budget, independent of the short start request.
+            let context = ShortcutAccess.current
             BridgeQueue.background.async {
                 self.dispatch(["method": "tools/call", "params": ["name": tool, "arguments": arguments]],
-                              caller: caller, job: job.id, beforeStart: { store.markRunning(job.id) }) { reply in
+                              caller: caller, shortcutContext: context, job: job.id, beforeStart: { store.markRunning(job.id) }) { reply in
                     guard let reply else { return } // cancelled before admission
                     let (text, isError) = Self.toolResult(reply)
                     store.finish(job.id, text: text, isError: isError)
