@@ -1,4 +1,4 @@
-# Weekly grouped updates; 7-day cooldown; minor/patch grouped, majors one PR each.
+# Weekly grouped updates (schedule times are UTC); 7-day cooldown; minor/patch grouped, majors one PR each.
 # Security updates are separate (repo setting) and skip the cooldown.
 version: 2
 updates:
@@ -7,8 +7,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-      time: "06:00"
-      timezone: America/Chicago
+      time: "12:00"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
@@ -24,8 +23,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-      time: "06:00"
-      timezone: America/Chicago
+      time: "12:00"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
