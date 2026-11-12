@@ -12,10 +12,15 @@ let package = Package(
         .target(
             name: "CDisclaim"
         ),
+        // Reminders structure EventKit cannot reach (groups, sections, tags,
+        // subtasks), through the private ReminderKit framework loaded at runtime.
+        .target(
+            name: "CReminderKit"
+        ),
         // The single self-contained binary: MCP stdio server + EventKit/Contacts engine.
         .executableTarget(
             name: "Homeport",
-            dependencies: ["CDisclaim"],
+            dependencies: ["CDisclaim", "CReminderKit"],
             exclude: ["Resources/Info.plist", "Resources/Homeport.entitlements"],
             linkerSettings: [
                 .linkedFramework("EventKit"),

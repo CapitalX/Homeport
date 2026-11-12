@@ -1,4 +1,5 @@
 import Contacts
+import CReminderKit
 import EventKit
 import Foundation
 
@@ -58,6 +59,11 @@ enum DiagnosticTools {
             capabilities["shortcuts"] = FileManager.default.isExecutableFile(atPath: "/usr/bin/shortcuts")
                 ? "ok (shortcuts CLI available)" : "unavailable (shortcuts CLI missing)"
             capabilities["maps"] = "ok (no grant needed; requires network)"
+            // Groups/sections/tags/subtasks: ReminderKit for writes (a class check, no store opened),
+            // the Reminders database (Full Disk Access) for reads.
+            let structureDB = (try? FileManager.default.contentsOfDirectory(atPath: RemindersDatabase.storesDirectory.path)) != nil
+            capabilities["remindersStructure"] = HPRKProbe().map { "unavailable: ReminderKit \($0)" }
+                ?? (structureDB ? "ok" : "writes only: Full Disk Access not granted")
             capabilities["localModel"] = (policy.localModel.isConfigured ? "configured (not wired yet)" : "not configured")
                 + (Keychain.hasToken() ? "; token in keychain" : "")
 
@@ -132,6 +138,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 12
+    static let payload = 13
     static var toolCount: Int { MCPServer.registeredToolCount }
 }

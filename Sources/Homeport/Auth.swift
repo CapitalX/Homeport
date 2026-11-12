@@ -100,7 +100,11 @@ enum Auth {
     static let actionScopes: [String: [String: Scope]] = [
         "calendar_calendars": ["list": .read, "create": .write, "delete": .destroy],
         "reminders_lists": ["list": .read, "create": .write, "rename": .write,
-                            "merge": .destroy, "delete": .destroy],
+                            "merge": .destroy, "delete": .destroy,
+                            "create_group": .write, "rename_group": .write, "move_to_group": .write,
+                            "create_section": .write, "rename_section": .write,
+                            // Only an empty group can be deleted; a section's reminders stay. Still whole containers.
+                            "delete_group": .destroy, "delete_section": .destroy],
         "notes_folders": ["list": .read, "create": .write, "rename": .write],
         // Deleting a group keeps its contacts, but it is still a whole container.
         "contacts_groups": ["list": .read, "create": .write, "rename": .write,

@@ -32,12 +32,23 @@ enum ReminderTools {
         `confirmMerge: true` and previews what would move otherwise. The source list is deleted ONLY \
         if every reminder moved successfully; a partial move leaves it in place, because deleting a \
         list that still holds reminders would destroy them.
+
+        Groups and sections (Reminders' own folders and in-list headings): action=list also returns \
+        `groups` and, per list, `group`, `sections` and `incomplete`. create_group needs `name`; \
+        rename_group needs `group` + `name`; move_to_group needs `list`/`listId` and `group` (omit \
+        `group` to take the list out of its group); delete_group needs `group` and `confirmDelete`, \
+        and only deletes an empty group. create_section needs `list`/`listId` + `name`; \
+        rename_section needs `list`/`listId`, `section` + `name`; delete_section needs \
+        `list`/`listId`, `section` and `confirmDelete` (its reminders stay in the list).
         """,
         inputSchema: Schema.object([
-            "action": Schema.string("list | create | rename | merge | delete",
-                                    enumValues: ["list", "create", "rename", "merge", "delete"]),
+            "action": Schema.string("list | create | rename | merge | delete | create_group | rename_group | move_to_group | delete_group | create_section | rename_section | delete_section",
+                                    enumValues: ["list", "create", "rename", "merge", "delete"]
+                                        + ReminderStructure.listActions),
+            "group": Schema.string("Group name or id (for the *_group actions)"),
+            "section": Schema.string("Section name or id (for rename_section/delete_section)"),
             "name": Schema.string("List name (for create, or the NEW name for rename)"),
-            "list": Schema.string("Existing list name (for rename/delete)"),
+            "list": Schema.string("Existing list name (for rename/delete/move_to_group and the section actions)"),
             "listId": Schema.string("Existing list id (for rename/delete)"),
             "from": Schema.string("Source list name or id (for merge) — emptied, then deleted"),
             "into": Schema.string("Destination list name or id (for merge)"),
@@ -49,7 +60,33 @@ enum ReminderTools {
             try ek.ensureAccess(.reminder)
             switch args.string("action") ?? "list" {
             case "list":
-                return ["lists": ek.reminderCalendars().map { EKMapper.calendar($0) }]
+                let snap = ReminderStructure.snapshot()
+                let open = try ek.fetchReminders(ek.reminderPredicate(in: nil, status: "incomplete",
+                                                                      dueAfter: nil, dueBefore: nil))
+                let counts = Dictionary(grouping: open.filter { !$0.isCompleted },
+                                        by: { $0.calendar?.calendarIdentifier ?? "" }).mapValues(\.count)
+                let calendars = ek.reminderCalendars()
+                var out: JSONObject = ["lists": calendars.map { cal -> JSONObject in
+                    var row = EKMapper.calendar(cal)
+                    row["incomplete"] = counts[cal.calendarIdentifier] ?? 0
+                    if let group = snap?.group(forList: cal.calendarIdentifier) {
+                        row["group"] = group.name
+                        row["groupId"] = group.id
+                    }
+                    if let sections = snap?.sections(inList: cal.calendarIdentifier), !sections.isEmpty {
+                        row["sections"] = sections.map { ["id": $0.id, "name": $0.name] }
+                    }
+                    return row
+                }]
+                if let snap {
+                    out["groups"] = snap.groups.map { group -> JSONObject in
+                        ["id": group.id, "name": group.name,
+                         "lists": calendars.filter { snap.group(forList: $0.calendarIdentifier)?.id == group.id }.map(\.title)]
+                    }
+                } else {
+                    out["structureUnavailable"] = "Groups and sections need Full Disk Access for Homeport.app."
+                }
+                return out
             case "create":
                 guard let name = args.string("name"), !name.isEmpty else {
                     throw ToolError("create requires `name`")
@@ -162,8 +199,11 @@ enum ReminderTools {
                 }
                 try ek.store.removeCalendar(cal, commit: true)
                 return ["deleted": title]
+            case let action where ReminderStructure.listActions.contains(action):
+                return try ReminderStructure.listAction(action, args)
             default:
-                throw ToolError("Unknown action. Use list | create | rename | merge | delete.")
+                throw ToolError("Unknown action. Use list | create | rename | merge | delete | "
+                    + ReminderStructure.listActions.joined(separator: " | ") + ".")
             }
         }
     )
@@ -172,7 +212,7 @@ enum ReminderTools {
 
     private static let queryTool = Tool(
         name: "reminders_query",
-        description: "Search reminders. Optional filters: `list`/`listId` to scope to one list; `status` (incomplete|completed|all, default incomplete); `dueBefore`/`dueAfter` (ISO date or yyyy-MM-dd); `search` (case-insensitive title/notes substring); `limit`.",
+        description: "Search reminders. Optional filters: `list`/`listId` to scope to one list; `status` (incomplete|completed|all, default incomplete); `dueBefore`/`dueAfter` (ISO date or yyyy-MM-dd); `search` (case-insensitive title/notes substring); `tag`; `section` (name or id); `modifiedBefore` (finds stale items); `limit`. Rows carry `created`/`modified` and, where set, `tags`, `section`/`sectionId`, `parentId` (a subtask) and `subtaskCount`.",
         inputSchema: Schema.object([
             "list": Schema.string("Restrict to this list name"),
             "listId": Schema.string("Restrict to this list id"),
@@ -180,6 +220,9 @@ enum ReminderTools {
             "dueBefore": Schema.date("Only reminders due on/before this date"),
             "dueAfter": Schema.date("Only reminders due on/after this date"),
             "search": Schema.string("Case-insensitive substring match on title/notes"),
+            "tag": Schema.string("Only reminders carrying this tag (case-insensitive, `#` optional)"),
+            "section": Schema.string("Only reminders in this section (name or id)"),
+            "modifiedBefore": Schema.date("Only reminders last changed on/before this date"),
             "limit": Schema.integer("Max results (default 100)"),
             "excludeNotes": Schema.boolean("Omit note bodies, returning only notesLength. Use when listing many reminders."),
             "maxNotesLength": Schema.integer("Truncate note bodies to this many characters (sets notesTruncated)"),
@@ -226,6 +269,31 @@ enum ReminderTools {
                 }
             }
 
+            if let raw = args.string("modifiedBefore") {
+                guard let cutoff = DateParse.date(raw) else { throw ToolError("Could not parse `modifiedBefore`: \(raw)") }
+                reminders = reminders.filter { ($0.lastModifiedDate ?? $0.creationDate ?? .distantPast) <= cutoff }
+            }
+            let snap = ReminderStructure.snapshot()
+            let tagFilter = args.string("tag").map { $0.replacingOccurrences(of: "^#+", with: "", options: .regularExpression) }
+            let sectionFilter = args.string("section")
+            if tagFilter != nil || sectionFilter != nil {
+                guard let snap else {
+                    throw ToolError("`tag` and `section` need the Reminders database: grant Full Disk Access to Homeport.app.")
+                }
+                reminders = reminders.filter { r in
+                    let info = snap.info(r.calendarItemIdentifier)
+                    if let tag = tagFilter, !(info?.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame } ?? false) {
+                        return false
+                    }
+                    if let wanted = sectionFilter {
+                        guard let id = info?.sectionId, let section = snap.sections.first(where: { $0.id == id }),
+                              section.id.caseInsensitiveCompare(wanted) == .orderedSame
+                                || section.name.caseInsensitiveCompare(wanted) == .orderedSame else { return false }
+                    }
+                    return true
+                }
+            }
+
             reminders.sort { (dueDate($0) ?? .distantFuture) < (dueDate($1) ?? .distantFuture) }
             let limit = args.int("limit") ?? 100
             let limited = Array(reminders.prefix(max(0, limit)))
@@ -243,7 +311,7 @@ enum ReminderTools {
                 "count": limited.count,
                 "total": reminders.count,
                 "totalMatched": reminders.count,
-                "reminders": limited.map { EKMapper.reminder($0, notes: notesMode) }
+                "reminders": limited.map { ReminderStructure.decorate(EKMapper.reminder($0, notes: notesMode), snap) }
             ]
             // Silent truncation is how a caller concludes "that is all of
             // them" from a capped page. messages_query and contacts_query
@@ -286,7 +354,7 @@ enum ReminderTools {
 
     private static let createTool = Tool(
         name: "reminders_create",
-        description: "Create a reminder. `title` required. Optional: `list`/`listId` (defaults to the default list), `notes`, `due` (ISO or yyyy-MM-dd; add a time for a timed reminder), `priority` (none|high|medium|low), `url`, `recurrence` object, `alarms` array. Recurrence: {frequency:daily|weekly|monthly|yearly, interval, until:\"ISO/yyyy-MM-dd\" (end date) OR count:N (occurrences) — not both, daysOfWeek:[MO,TU...], daysOfMonth:[..]}. Unknown recurrence fields error out rather than being dropped. Alarms: [{relativeOffset seconds, negative = before due}] or [{absoluteDate ISO}] or [{location: \"place name or address\" | {title, latitude, longitude, radius? metres}, proximity: arrive (default) | leave}]. Place text resolves through places.json, then Apple Maps; ambiguous matches return candidates without setting an alarm.",
+        description: "Create a reminder. `title` required. Optional: `list`/`listId` (defaults to the default list), `tags` (array of tag names), `section` (name or id of a section in the target list), `parentId` (make it a subtask of that reminder, same list), `notes`, `due` (ISO or yyyy-MM-dd; add a time for a timed reminder), `priority` (none|high|medium|low), `url`, `recurrence` object, `alarms` array. Recurrence: {frequency:daily|weekly|monthly|yearly, interval, until:\"ISO/yyyy-MM-dd\" (end date) OR count:N (occurrences) — not both, daysOfWeek:[MO,TU...], daysOfMonth:[..]}. Unknown recurrence fields error out rather than being dropped. Alarms: [{relativeOffset seconds, negative = before due}] or [{absoluteDate ISO}] or [{location: \"place name or address\" | {title, latitude, longitude, radius? metres}, proximity: arrive (default) | leave}]. Place text resolves through places.json, then Apple Maps; ambiguous matches return candidates without setting an alarm.",
         inputSchema: Schema.object([
             "title": Schema.string("Reminder title"),
             "list": Schema.string("Target list name"),
@@ -296,7 +364,10 @@ enum ReminderTools {
             "priority": Schema.string("none | high | medium | low"),
             "url": Schema.string("Associated URL"),
             "recurrence": Schema.freeObject("Recurrence rule object"),
-            "alarms": Schema.array("Alarms", items: Schema.freeObject("Alarm"))
+            "alarms": Schema.array("Alarms", items: Schema.freeObject("Alarm")),
+            "tags": Schema.array("Tag names, e.g. [\"errands\"]", items: Schema.string("Tag")),
+            "section": Schema.string("Section (name or id) in the target list"),
+            "parentId": Schema.string("Make it a subtask of this reminder id (same list)")
         ], required: ["title"]),
         handler: { args in
             try ek.ensureAccess(.reminder)
@@ -309,8 +380,10 @@ enum ReminderTools {
                 throw ToolError("No target list available (and no default Reminders list is set).")
             }
             try applyReminderFields(reminder, args)
+            try ReminderStructure.validate(args)
             try ek.store.save(reminder, commit: true)
-            return ["created": EKMapper.reminder(reminder)]
+            try structure(args, reminder, saved: "Created")
+            return ["created": mapped(reminder)]
         }
     )
 
@@ -325,7 +398,8 @@ enum ReminderTools {
     /// title -- the exact failure the top-level check exists to prevent.
     /// Internal rather than private so tests can exercise it with no TCC grant.
     static let bulkItemFields: Set<String> = [
-        "title", "notes", "due", "priority", "url", "recurrence", "alarms", "list", "listId"
+        "title", "notes", "due", "priority", "url", "recurrence", "alarms", "list", "listId",
+        "tags", "section", "parentId"
     ]
 
     /// Refuse an item carrying a field the tool does not accept, naming both the
@@ -370,7 +444,7 @@ enum ReminderTools {
             "items": Schema.array(
                 "Reminders to create; each takes the reminders_create fields. `title` is required.",
                 items: Schema.freeObject(
-                    "{title, notes?, due?, priority?, url?, recurrence?, alarms?, list?, listId?}")),
+                    "{title, notes?, due?, priority?, url?, recurrence?, alarms?, list?, listId?, tags?, section?, parentId?}")),
             "list": Schema.string("Default target list name for items that do not name one"),
             "listId": Schema.string("Default target list id for items that do not name one"),
             "stopOnError": Schema.boolean("Halt at the first failure rather than continuing (default false)")
@@ -459,7 +533,9 @@ enum ReminderTools {
                     // `recurrence` and `alarms` parse identically here -- and a
                     // fix to either path lands on both.
                     try applyReminderFields(reminder, item)
+                    try ReminderStructure.validate(item)
                     try ek.store.save(reminder, commit: true)
+                    try structure(item, reminder, saved: "Created")
                     created += 1
                     results.append(["index": index, "ok": true,
                                     "id": reminder.calendarItemIdentifier,
@@ -504,7 +580,7 @@ enum ReminderTools {
 
     private static let updateTool = Tool(
         name: "reminders_update",
-        description: "Update a reminder by `id`. Provide any of: `title`, `notes`, `due` (or set `clearDue`:true), `priority`, `url`, `list`/`listId` (move it), `recurrence` (or `clearRecurrence`:true), `alarms` (replaces all; or `clearAlarms`:true), `completed`. Alarm shapes are the same as reminders_create, including {location, proximity: arrive|leave}; use `addAlarms` to add a place trigger without touching the others.",
+        description: "Update a reminder by `id`. Provide any of: `title`, `notes`, `due` (or set `clearDue`:true), `priority`, `url`, `list`/`listId` (move it), `recurrence` (or `clearRecurrence`:true), `alarms` (replaces all; or `clearAlarms`:true), `completed`, `tags` (replaces all; `[]` clears), `addTags`, `section` (name or id; \"\" removes it from its section), `parentId` (make it a subtask; \"\" makes it top-level). Alarm shapes are the same as reminders_create, including {location, proximity: arrive|leave}; use `addAlarms` to add a place trigger without touching the others.",
         inputSchema: Schema.object([
             "id": Schema.string("Reminder id (calendarItemIdentifier)"),
             "title": Schema.string("New title"),
@@ -523,7 +599,11 @@ enum ReminderTools {
             "setAlarms": Schema.array("Replace ALL alarms (needs confirmReplace)", items: Schema.freeObject("{relativeOffset}|{absoluteDate}|{location, proximity}")),
             "confirmReplace": Schema.boolean("Required to be true when using setAlarms"),
             "clearAlarms": Schema.boolean("Remove all alarms"),
-            "completed": Schema.boolean("Mark completed/incomplete")
+            "completed": Schema.boolean("Mark completed/incomplete"),
+            "tags": Schema.array("Replace every tag with these (empty array clears)", items: Schema.string("Tag")),
+            "addTags": Schema.array("Tags to add, keeping the others", items: Schema.string("Tag")),
+            "section": Schema.string("Move into this section (name or id); empty string removes it from its section"),
+            "parentId": Schema.string("Make it a subtask of this reminder id; empty string makes it top-level")
         ], required: ["id"]),
         handler: { args in
             try ek.ensureAccess(.reminder)
@@ -544,8 +624,10 @@ enum ReminderTools {
                 reminder.isCompleted = completed
             }
 
+            try ReminderStructure.validate(args)
             try ek.store.save(reminder, commit: true)
-            return ["updated": EKMapper.reminder(reminder)]
+            try structure(args, reminder, saved: "Updated")
+            return ["updated": mapped(reminder)]
         }
     )
 
@@ -843,6 +925,21 @@ enum ReminderTools {
     )
 
     // MARK: - Shared field application
+
+    /// Tags, section and parent go through ReminderKit after the EventKit save.
+    /// A failure there names what did land, so the caller retries only the rest.
+    private static func structure(_ args: JSONObject, _ reminder: EKReminder, saved: String) throws {
+        do {
+            try ReminderStructure.apply(args, to: reminder)
+        } catch let error as ToolError {
+            throw ToolError("\(saved) the reminder (id \(reminder.calendarItemIdentifier)), but its tags/section/"
+                + "subtask change failed: \(error.message)")
+        }
+    }
+
+    private static func mapped(_ reminder: EKReminder) -> JSONObject {
+        ReminderStructure.decorate(EKMapper.reminder(reminder), ReminderStructure.snapshot())
+    }
 
     private static func applyReminderFields(_ reminder: EKReminder, _ args: JSONObject) throws {
         if let notes = args.string("notes") { reminder.notes = notes }
