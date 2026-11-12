@@ -207,7 +207,7 @@ final class ListOpsTests: XCTestCase {
         let properties = try XCTUnwrap(lists.inputSchema.object("properties"))
         let action = try XCTUnwrap(properties["action"] as? JSONObject)
         let actions = Set(action["enum"] as? [String] ?? [])
-        XCTAssertEqual(actions, ["list", "create", "rename", "merge", "delete"])
+        XCTAssertEqual(actions, Set(["list", "create", "rename", "merge", "delete"] + ReminderStructure.listActions))
         for key in ["from", "into", "confirmMerge"] {
             XCTAssertNotNil(properties[key], "merge argument `\(key)` is not in the schema")
         }

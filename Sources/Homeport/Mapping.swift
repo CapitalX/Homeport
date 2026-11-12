@@ -414,6 +414,8 @@ enum EKMapper {
             o["due"] = DateParse.isoString(date)
         }
         if let done = r.completionDate { o["completionDate"] = DateParse.isoString(done) }
+        if let created = r.creationDate { o["created"] = DateParse.isoString(created) }
+        if let modified = r.lastModifiedDate { o["modified"] = DateParse.isoString(modified) }
         if let rules = r.recurrenceRules, let first = rules.first { o["recurrence"] = Recurrence.json(first) }
         if let alarms = r.alarms, !alarms.isEmpty { o["alarms"] = Alarms.json(alarms) }
         return o
