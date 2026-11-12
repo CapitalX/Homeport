@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.15.0 (2026-11-12)
+
+### Features
+
+- Reminders: read and change list groups, sections, tags and subtasks, see when each reminder was created and last changed, and filter by tag, section or last change.
+- Bring back arrival and departure alarms on reminders, with saved-place lookup and explicit handling of ambiguous places.
+- Bring back Shortcuts tools with allowlisted execution and a separate device permission to run shortcuts.
+- Authorize shortcut runs per caller with node-bound tokens and a separate shortcuts.json allowlist; show runnable shortcuts and provide a caller setup helper. Missing, unreadable or invalid allowlists refuse every HTTP and stdio run with setup guidance. Legacy policy.json allowedShortcuts never authorizes execution and produces a names-only migration hint when the new file is unavailable.
+
+### Fixes
+
+- Dependabot's weekly schedule is set in UTC, so the repo no longer names a home time zone.
+- Pull requests now target the next branch and one CI ok check sums up every CI job; the README installs from main, the released code.
+
 ## 1.14.1 (2026-11-03)
 
 ### Fixes
