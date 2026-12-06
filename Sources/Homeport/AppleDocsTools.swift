@@ -2,44 +2,53 @@ import CryptoKit
 import Foundation
 
 enum AppleDocsTools {
-    static let all: [Tool] = [
-        Tool(name: "appledocs_search",
-             description: "Search cached Apple Developer documentation. Exact symbols rank first, followed by relevant sections.",
-             inputSchema: Schema.object([
-                "query": Schema.string("Symbol such as Array or natural-language keywords"),
-                "framework": Schema.string("Optional framework ID, such as swift or foundation"),
-                "kind": Schema.string("Optional symbol kind or role, such as struct, property or article"),
-                "limit": Schema.integer("Maximum results, default 8 and capped at 25")
-             ], required: ["query"]),
-             handler: { try search($0, store: AppleDocsStore()) }),
-        Tool(name: "appledocs_get",
-             description: "Read an Apple Developer documentation page as Markdown and cache it for search.",
-             inputSchema: Schema.object([
-                "ref": Schema.string("Apple or Sosumi URL, doc:// identifier, documentation path, or an indexed symbol"),
-                "live": Schema.boolean("Fetch a fresh copy from Apple even if already cached")
-             ], required: ["ref"]),
-             handler: { try get($0, store: AppleDocsStore()) }),
-        Tool(name: "appledocs_frameworks",
-             description: "List indexed frameworks or index and refresh one Apple framework. A large crawl can run as a bridge_job.",
-             inputSchema: Schema.object([
-                "action": Schema.string("List cached frameworks (default) or index one framework", enumValues: ["list", "index"]),
-                "framework": Schema.string("Apple framework ID for index, such as foundation")
-             ]),
-             handler: { args in
-                let store = try AppleDocsStore()
-                switch args.string("action") ?? "list" {
-                case "list": return try store.frameworkList()
-                case "index":
-                    let raw = args.string("framework") ?? ""
-                    guard let framework = AppleDocC.frameworkID(raw) else {
-                        throw ToolError("Provide a valid Apple framework ID to index.",
-                                        hint: "Use a framework ID such as foundation (2–64 letters, digits, dots, underscores or hyphens).")
+    private struct IndexInProgress: Error { let framework: String }
+    private static let crawlLock = NSLock()
+    private static var activeFramework: String?
+
+    static let all = tools()
+
+    static func tools(cache: URL = AppleDocsStore.path,
+                      navigator: @escaping (String) throws -> Data? = AppleDocsNetwork.navigator,
+                      page: @escaping (String) throws -> Data? = AppleDocsNetwork.crawlPage) -> [Tool] {
+        [
+            Tool(name: "appledocs_search",
+                 description: "Search cached Apple Developer documentation. Exact symbols rank first, followed by relevant sections.",
+                 inputSchema: Schema.object([
+                    "query": Schema.string("Symbol such as Array or natural-language keywords"),
+                    "framework": Schema.string("Optional framework ID, such as swift or foundation"),
+                    "kind": Schema.string("Optional symbol kind or role, such as struct, property or article"),
+                    "limit": Schema.integer("Maximum results, default 8 and capped at 25")
+                 ], required: ["query"]),
+                 handler: { try search($0, store: AppleDocsStore(path: cache)) }),
+            Tool(name: "appledocs_get",
+                 description: "Read an Apple Developer documentation page as Markdown and cache it for search.",
+                 inputSchema: Schema.object([
+                    "ref": Schema.string("Apple or Sosumi URL, doc:// identifier, documentation path, or an indexed symbol"),
+                    "live": Schema.boolean("Fetch a fresh copy from Apple even if already cached")
+                 ], required: ["ref"]),
+                 handler: { try get($0, store: AppleDocsStore(path: cache)) }),
+            Tool(name: "appledocs_frameworks",
+                 description: "List indexed frameworks or index and refresh one Apple framework. A large crawl can run as a bridge_job.",
+                 inputSchema: Schema.object([
+                    "action": Schema.string("List cached frameworks (default) or index one framework", enumValues: ["list", "index"]),
+                    "framework": Schema.string("Apple framework ID for index, such as foundation")
+                 ]),
+                 handler: { args in
+                    switch args.string("action") ?? "list" {
+                    case "list": return try AppleDocsStore(path: cache).frameworkList()
+                    case "index":
+                        do {
+                            return try index(args.string("framework") ?? "", store: AppleDocsStore(path: cache),
+                                             navigator: navigator, page: page)
+                        } catch let active as IndexInProgress {
+                            throw ToolError("Already indexing \(active.framework).")
+                        }
+                    default: throw ToolError("Action must be list or index.")
                     }
-                    return try index(framework, store: store)
-                default: throw ToolError("Action must be list or index.")
-                }
-             })
-    ]
+                 })
+        ]
+    }
 
     static func search(_ args: JSONObject, store: AppleDocsStore) throws -> JSONObject {
         let query = try requireString(args, "query", "a symbol or keywords").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,10 +76,22 @@ enum AppleDocsTools {
         return doc.result(cached: false)
     }
 
-    static func index(_ name: String, store: AppleDocsStore,
+    static func index(_ name: String, store: @autoclosure () throws -> AppleDocsStore,
                       navigator: (String) throws -> Data? = AppleDocsNetwork.navigator,
                       page: (String) throws -> Data? = AppleDocsNetwork.crawlPage) throws -> JSONObject {
-        guard let framework = AppleDocC.frameworkID(name) else { throw ToolError("Invalid Apple framework ID.") }
+        guard let framework = AppleDocC.frameworkID(name) else {
+            throw ToolError("Provide a valid Apple framework ID to index.",
+                            hint: "Use a framework ID such as foundation (2–64 letters, digits, dots, underscores or hyphens).")
+        }
+        let active = crawlLock.withLock {
+            let active = activeFramework
+            if active == nil { activeFramework = framework }
+            return active
+        }
+        if let active { throw IndexInProgress(framework: active) }
+        defer { crawlLock.withLock { activeFramework = nil } }
+
+        let store = try store()
         let stopAt = DispatchTime.now() + (Watchdog.ceiling - AppleDocsNetwork.crawlPageBudget - 15)
         let call = CallDeadline.current
         func check() throws {
@@ -93,7 +114,7 @@ enum AppleDocsTools {
         let existing = try store.hashes(framework: framework)
         var stale = existing
         var updated = 0, missing = 0, failed = 0
-        // Fetch in groups of four; all rendering and SQLite work stay on the caller's lane.
+        // Fetch in groups of four while the crawl worker owns the database connection.
         for offset in stride(from: 0, to: paths.count, by: 4) {
             try check()
             let batch = Array(paths.dropFirst(offset).prefix(4))
@@ -140,9 +161,13 @@ enum AppleDocsTools {
             let token = BridgeLoad.begin(tool: "keepwarm_appledocs", caller: nil)
             var failed = true
             defer { BridgeLoad.end(token, isError: failed) }
-            let outcome = try index(framework, store: store)
-            failed = (outcome.int("failed") ?? 0) > 0
-            if failed { Log.warn("Apple documentation refresh kept cached copies after fetch failures") }
+            do {
+                let outcome = try index(framework, store: store)
+                failed = (outcome.int("failed") ?? 0) > 0
+                if failed { Log.warn("Apple documentation refresh kept cached copies after fetch failures") }
+            } catch is IndexInProgress {
+                failed = false
+            }
         } catch {
             Log.warn("Apple documentation refresh failed")
         }

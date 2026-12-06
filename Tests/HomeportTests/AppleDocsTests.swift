@@ -249,10 +249,72 @@ final class AppleDocsTests: XCTestCase {
         XCTAssertNil(try store.staleFramework(before: Date().addingTimeInterval(-60)))
     }
 
-    private func makeStore() throws -> AppleDocsStore {
+    func testCacheCallsRespondWhileAnotherCallIsIndexing() throws {
+        let cache = makeCachePath()
+        let store = try AppleDocsStore(path: cache)
+        try store.save(makeDoc("URLSession", at: sessionPath, text: "Network requests."), sha: "session", source: "live")
+
+        let root = "/documentation/swift"
+        let navigator = JSON.line(["interfaceLanguages": ["swift": [["path": root]]]])
+        let doc = JSON.line(page("Swift", text: "Standard library."))
+        let active = expectation(description: "crawl reached the page fetch")
+        let finished = expectation(description: "crawl completed after release")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let tools = AppleDocsTools.tools(cache: cache, navigator: { _ in navigator }, page: { path in
+            XCTAssertEqual(path, root)
+            active.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 8), .success)
+            return doc
+        })
+        let server = MCPServer(tools: tools, dispatcher: CallDispatcher(readBudget: 2))
+        func request(_ name: String, _ args: JSONObject) -> JSONObject {
+            ["jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/call",
+             "params": ["name": name, "arguments": args]]
+        }
+        func call(_ name: String, _ args: JSONObject) throws -> (JSONObject, String) {
+            let replied = expectation(description: "reply for \(name)")
+            var result: JSONObject?
+            server.dispatch(request(name, args)) { reply in
+                result = reply?.object("result")
+                replied.fulfill()
+            }
+            wait(for: [replied], timeout: 3)
+            let received = try XCTUnwrap(result)
+            let content = received["content"] as? [JSONObject]
+            return (received, try XCTUnwrap(content?.first?.string("text")))
+        }
+
+        server.dispatch(request("appledocs_frameworks", ["action": "index", "framework": "swift"])) { reply in
+            XCTAssertEqual(reply?.object("result")?.bool("isError"), false)
+            finished.fulfill()
+        }
+        wait(for: [active], timeout: 1)
+
+        let (search, searchText) = try call("appledocs_search", ["query": "URLSession"])
+        XCTAssertEqual(search.bool("isError"), false)
+        XCTAssertEqual((testPayload(searchText)?["results"] as? [JSONObject])?.first?.string("path"), sessionPath)
+        let (list, listText) = try call("appledocs_frameworks", [:])
+        XCTAssertEqual(list.bool("isError"), false)
+        XCTAssertEqual(testPayload(listText)?.object("livePages")?.int("foundation"), 1)
+        for framework in ["swift", "foundation"] {
+            let (duplicate, message) = try call("appledocs_frameworks", ["action": "index", "framework": framework])
+            XCTAssertEqual(duplicate.bool("isError"), true)
+            XCTAssertTrue(message.contains("Already indexing swift."), message)
+        }
+
+        release.signal()
+        wait(for: [finished], timeout: 1)
+    }
+
+    private func makeCachePath() -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
-        return try AppleDocsStore(path: directory.appendingPathComponent("appledocs.sqlite"))
+        return directory.appendingPathComponent("appledocs.sqlite")
+    }
+
+    private func makeStore() throws -> AppleDocsStore {
+        try AppleDocsStore(path: makeCachePath())
     }
 
     private func makeDoc(_ title: String, at path: String, kind: String = "article", text: String,

@@ -284,7 +284,9 @@ final class CallDispatcher {
         deadlines.asyncAfter(deadline: .now() + call.remaining, execute: timeout)
         // Waiting for the Notes lane must leave time to do the work.
         let waitUntil = Date().addingTimeInterval(max(0, call.remaining - 1))
-        let queue = lane(tool) ?? workers
+        // Apple Docs indexing admits one crawl on a worker without holding the cache lane.
+        let docsIndex = tool == "appledocs_frameworks" && arguments.string("action") == "index"
+        let queue = docsIndex ? workers : lane(tool) ?? workers
         queue.async {
             guard call.begin() else { return }
             call.withContext {
