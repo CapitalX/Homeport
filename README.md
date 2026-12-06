@@ -249,11 +249,10 @@ File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are of
 ### Apple Developer documentation
 | Tool | Description |
 |---|---|
-| `appledocs_search` | Search cached API reference, articles, and guidelines, with optional framework and kind filters |
-| `appledocs_get` | Read a page as Markdown by URL, path, or cached symbol name, and fetch it from Apple on demand |
-| `appledocs_frameworks` | List indexed frameworks and live-fetched page counts, or index a framework with `action: index` |
+| `appledocs_search` | Search Apple Developer documentation live, with an optional framework filter |
+| `appledocs_get` | Read a page as Markdown by URL, path, or framework ID. Cached pages show `fetchedAt` and are fresh for 24 hours. Use `live: true` to fetch directly from Apple. |
 
-Use `bridge_job` to track a large index. Each keep-warm pass can refresh one framework indexed more than 24 hours ago.
+If Apple cannot be reached, `appledocs_get` can return an expired copy marked `stale: true`.
 
 ### Diagnostics
 | Tool | Description |

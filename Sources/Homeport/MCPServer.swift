@@ -53,8 +53,7 @@ final class MCPServer {
         let all = raw.map { tool -> Tool in
             var schema = tool.inputSchema
             var props = schema.object("properties") ?? [:]
-            if Auth.requiredScope(forTool: tool.name) != .read
-                || Auth.actionScopes[tool.name]?.values.contains(where: { $0 != .read }) == true {
+            if Auth.requiredScope(forTool: tool.name) != .read || Auth.actionScopes[tool.name] != nil {
                 props["idempotencyKey"] = Schema.string(
                     "Optional. Replaying the same key returns the ORIGINAL result with replayed:true "
                     + "instead of writing again, so a timed-out call can be retried safely. "
@@ -99,7 +98,7 @@ final class MCPServer {
             "destructiveHint": worst == .destroy || worst == .message || worst == .run || confirms,
             "idempotentHint": worst == .read,
             "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_")
-                || name == "messages_send" || name == "appledocs_get" || name == "appledocs_frameworks"
+                || name == "messages_send" || name.hasPrefix("appledocs_")
         ]
     }
 

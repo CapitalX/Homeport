@@ -131,7 +131,6 @@ enum Untrusted {
 
         "appledocs_search": .untrusted,
         "appledocs_get": .untrusted,
-        "appledocs_frameworks": .untrusted,
 
         // Both carry the results of whatever they ran, verbatim. Each nested
         // result was fenced on its own way out; the outer fence is the one that

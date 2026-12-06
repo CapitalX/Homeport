@@ -43,7 +43,7 @@ enum Projection {
         "calendar_query", "calendar_freebusy", "reminders_query", "contacts_query",
         "contacts_duplicates", "notes_query", "notes_folders", "messages_query", "messages_chats",
         "voicememos_list", "files_search", "files_list", "files_recent", "maps_search", "shortcuts_list",
-        "appledocs_search", "appledocs_frameworks"
+        "appledocs_search"
     ]
 
     static let schema: JSONObject = Schema.array(

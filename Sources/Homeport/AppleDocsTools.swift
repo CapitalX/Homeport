@@ -2,179 +2,131 @@ import CryptoKit
 import Foundation
 
 enum AppleDocsTools {
-    private struct IndexInProgress: Error { let framework: String }
-    private static let crawlLock = NSLock()
-    private static var activeFramework: String?
-
-    static let all = tools()
-
-    static func tools(cache: URL = AppleDocsStore.path,
-                      navigator: @escaping (String) throws -> Data? = AppleDocsNetwork.navigator,
-                      page: @escaping (String) throws -> Data? = AppleDocsNetwork.crawlPage) -> [Tool] {
-        [
-            Tool(name: "appledocs_search",
-                 description: "Search cached Apple Developer documentation. Exact symbols rank first, followed by relevant sections.",
-                 inputSchema: Schema.object([
-                    "query": Schema.string("Symbol such as Array or natural-language keywords"),
-                    "framework": Schema.string("Optional framework ID, such as swift or foundation"),
-                    "kind": Schema.string("Optional symbol kind or role, such as struct, property or article"),
-                    "limit": Schema.integer("Maximum results, default 8 and capped at 25")
-                 ], required: ["query"]),
-                 handler: { try search($0, store: AppleDocsStore(path: cache)) }),
-            Tool(name: "appledocs_get",
-                 description: "Read an Apple Developer documentation page as Markdown and cache it for search.",
-                 inputSchema: Schema.object([
-                    "ref": Schema.string("Apple or Sosumi URL, doc:// identifier, documentation path, or an indexed symbol"),
-                    "live": Schema.boolean("Fetch a fresh copy from Apple even if already cached")
-                 ], required: ["ref"]),
-                 handler: { try get($0, store: AppleDocsStore(path: cache)) }),
-            Tool(name: "appledocs_frameworks",
-                 description: "List indexed frameworks or index and refresh one Apple framework. A large crawl can run as a bridge_job.",
-                 inputSchema: Schema.object([
-                    "action": Schema.string("List cached frameworks (default) or index one framework", enumValues: ["list", "index"]),
-                    "framework": Schema.string("Apple framework ID for index, such as foundation")
-                 ]),
-                 handler: { args in
-                    switch args.string("action") ?? "list" {
-                    case "list": return try AppleDocsStore(path: cache).frameworkList()
-                    case "index":
-                        do {
-                            return try index(args.string("framework") ?? "", store: AppleDocsStore(path: cache),
-                                             navigator: navigator, page: page)
-                        } catch let active as IndexInProgress {
-                            throw ToolError("Already indexing \(active.framework).")
-                        }
-                    default: throw ToolError("Action must be list or index.")
-                    }
-                 })
-        ]
-    }
-
-    static func search(_ args: JSONObject, store: AppleDocsStore) throws -> JSONObject {
-        let query = try requireString(args, "query", "a symbol or keywords").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { throw ToolError("Provide a symbol or keywords to search.") }
-        let results = try store.search(query, framework: args.string("framework"), kind: args.string("kind"),
-                                       limit: min(max(args.int("limit") ?? 8, 1), 25))
-        var result: JSONObject = ["query": query, "results": results]
-        if results.isEmpty, try !store.hasPages() {
-            result["Hint"] = "Run appledocs_frameworks with action: index, or fetch a page with appledocs_get."
-        }
-        return result
-    }
+    static let all: [Tool] = [
+        Tool(name: "appledocs_search",
+             description: "Search results come live from Apple Developer documentation (developer.apple.com).",
+             inputSchema: Schema.object([
+                "query": Schema.string("Symbol such as Array or natural-language keywords"),
+                "framework": Schema.string("Optional framework ID, such as swift or foundation"),
+                "limit": Schema.integer("Maximum results, default 8 and capped at 25")
+             ], required: ["query"]),
+             handler: { try search($0) }),
+        Tool(name: "appledocs_get",
+             description: "Read Apple Developer documentation as Markdown live from developer.apple.com. "
+                + "Serves cached pages up to 24 hours old and shows fetchedAt. Use live: true to force a fresh read. "
+                + "An expired copy can be returned if Apple is unavailable.",
+             inputSchema: Schema.object([
+                "ref": Schema.string("Apple or Sosumi URL, doc:// identifier, documentation path, or framework ID"),
+                "live": Schema.boolean("Fetch a fresh copy from Apple even if already cached")
+             ], required: ["ref"]),
+             handler: { try get($0, store: AppleDocsStore()) })
+    ]
 
     static func get(_ args: JSONObject, store: AppleDocsStore, fetch: (String) throws -> Data? = AppleDocsNetwork.page) throws -> JSONObject {
-        let ref = try requireString(args, "ref", "an Apple documentation URL, path or symbol")
+        let ref = try requireString(args, "ref", "an Apple documentation URL, path or framework ID")
         let hint = "Use appledocs_search to find the page by symbol or keywords."
         guard let path = AppleDocC.normalize(ref) else { throw ToolError("Invalid Apple documentation reference.", hint: hint) }
-        let cached = try store.lookup(path: path, symbol: ref.trimmingCharacters(in: .whitespacesAndNewlines))
-        if let cached, args.bool("live") != true { return cached.result(cached: true) }
-        let resolved = cached?.path ?? path
-        guard AppleDocC.isDocPath(resolved) else { throw ToolError("Invalid Apple documentation path.", hint: hint) }
-        guard let raw = try fetch(resolved) else { throw ToolError("Apple documentation page not found.", hint: hint) }
-        let doc = try AppleDocC.render(json(raw), path: resolved)
-        try store.save(doc, sha: hash(raw), source: "live")
-        return doc.result(cached: false)
+        let cached = try store.lookup(path: path)
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        let fresh = cached.flatMap { ISO8601DateFormatter().date(from: $0.fetchedAt) }.map { $0 > cutoff } ?? false
+        if let cached, fresh, args.bool("live") != true {
+            return cached.doc.result(cached: true, fetchedAt: cached.fetchedAt)
+        }
+
+        let raw: Data?
+        do {
+            raw = try fetch(path)
+        } catch {
+            guard let cached, !fresh else { throw error }
+            var result = cached.doc.result(cached: true, fetchedAt: cached.fetchedAt)
+            result["stale"] = true
+            result["Hint"] = "Apple could not be reached. This copy is from the cache."
+            return result
+        }
+        guard let raw else {
+            if cached != nil { try store.remove(path: path) }
+            throw ToolError("Apple documentation page not found.", hint: hint)
+        }
+        let doc = try AppleDocC.render(json(raw), path: path)
+        let sha = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+        let fetchedAt = try store.save(doc, sha: sha)
+        return doc.result(cached: false, fetchedAt: fetchedAt)
     }
 
-    static func index(_ name: String, store: @autoclosure () throws -> AppleDocsStore,
-                      navigator: (String) throws -> Data? = AppleDocsNetwork.navigator,
-                      page: (String) throws -> Data? = AppleDocsNetwork.crawlPage) throws -> JSONObject {
-        guard let framework = AppleDocC.frameworkID(name) else {
-            throw ToolError("Provide a valid Apple framework ID to index.",
-                            hint: "Use a framework ID such as foundation (2–64 letters, digits, dots, underscores or hyphens).")
+    static func search(_ args: JSONObject, fetch: (URLRequest) throws -> Data? = AppleDocsNetwork.fetch) throws -> JSONObject {
+        let query = try requireString(args, "query", "a symbol or keywords").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw ToolError("Provide a symbol or keywords to search.") }
+        var prefix: String?
+        if let input = args.string("framework"), !input.isEmpty {
+            guard let framework = AppleDocC.frameworkID(input) else { throw ToolError("Invalid Apple framework ID.") }
+            prefix = "/documentation/" + framework + "/"
         }
-        let active = crawlLock.withLock {
-            let active = activeFramework
-            if active == nil { activeFramework = framework }
-            return active
-        }
-        if let active { throw IndexInProgress(framework: active) }
-        defer { crawlLock.withLock { activeFramework = nil } }
-
-        let store = try store()
-        let stopAt = DispatchTime.now() + (Watchdog.ceiling - AppleDocsNetwork.crawlPageBudget - 15)
-        let call = CallDeadline.current
-        func check() throws {
-            if call?.isCancelled == true || call?.isBackground == true { try call?.checkRemaining() }
-            // Direct reads can finish after their caller has received a job ID.
-            guard DispatchTime.now() < stopAt else {
-                throw ToolError("Apple documentation indexing reached the bridge time limit.")
-            }
-        }
-        let paths: [String]
+        let limit = min(max(args.int("limit") ?? 8, 1), 25)
         do {
-            guard let raw = try navigator(framework) else { throw ToolError("Apple has no navigator index for this framework.") }
-            paths = try AppleDocC.navigatorPaths(json(raw), framework: framework)
-        } catch {
-            let message = (error as? ToolError)?.message ?? "Could not load the Apple navigator index."
-            try store.recordIndexError(framework, message)
-            throw ToolError(message, hint: "Check the framework ID or use appledocs_get to fetch a single page.")
-        }
-
-        let existing = try store.hashes(framework: framework)
-        var stale = existing
-        var updated = 0, missing = 0, failed = 0
-        // Fetch in groups of four while the crawl worker owns the database connection.
-        for offset in stride(from: 0, to: paths.count, by: 4) {
-            try check()
-            let batch = Array(paths.dropFirst(offset).prefix(4))
-            let results = batch.map { _ in MapsTools.ResultBox<Data?>() }
-            DispatchQueue.concurrentPerform(iterations: batch.count) { index in
-                results[index].set(Result { try page(batch[index]) })
+            guard let data = try fetch(AppleDocsNetwork.searchRequest(query)) else {
+                throw ToolError("Apple documentation search was unavailable.")
             }
-            for (path, result) in zip(batch, results) {
-                let sha: String
-                let rendered: AppleDoc?
-                do {
-                    guard let raw = try result.get() else { missing += 1; continue }
-                    sha = hash(raw)
-                    rendered = existing[path] == sha ? nil : try AppleDocC.render(json(raw), path: path)
-                } catch {
-                    // Keep the last usable copy when Apple is temporarily unavailable.
-                    stale.removeValue(forKey: path)
-                    failed += 1
+            let items = try searchItems(data)
+            var seen: Set<String> = []
+            var rows: [JSONObject] = []
+            for item in items {
+                let value = item.object("value") ?? item
+                guard let metadata = value.object("metadata"), let title = metadata.string("title"), !title.isEmpty else {
                     continue
                 }
-                stale.removeValue(forKey: path)
-                if let rendered {
-                    try store.save(rendered, sha: sha, source: "crawl")
-                    updated += 1
-                } else {
-                    try store.markCrawled(path: path, sha: sha)
+                let urlKey: String
+                switch metadata.string("metadataKind") {
+                case "documentation": urlKey = "permalink"
+                case "webPage": urlKey = "sourceURL"
+                default: continue
                 }
+                guard let raw = metadata.string(urlKey), let url = URLComponents(string: raw),
+                      url.scheme == "https", url.host == "developer.apple.com",
+                      url.user == nil, url.password == nil, url.port == nil else { continue }
+                let path = url.percentEncodedPath.lowercased()
+                guard AppleDocC.isDocPath(path), prefix.map({ path.hasPrefix($0) }) ?? true,
+                      seen.insert(path).inserted else { continue }
+                rows.append(["title": title, "kind": metadata.string("kind") ?? "documentation",
+                             "framework": AppleDocC.framework(of: path), "path": path,
+                             "url": AppleDocC.base + path, "abstract": metadata.string("description") ?? ""])
+                if rows.count == limit { break }
             }
-            Progress.report(offset + batch.count, of: paths.count)
-            try check()
-        }
-
-        let finished = try store.finishIndex(framework, stale: stale, failed: failed)
-        return ["framework": framework, "listed": paths.count, "updated": updated, "removed": finished.removed,
-                "missing": missing, "failed": failed, "pages": finished.pages]
-    }
-
-    static func refreshStale() {
-        guard FileManager.default.fileExists(atPath: AppleDocsStore.path.path) else { return }
-        do {
-            let store = try AppleDocsStore()
-            let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
-            guard let framework = try store.staleFramework(before: cutoff) else { return }
-            let token = BridgeLoad.begin(tool: "keepwarm_appledocs", caller: nil)
-            var failed = true
-            defer { BridgeLoad.end(token, isError: failed) }
-            do {
-                let outcome = try index(framework, store: store)
-                failed = (outcome.int("failed") ?? 0) > 0
-                if failed { Log.warn("Apple documentation refresh kept cached copies after fetch failures") }
-            } catch is IndexInProgress {
-                failed = false
-            }
+            return ["query": query, "results": rows]
         } catch {
-            Log.warn("Apple documentation refresh failed")
+            throw ToolError((error as? ToolError)?.message ?? "Could not reach Apple documentation search.",
+                            hint: "Open the framework’s root page with appledocs_get (for example, ref \"swiftui\") and follow its Topics links.")
         }
     }
 
-    private static func hash(_ raw: Data) -> String {
-        SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+    // Apple's JSONL format includes complete quick results and patches to a streamed JSON object.
+    // The search protocol follows Sosumi (see THIRD_PARTY_NOTICES.md).
+    private static func searchItems(_ raw: Data) throws -> [JSONObject] {
+        var items: [JSONObject] = []
+        var stream: [UInt16] = []
+        var hasSearchEvent = false
+        for line in raw.split(separator: 0x0A) {
+            guard !line.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) else { continue }
+            let event = try json(line)
+            switch event.string("kind") {
+            case "quickSearch":
+                hasSearchEvent = true
+                items += event.object("response")?["results"] as? [JSONObject] ?? []
+            case "search":
+                hasSearchEvent = true
+                guard let diff = event.object("diff") else { continue }
+                stream.removeLast(min(max(diff.int("removeLast") ?? 0, 0), stream.count))
+                if let addition = diff.string("append") { stream.append(contentsOf: addition.utf16) }
+            case "quickSearchFinished", "searchFinished": hasSearchEvent = true
+            case "error": throw ToolError("Apple documentation search failed.")
+            default: continue
+            }
+        }
+        guard hasSearchEvent else { throw ToolError("Apple returned no documentation search response.") }
+        if !stream.isEmpty {
+            let value = try json(Data(String(decoding: stream, as: UTF16.self).utf8))
+            items += value["results"] as? [JSONObject] ?? []
+        }
+        return items
     }
 
     private static func json(_ raw: Data) throws -> JSONObject {
@@ -187,7 +139,9 @@ enum AppleDocsTools {
 
 final class AppleDocsNetwork: NSObject, URLSessionTaskDelegate {
     private static let timeout: TimeInterval = 60
-    static let crawlPageBudget: TimeInterval = timeout
+    private static let searchURL = URL(string: "https://devintserv.msc.sbz.apple.com/api/v1/query")!
+    private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 "
+        + "(KHTML, like Gecko) Version/17.5 Safari/605.1.15"
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = timeout
@@ -197,38 +151,33 @@ final class AppleDocsNetwork: NSObject, URLSessionTaskDelegate {
         return URLSession(configuration: config, delegate: AppleDocsNetwork(), delegateQueue: nil)
     }()
 
-    static func navigator(_ framework: String) throws -> Data? {
-        guard let id = AppleDocC.frameworkID(framework) else { throw ToolError("Invalid Apple framework ID.") }
-        return try fetch("/index/" + id)
+    static func searchRequest(_ query: String) -> URLRequest {
+        var request = URLRequest(url: searchURL, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/jsonl", forHTTPHeaderField: "Accept")
+        request.setValue(AppleDocC.base, forHTTPHeaderField: "Origin")
+        request.setValue(AppleDocC.base + "/search/", forHTTPHeaderField: "Referer")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = JSON.line(["text": query, "targetResultLocale": "en", "includedResponses": ["quickSearch", "search"]])
+        return request
     }
 
     static func page(_ path: String) throws -> Data? {
-        guard AppleDocC.isDocPath(path) else { throw ToolError("Invalid Apple documentation path.") }
-        return try fetch(path + ".json")
-    }
-
-    static func crawlPage(_ path: String) throws -> Data? {
-        guard AppleDocC.isDocPath(path) else { throw ToolError("Invalid Apple documentation path.") }
-        let deadline = DispatchTime.now() + crawlPageBudget
-        for delay in [1.0, 2.0, 4.0] {
-            do { return try fetch(path + ".json", until: deadline) }
-            catch {
-                guard DispatchTime.now() + delay < deadline else { throw error }
-                Thread.sleep(forTimeInterval: delay)
-            }
-        }
-        return try fetch(path + ".json", until: deadline)
-    }
-
-    private static func fetch(_ endpoint: String, until deadline: DispatchTime = .now() + timeout) throws -> Data? {
-        guard let url = URL(string: AppleDocC.base + "/tutorials/data" + endpoint,
-                            encodingInvalidCharacters: false) else {
+        guard AppleDocC.isDocPath(path),
+              let url = URL(string: AppleDocC.base + "/tutorials/data" + path + ".json", encodingInvalidCharacters: false) else {
             throw ToolError("Invalid Apple documentation URL.")
         }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 "
-                         + "(KHTML, like Gecko) Version/17.5 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        return try fetch(request)
+    }
+
+    static func fetch(_ request: URLRequest) throws -> Data? {
+        guard let url = request.url, url == searchURL || allowsRedirect(url) else {
+            throw ToolError("Invalid Apple documentation URL.")
+        }
         let done = DispatchSemaphore(value: 0)
         let result = MapsTools.ResultBox<Data?>()
         let task = session.dataTask(with: request) { data, response, error in
@@ -241,7 +190,7 @@ final class AppleDocsNetwork: NSObject, URLSessionTaskDelegate {
             done.signal()
         }
         task.resume()
-        guard done.wait(timeout: deadline) == .success else {
+        guard done.wait(timeout: .now() + timeout) == .success else {
             task.cancel()
             throw ToolError("Apple documentation request timed out.")
         }
@@ -250,6 +199,10 @@ final class AppleDocsNetwork: NSObject, URLSessionTaskDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let origin = task.originalRequest?.url, origin != Self.searchURL else {
+            completionHandler(nil)
+            return
+        }
         completionHandler(request.url.map(Self.allowsRedirect) == true ? request : nil)
     }
 

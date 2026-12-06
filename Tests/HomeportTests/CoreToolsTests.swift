@@ -19,7 +19,7 @@ final class CoreToolsTests: XCTestCase {
             "maps_search", "maps_geocode", "maps_directions",
             "files_list", "files_search", "files_recent", "files_read",
             "shortcuts_list", "shortcuts_fetch", "shortcuts_build", "shortcuts_run",
-            "appledocs_search", "appledocs_get", "appledocs_frameworks",
+            "appledocs_search", "appledocs_get",
             "bridge_ping", "bridge_batch", "bridge_job"
         ]
         XCTAssertEqual(Set(MCPServer.registeredToolNames), expected)

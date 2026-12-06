@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Homeport
 
@@ -42,6 +43,18 @@ final class AppleDocsTests: XCTestCase {
                         base + arrayPath + ".json?query=value", base + "/documentation/%2e%2e/index/swift.json",
                         base + "/documentation/swift%2farray.json"] {
             XCTAssertFalse(AppleDocsNetwork.allowsRedirect(try XCTUnwrap(URL(string: invalid))), invalid)
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = AppleDocsNetwork.searchRequest("Array")
+        let task = session.dataTask(with: request)
+        let destination = URLRequest(url: try XCTUnwrap(URL(string: base + arrayPath + ".json")))
+        let response = try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 302,
+                                                    httpVersion: nil, headerFields: nil))
+        AppleDocsNetwork().urlSession(session, task: task, willPerformHTTPRedirection: response,
+                                      newRequest: destination) { redirect in
+            XCTAssertNil(redirect)
         }
     }
 
@@ -108,203 +121,173 @@ final class AppleDocsTests: XCTestCase {
         XCTAssertTrue(doc.beta)
     }
 
-    func testChunksPreserveHeadingHierarchyAndIgnoreHeadingsInCode() {
-        let body = """
-        # Array
-
-        ## Creating
-
-        ````swift
-        # code comment
-        ```
-        ## still in code
-        ````
-
-        ###### Details
-
-        ## Iterating
-        \(String(repeating: "x", count: 3_300))
-        """
-        let chunks = AppleDocsStore.chunks(body)
-        XCTAssertEqual(chunks.map(\.heading), ["Array", "Array > Creating", "Array > Creating > Details",
-                                                  "Array > Iterating", "Array > Iterating"])
-        XCTAssertTrue(chunks[1].text.contains("## still in code"))
-        XCTAssertTrue(chunks.allSatisfy { $0.text.count <= 3_200 })
-    }
-
-    func testSearchLeadsWithSymbolAndFiltersFrameworkAndKind() throws {
-        let store = try makeStore()
-        let empty = try AppleDocsTools.search(["query": "Array"], store: store)
-        XCTAssertEqual((empty["results"] as? [JSONObject])?.count, 0)
-        XCTAssertTrue(empty.string("Hint")?.contains("appledocs_frameworks") == true)
-
-        let array = try makeDoc("Array", at: arrayPath, kind: "struct",
-                                text: "Store ordered elements.", headings: ["Capacity", "Iterating", "Indexing"])
-        let session = try makeDoc("URLSession", at: sessionPath, kind: "class",
-                                  text: "Array Array Array network requests.")
-        try store.save(array, sha: "array", source: "crawl")
-        try store.save(session, sha: "session", source: "live")
-
-        let results = try AppleDocsTools.search(["query": "Array"], store: store)
-        let rows = try XCTUnwrap(results["results"] as? [JSONObject])
-        XCTAssertEqual(rows.first?.string("path"), arrayPath)
-        XCTAssertEqual(rows.filter { $0.string("path") == arrayPath }.count, 2)
-        XCTAssertTrue(rows.contains { $0.string("path") == sessionPath })
-        XCTAssertNil(results["Hint"])
-        let filtered = try store.search("Array", framework: "Foundation", kind: "class", limit: 8)
-        XCTAssertEqual(filtered.map { $0.string("path") }, [sessionPath])
-        XCTAssertTrue(try store.search("Array", framework: "Foundation", kind: "struct", limit: 8).isEmpty)
-        XCTAssertEqual(try store.search("network absent requests", framework: nil, kind: nil, limit: 8).first?.string("path"),
-                       sessionPath)
-        XCTAssertNoThrow(try store.search("Array\" NEAR(*network)", framework: nil, kind: nil, limit: 8))
-    }
-
-    func testGetCachesLivePagesAndResolvesOverloadedSymbol() throws {
-        let store = try makeStore()
-        let path = arrayPath + "/append(_:)"
-        let large = String(repeating: "a", count: 60_010)
-        let raw = JSON.line(page("append(_:)", kind: "method", text: large))
-        let fetched = try AppleDocsTools.get(["ref": "swift/array/append(_:)"], store: store) { resolved in
-            XCTAssertEqual(resolved, path)
-            return raw
+    func testSearchUsesFixedEndpointAndFiltersAppleDocResults() throws {
+        let array = searchResult("Array", path: arrayPath, description: "An ordered collection.")
+        let quick = [
+            array,
+            searchResult("Swift", path: "/documentation/swift"),
+            searchResult("Apple Developer Search", path: "/search/"),
+            searchResult("Array outside Apple", path: arrayPath, base: "https://example.com"),
+            searchResult("Array invalid path", path: "/documentation/swift/%2farray")
+        ]
+        let streamed = [
+            ["value": array],
+            ["value": searchResult("ArraySlice", path: arrayPath + "slice")],
+            ["value": searchResult("URLSession", path: sessionPath)],
+            ["value": ["metadata": ["metadataKind": "webPage", "title": "Human Interface Guidelines",
+                                     "sourceURL": AppleDocC.base + "/design/human-interface-guidelines"]]]
+        ]
+        let full = JSON.text(["results": streamed])
+        let suffix = String(full.suffix(2))
+        let patch = "🔍"
+        let events: [JSONObject] = [
+            ["kind": "quickSearch", "response": ["results": quick]],
+            ["kind": "quickSearchFinished"],
+            ["kind": "search", "diff": ["removeLast": 0, "append": String(full.dropLast(2)) + patch]],
+            ["kind": "search", "diff": ["removeLast": patch.utf16.count, "append": suffix]],
+            ["kind": "searchFinished"]
+        ]
+        let body = Data(events.map { String(decoding: JSON.line($0), as: UTF8.self) }.joined(separator: "\n").utf8)
+        let query = "Array \"https://example.com/?x=y\""
+        func fetch(_ request: URLRequest) throws -> Data? {
+            XCTAssertEqual(request.url?.absoluteString, "https://devintserv.msc.sbz.apple.com/api/v1/query")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/jsonl")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), AppleDocC.base)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), AppleDocC.base + "/search/")
+            let encoded = try XCTUnwrap(request.httpBody)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? JSONObject)
+            XCTAssertEqual(json.string("text"), query)
+            XCTAssertEqual(json.string("targetResultLocale"), "en")
+            XCTAssertEqual(json.stringArray("includedResponses"), ["quickSearch", "search"])
+            return body
         }
-        XCTAssertEqual(fetched.bool("cached"), false)
-        XCTAssertEqual(fetched.string("body")?.count, 60_000)
-        XCTAssertTrue(fetched.string("body")?.hasSuffix("[truncated]") == true)
-        let cached = try AppleDocsTools.get(["ref": "append"], store: store) { _ in
-            XCTFail("Cached lookup made a network request")
+
+        let result = try AppleDocsTools.search(["query": query], fetch: fetch)
+        let rows = try XCTUnwrap(result["results"] as? [JSONObject])
+        XCTAssertEqual(rows.compactMap { $0.string("title") }, ["Array", "Swift", "ArraySlice", "URLSession", "Human Interface Guidelines"])
+        XCTAssertEqual(rows.first?.string("path"), arrayPath)
+        XCTAssertEqual(rows.first?.string("url"), AppleDocC.base + arrayPath)
+        XCTAssertEqual(rows.first?.string("kind"), "symbol")
+        XCTAssertEqual(rows.first?.string("framework"), "swift")
+        XCTAssertEqual(rows.first?.string("abstract"), "An ordered collection.")
+        XCTAssertEqual(rows.last?.string("framework"), "design")
+
+        let filtered = try AppleDocsTools.search(["query": query, "framework": "Swift"], fetch: fetch)
+        XCTAssertEqual((filtered["results"] as? [JSONObject])?.compactMap { $0.string("title") }, ["Array", "ArraySlice"])
+        let limited = try AppleDocsTools.search(["query": query, "limit": 1], fetch: fetch)
+        XCTAssertEqual((limited["results"] as? [JSONObject])?.count, 1)
+        let empty = try AppleDocsTools.search(["query": query]) { _ in JSON.line(["kind": "searchFinished"]) }
+        XCTAssertEqual((empty["results"] as? [JSONObject])?.count, 0)
+        XCTAssertThrowsError(try AppleDocsTools.search(["query": query]) { _ in throw URLError(.cannotConnectToHost) }) {
+            let hint = ($0 as? ToolError)?.hint ?? ""
+            XCTAssertTrue(hint.contains("appledocs_get"))
+            XCTAssertTrue(hint.contains("swiftui"))
+            XCTAssertTrue(hint.contains("Topics"))
+        }
+    }
+
+    func testFreshCacheHitAndForcedLiveRead() throws {
+        let store = try AppleDocsStore(path: makeCachePath())
+        let root = "/documentation/swift"
+        let original = try AppleDocC.render(page("Swift"), path: root)
+        let stamp = try store.save(original, sha: "swift", fetchedAt: Date().addingTimeInterval(-23 * 60 * 60))
+        let cached = try AppleDocsTools.get(["ref": "swift"], store: store) { _ in
+            XCTFail("A fresh page should be read from the cache.")
             return nil
         }
         XCTAssertEqual(cached.bool("cached"), true)
-        XCTAssertEqual(cached.string("path"), path)
-        let live = try AppleDocsTools.get(["ref": "append(_:)", "live": true], store: store) { resolved in
-            XCTAssertEqual(resolved, path)
-            return JSON.line(self.page("append(_:)", kind: "method", text: "Adds an element."))
+        XCTAssertEqual(cached.string("path"), root)
+        XCTAssertEqual(cached.string("fetchedAt"), stamp)
+
+        let refreshed = try AppleDocsTools.get(["ref": "swift", "live": true], store: store) { path in
+            XCTAssertEqual(path, root)
+            return JSON.line(self.page("Swift", text: String(repeating: "a", count: 60_010)))
         }
-        XCTAssertEqual(live.bool("cached"), false)
-        XCTAssertTrue(live.string("body")?.contains("Adds an element.") == true)
-        XCTAssertTrue(try store.search("Adds element", framework: nil, kind: nil, limit: 1).first?.string("path") == path)
-        XCTAssertThrowsError(try AppleDocsTools.get(["ref": "swift/absent"], store: store) { _ in nil }) {
+        XCTAssertEqual(refreshed.bool("cached"), false)
+        XCTAssertNotEqual(refreshed.string("fetchedAt"), stamp)
+        XCTAssertEqual(refreshed.string("body")?.count, 60_000)
+        XCTAssertTrue(refreshed.string("body")?.hasSuffix("[truncated]") == true)
+        XCTAssertEqual(try store.lookup(path: root)?.fetchedAt, refreshed.string("fetchedAt"))
+    }
+
+    func testExpiredPageFallsBackOnFetchFailureAndRefreshesOnSuccess() throws {
+        let store = try AppleDocsStore(path: makeCachePath())
+        let original = try AppleDocC.render(page("Array", text: "An ordered collection."), path: arrayPath)
+        let stamp = try store.save(original, sha: "array", fetchedAt: Date().addingTimeInterval(-25 * 60 * 60))
+        let stale = try AppleDocsTools.get(["ref": "swift/array"], store: store) { path in
+            XCTAssertEqual(path, self.arrayPath)
+            throw URLError(.notConnectedToInternet)
+        }
+        XCTAssertEqual(stale.bool("cached"), true)
+        XCTAssertEqual(stale.bool("stale"), true)
+        XCTAssertEqual(stale.string("fetchedAt"), stamp)
+        XCTAssertTrue(stale.string("Hint")?.contains("Apple could not be reached") == true)
+        XCTAssertEqual(try store.lookup(path: arrayPath)?.fetchedAt, stamp)
+
+        let refreshed = try AppleDocsTools.get(["ref": "swift/array"], store: store) { path in
+            XCTAssertEqual(path, self.arrayPath)
+            return JSON.line(self.page("Array", text: "An updated collection."))
+        }
+        XCTAssertEqual(refreshed.bool("cached"), false)
+        XCTAssertNil(refreshed["stale"])
+        XCTAssertNotEqual(refreshed.string("fetchedAt"), stamp)
+        XCTAssertTrue(refreshed.string("body")?.contains("An updated collection.") == true)
+    }
+
+    func testNotFoundDropsCachedCopyAndSuggestsLiveSearch() throws {
+        let store = try AppleDocsStore(path: makeCachePath())
+        let original = try AppleDocC.render(page("Array"), path: arrayPath)
+        try store.save(original, sha: "array")
+        XCTAssertThrowsError(try AppleDocsTools.get(["ref": "swift/array", "live": true], store: store) { _ in nil }) {
             XCTAssertTrue(($0 as? ToolError)?.hint?.contains(self.missingHint) == true)
         }
-        XCTAssertThrowsError(try AppleDocsTools.get(["ref": "https://evil.example/documentation/Swift"], store: store) { _ in
-            XCTFail("Invalid URL made a network request")
+        XCTAssertNil(try store.lookup(path: arrayPath))
+
+        try store.save(original, sha: "array")
+        XCTAssertThrowsError(try AppleDocsTools.get(["ref": "Array"], store: store) { path in
+            XCTAssertEqual(path, "/documentation/array")
             return nil
-        })
+        }) {
+            XCTAssertTrue(($0 as? ToolError)?.hint?.contains(self.missingHint) == true)
+        }
+        XCTAssertNotNil(try store.lookup(path: arrayPath))
     }
 
-    func testCrawlRefreshesChangedPagesKeepsFailuresAndRemovesStaleHits() throws {
-        let store = try makeStore()
-        let root = "/documentation/swift"
-        let invalid = root + "/invalid"
-        let missing = root + "/missing"
-        let stale = root + "/stale"
-        let enumPath = root + "/optional"
-        let unchanged = JSON.line(page("Array", kind: "struct", text: "Ordered elements."))
-        let pages: [String: Data] = [root: JSON.line(page("Swift", text: "Standard library.")), arrayPath: unchanged,
-                                     enumPath: JSON.line(page("Optional", kind: "enum", text: "A new value."))]
-        let tree: JSONObject = ["interfaceLanguages": [
-            "swift": [["path": root, "children": [["path": arrayPath + "#overview"], ["path": enumPath], ["path": invalid],
-                                                  ["path": missing], ["path": sessionPath], ["path": root + "/%2e%2e"]]]],
-            "occ": [["path": arrayPath]]
-        ]]
-        XCTAssertThrowsError(try AppleDocsTools.index("..", store: store, navigator: { _ in
-            XCTFail("Invalid framework made a network request")
-            return nil
-        }))
-        XCTAssertThrowsError(try AppleDocC.navigatorPaths(["interfaceLanguages": [:]], framework: "swift"))
-        func navigator(_: String) -> Data { JSON.line(tree) }
-        func fetch(_ path: String) throws -> Data? {
-            if path == invalid { throw ToolError("Temporary failure.") }
-            return pages[path]
-        }
-        let first = try AppleDocsTools.index("swift", store: store, navigator: navigator, page: fetch)
-        XCTAssertEqual(first.int("listed"), 5)
-        XCTAssertEqual(first.int("updated"), 3)
-        for (path, title) in [(missing, "Missing"), (stale, "Stale"), (invalid, "Invalid")] {
-            try store.save(makeDoc(title, at: path, text: "Unique marker \(title)."), sha: path, source: "live")
-        }
-        let changed = JSON.line(page("Optional", kind: "enum", text: "An updated value."))
-        let second = try AppleDocsTools.index("swift", store: store, navigator: navigator) { path in
-            if path == enumPath { return changed }
-            return try fetch(path)
-        }
-        for (field, count) in ["listed": 5, "updated": 1, "missing": 1, "failed": 1, "removed": 2, "pages": 4] {
-            XCTAssertEqual(second.int(field), count, field)
-        }
-        let retained = try store.search("Unique marker", framework: "swift", kind: nil, limit: 8)
-        XCTAssertEqual(Set(retained.compactMap { $0.string("path") }), [invalid])
-        XCTAssertNotNil(try store.lookup(path: invalid, symbol: nil))
-        XCTAssertNil(try store.lookup(path: stale, symbol: nil))
-        XCTAssertNil(try store.lookup(path: missing, symbol: nil))
-        let list = try store.frameworkList()
-        let row = try XCTUnwrap((list["frameworks"] as? [JSONObject])?.first)
-        XCTAssertEqual(row.string("name"), "swift")
-        XCTAssertEqual(row.string("title"), "Swift")
-        XCTAssertEqual(row.int("pages"), 4)
-        XCTAssertNotNil(row.string("indexedAt"))
-        XCTAssertEqual(row.string("lastError"), "1 pages failed to fetch")
-        XCTAssertEqual(list.object("livePages")?.int("swift"), 1)
-        XCTAssertEqual(try store.staleFramework(before: Date().addingTimeInterval(60)), "swift")
-        XCTAssertNil(try store.staleFramework(before: Date().addingTimeInterval(-60)))
-    }
+    func testOldCacheKeepsLivePagesAndRemovesCrawlTables() throws {
+        let path = makeCachePath()
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var legacy: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &legacy), SQLITE_OK)
+        let db = try XCTUnwrap(legacy)
+        defer { sqlite3_close(db) }
+        let schema = """
+            CREATE TABLE frameworks(name TEXT PRIMARY KEY);
+            CREATE TABLE docs(id INTEGER PRIMARY KEY, path TEXT, sha TEXT, framework TEXT, source TEXT, title TEXT,
+                              kind TEXT, platforms TEXT, abstract TEXT, deprecated INTEGER, beta INTEGER,
+                              url TEXT, body TEXT, fetched_at TEXT);
+            CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id INTEGER REFERENCES docs(id) ON DELETE CASCADE);
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(title);
+            CREATE TRIGGER chunks_delete AFTER DELETE ON chunks BEGIN
+                DELETE FROM chunks_fts WHERE rowid = OLD.id;
+            END;
+            INSERT INTO docs(path, source, title, body, fetched_at) VALUES
+                ('/documentation/swift/array', 'live', 'Array', '# Array', '2026-01-01T00:00:00Z'),
+                ('/documentation/foundation/urlsession', 'crawl', 'URLSession', '# URLSession', '2026-01-01T00:00:00Z');
+            """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
 
-    func testCacheCallsRespondWhileAnotherCallIsIndexing() throws {
-        let cache = makeCachePath()
-        let store = try AppleDocsStore(path: cache)
-        try store.save(makeDoc("URLSession", at: sessionPath, text: "Network requests."), sha: "session", source: "live")
-
-        let root = "/documentation/swift"
-        let navigator = JSON.line(["interfaceLanguages": ["swift": [["path": root]]]])
-        let doc = JSON.line(page("Swift", text: "Standard library."))
-        let active = expectation(description: "crawl reached the page fetch")
-        let finished = expectation(description: "crawl completed after release")
-        let release = DispatchSemaphore(value: 0)
-        defer { release.signal() }
-        let tools = AppleDocsTools.tools(cache: cache, navigator: { _ in navigator }, page: { path in
-            XCTAssertEqual(path, root)
-            active.fulfill()
-            XCTAssertEqual(release.wait(timeout: .now() + 8), .success)
-            return doc
-        })
-        let server = MCPServer(tools: tools, dispatcher: CallDispatcher(readBudget: 2))
-        func request(_ name: String, _ args: JSONObject) -> JSONObject {
-            ["jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/call",
-             "params": ["name": name, "arguments": args]]
-        }
-        func call(_ name: String, _ args: JSONObject) throws -> (JSONObject, String) {
-            let replied = expectation(description: "reply for \(name)")
-            var result: JSONObject?
-            server.dispatch(request(name, args)) { reply in
-                result = reply?.object("result")
-                replied.fulfill()
-            }
-            wait(for: [replied], timeout: 3)
-            let received = try XCTUnwrap(result)
-            let content = received["content"] as? [JSONObject]
-            return (received, try XCTUnwrap(content?.first?.string("text")))
-        }
-
-        server.dispatch(request("appledocs_frameworks", ["action": "index", "framework": "swift"])) { reply in
-            XCTAssertEqual(reply?.object("result")?.bool("isError"), false)
-            finished.fulfill()
-        }
-        wait(for: [active], timeout: 1)
-
-        let (search, searchText) = try call("appledocs_search", ["query": "URLSession"])
-        XCTAssertEqual(search.bool("isError"), false)
-        XCTAssertEqual((testPayload(searchText)?["results"] as? [JSONObject])?.first?.string("path"), sessionPath)
-        let (list, listText) = try call("appledocs_frameworks", [:])
-        XCTAssertEqual(list.bool("isError"), false)
-        XCTAssertEqual(testPayload(listText)?.object("livePages")?.int("foundation"), 1)
-        for framework in ["swift", "foundation"] {
-            let (duplicate, message) = try call("appledocs_frameworks", ["action": "index", "framework": framework])
-            XCTAssertEqual(duplicate.bool("isError"), true)
-            XCTAssertTrue(message.contains("Already indexing swift."), message)
-        }
-
-        release.signal()
-        wait(for: [finished], timeout: 1)
+        let store = try AppleDocsStore(path: path)
+        XCTAssertEqual(try store.lookup(path: arrayPath)?.doc.body, "# Array")
+        XCTAssertEqual(try store.lookup(path: arrayPath)?.fetchedAt, "2026-01-01T00:00:00Z")
+        XCTAssertNil(try store.lookup(path: sessionPath))
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table'", -1, &statement, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(String(cString: try XCTUnwrap(sqlite3_column_text(statement, 0))), "pages")
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
     }
 
     private func makeCachePath() -> URL {
@@ -313,19 +296,14 @@ final class AppleDocsTests: XCTestCase {
         return directory.appendingPathComponent("appledocs.sqlite")
     }
 
-    private func makeStore() throws -> AppleDocsStore {
-        try AppleDocsStore(path: makeCachePath())
+    private func page(_ title: String, text: String = "") -> JSONObject {
+        ["kind": "symbol", "metadata": ["title": title, "symbolKind": "struct"],
+         "abstract": [["type": "text", "text": text]]]
     }
 
-    private func makeDoc(_ title: String, at path: String, kind: String = "article", text: String,
-                         headings: [String] = []) throws -> AppleDoc {
-        try AppleDocC.render(page(title, kind: kind, text: text, headings: headings), path: path)
-    }
-
-    private func page(_ title: String, kind: String = "article", text: String, headings: [String] = []) -> JSONObject {
-        let content: [JSONObject] = headings.map { ["type": "heading", "level": 2, "text": $0] }
-        return ["kind": "symbol", "metadata": ["title": title, "symbolKind": kind],
-                "abstract": [["type": "text", "text": text]],
-                "primaryContentSections": [["kind": "content", "content": content]]]
+    private func searchResult(_ title: String, path: String, base: String = AppleDocC.base,
+                              description: String = "") -> JSONObject {
+        ["metadata": ["metadataKind": "documentation", "title": title, "kind": "symbol",
+                      "permalink": base + path, "description": description]]
     }
 }

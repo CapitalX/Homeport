@@ -4,33 +4,34 @@ struct AppleDoc {
     let path: String
     let title: String
     let kind: String
-    let roleHeading: String
     let platforms: String
     let abstract: String
     let deprecated: Bool
     let beta: Bool
     let body: String
 
-    var framework: String {
-        let parts = path.split(separator: "/")
-        return parts.first == "design" ? "design" : parts.dropFirst().first.map(String.init) ?? ""
-    }
+    var framework: String { AppleDocC.framework(of: path) }
 
     var url: String { AppleDocC.base + path }
 
-    func result(cached: Bool) -> JSONObject {
+    func result(cached: Bool, fetchedAt: String) -> JSONObject {
         let marker = "\n\n[truncated]"
         let excerpt = String(body.prefix(60_000))
         let text = excerpt == body ? excerpt : String(excerpt.dropLast(marker.count)) + marker
         return ["path": path, "title": title, "kind": kind, "framework": framework,
                 "platforms": platforms, "abstract": abstract, "deprecated": deprecated,
-                "beta": beta, "url": url, "body": text, "cached": cached]
+                "beta": beta, "url": url, "body": text, "cached": cached, "fetchedAt": fetchedAt]
     }
 }
 
 enum AppleDocC {
     static let base = "https://developer.apple.com"
     private static let pathPattern = #"\A/(documentation|design)(/[a-z0-9_().:~%,+=\-]+)*\z"#
+
+    static func framework(of path: String) -> String {
+        let parts = path.split(separator: "/")
+        return parts.first == "design" ? "design" : parts.dropFirst().first.map(String.init) ?? ""
+    }
 
     static func frameworkID(_ input: String) -> String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -80,23 +81,6 @@ enum AppleDocC {
             path = "/documentation" + path
         }
         return isDocPath(path) ? path : nil
-    }
-
-    static func navigatorPaths(_ doc: JSONObject, framework: String) throws -> [String] {
-        let trees = (doc.object("interfaceLanguages") ?? [:]).values.compactMap { $0 as? [JSONObject] }
-        let root = "/documentation/\(framework)"
-        var paths: Set<String> = []
-        var pending = trees.flatMap { $0 }
-        while let node = pending.popLast() {
-            if let raw = node.string("path"), let path = normalize(raw),
-               path == root || path.hasPrefix(root + "/") {
-                paths.insert(path)
-            }
-            pending.append(contentsOf: node["children"] as? [JSONObject] ?? [])
-        }
-        guard !paths.isEmpty else { throw ToolError("Apple returned an empty or invalid navigator index.") }
-        paths.insert(root)
-        return paths.sorted()
     }
 
     static func render(_ doc: JSONObject, path: String) throws -> AppleDoc {
@@ -234,7 +218,7 @@ enum AppleDocC {
             }
             return AppleDoc(path: path, title: title,
                             kind: metadata.string("symbolKind") ?? metadata.string("role") ?? doc.string("kind") ?? "",
-                            roleHeading: metadata.string("roleHeading") ?? "", platforms: platforms, abstract: abstract,
+                            platforms: platforms, abstract: abstract,
                             deprecated: doc.array("deprecationSummary")?.isEmpty == false || availability.contains(where: isDeprecated),
                             beta: availability.contains { $0.bool("beta") == true },
                             body: sections.filter { !$0.isEmpty }.joined(separator: "\n\n") + "\n")

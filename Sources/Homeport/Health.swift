@@ -186,8 +186,7 @@ enum KeepWarm {
     static func pass(notesWork: @escaping () throws -> Void = {
         try NotesStore.ping()
         NoteGuard.warm()
-    }, frameworkWork: @escaping (String) -> Bool = warmFramework,
-       docsWork: @escaping () -> Void = AppleDocsTools.refreshStale) {
+    }, frameworkWork: @escaping (String) -> Bool = warmFramework) {
         lock.lock()
         guard !running else { lock.unlock(); return }
         running = true
@@ -233,11 +232,6 @@ enum KeepWarm {
                 BridgeLoad.end(token, isError: false)
                 pending.leave()
             }
-        }
-        pending.enter()
-        BridgeQueue.background.async {
-            docsWork()
-            pending.leave()
         }
         pending.notify(queue: BridgeQueue.background) {
             reportLock.lock(); defer { reportLock.unlock() }
