@@ -246,6 +246,15 @@ For a long build or run, use `bridge_job` to get a background result.
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
 
+### Apple Developer documentation
+| Tool | Description |
+|---|---|
+| `appledocs_search` | Search cached API reference, articles, and guidelines, with optional framework and kind filters |
+| `appledocs_get` | Read a page as Markdown by URL, path, or cached symbol name, and fetch it from Apple on demand |
+| `appledocs_frameworks` | List indexed frameworks and live-fetched page counts, or index a framework with `action: index` |
+
+Use `bridge_job` to track a large index. Each keep-warm pass can refresh one framework indexed more than 24 hours ago.
+
 ### Diagnostics
 | Tool | Description |
 |---|---|

@@ -129,6 +129,10 @@ enum Untrusted {
         "files_recent": .untrusted,
         "files_read": .untrusted,
 
+        "appledocs_search": .untrusted,
+        "appledocs_get": .untrusted,
+        "appledocs_frameworks": .untrusted,
+
         // Both carry the results of whatever they ran, verbatim. Each nested
         // result was fenced on its own way out; the outer fence is the one that
         // holds (inner markers are broken like any other forged ones).

@@ -433,12 +433,13 @@ final class LaneIntegrationTests: XCTestCase {
             // Called once per lane; one of them is enough to prove the order.
             if name == "calendar" { frameworks.fulfill() }
             return name == "calendar"
-        })
+        }, docsWork: {})
         wait(for: [entered, frameworks], timeout: 1)
         XCTAssertEqual(BridgeQueue.notes.status.string("state"), "busy")
         XCTAssertEqual(BridgeLoad.inFlight?.tool, "keepwarm_notes")
         KeepWarm.pass(notesWork: { XCTFail("overlapping warm-up must be skipped") },
-                      frameworkWork: { _ in XCTFail("overlapping warm-up must be skipped"); return false })
+                      frameworkWork: { _ in XCTFail("overlapping warm-up must be skipped"); return false },
+                      docsWork: { XCTFail("overlapping warm-up must be skipped") })
         release.signal()
         waitUntil { KeepWarm.last.string("state") == "ok" && BridgeLoad.inFlight == nil }
     }

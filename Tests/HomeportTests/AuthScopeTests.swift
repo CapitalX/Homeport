@@ -85,7 +85,7 @@ final class AuthScopeTests: XCTestCase {
     /// Every action a handler accepts has an explicit entry, so none falls
     /// through to the fail-closed default by accident.
     func testActionTablesCoverEveryAdvertisedAction() throws {
-        let tools = CalendarTools.all + ReminderTools.all + NotesTools.all + ContactTools.all
+        let tools = CalendarTools.all + ReminderTools.all + NotesTools.all + ContactTools.all + AppleDocsTools.all
         for (name, actions) in Auth.actionScopes {
             let tool = try XCTUnwrap(tools.first { $0.name == name }, name)
             let action = tool.inputSchema.object("properties")?.object("action")
@@ -110,9 +110,11 @@ final class AuthScopeTests: XCTestCase {
     func testNewReadFamiliesAreReachableReadOnly() {
         for tool in ["calendar_freebusy", "contacts_me", "contacts_vcard", "notes_attachments", "messages_chats",
                      "maps_search", "maps_geocode", "maps_directions",
-                     "files_list", "files_search", "files_recent", "files_read"] {
+                     "files_list", "files_search", "files_recent", "files_read",
+                     "appledocs_search", "appledocs_get", "appledocs_frameworks"] {
             XCTAssertTrue(allowed(call(tool), ["read"]), tool)
         }
+        XCTAssertTrue(allowed(call("appledocs_frameworks", ["action": "index"]), ["read"]))
         for tool in ["notes_update", "voicememos_export"] {
             XCTAssertFalse(allowed(call(tool), ["read"]), tool)
             XCTAssertTrue(allowed(call(tool), ["write"]), tool)

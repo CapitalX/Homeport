@@ -17,6 +17,7 @@ enum BridgeQueue {
     static let shortcuts = DispatchQueue(label: "dev.homeport.bridge.shortcuts")
     static let maps = DispatchQueue(label: "dev.homeport.bridge.maps")
     static let files = DispatchQueue(label: "dev.homeport.bridge.files")
+    static let appledocs = DispatchQueue(label: "dev.homeport.bridge.appledocs")
     /// A tool family added without a lane of its own still runs serially.
     static let other = DispatchQueue(label: "dev.homeport.bridge.other")
 
@@ -40,6 +41,7 @@ enum BridgeQueue {
         case "shortcuts": return shortcuts
         case "maps": return maps
         case "files": return files
+        case "appledocs": return appledocs
         case "notes", "bridge": return nil
         default: return other
         }

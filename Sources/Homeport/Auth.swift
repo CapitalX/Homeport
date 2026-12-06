@@ -85,6 +85,9 @@ enum Auth {
         "files_list": .read,           "files_search": .read,
         "files_recent": .read,         "files_read": .read,
 
+        "appledocs_search": .read,     "appledocs_get": .read,
+        "appledocs_frameworks": .read,
+
         // Both are .read for themselves; what they RUN is checked per nested
         // call by `requiredScopes`, so a read-only node can batch reads and
         // nothing else, and starting a job costs the scope of the tool it runs.
@@ -106,6 +109,7 @@ enum Auth {
                             // Only an empty group can be deleted; a section's reminders stay. Still whole containers.
                             "delete_group": .destroy, "delete_section": .destroy],
         "notes_folders": ["list": .read, "create": .write, "rename": .write],
+        "appledocs_frameworks": ["list": .read, "index": .read],
         // Deleting a group keeps its contacts, but it is still a whole container.
         "contacts_groups": ["list": .read, "create": .write, "rename": .write,
                             "addMember": .write, "removeMember": .write, "delete": .destroy],
