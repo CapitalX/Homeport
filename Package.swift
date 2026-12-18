@@ -3,8 +3,15 @@ import PackageDescription
 
 let package = Package(
     name: "Homeport",
+    // macOS 15: the floor of the MCP Swift SDK.
     platforms: [
-        .macOS(.v14)
+        .macOS("15.0")
+    ],
+    dependencies: [
+        // The MCP protocol layer (JSON-RPC, handshake, stdio and Streamable HTTP).
+        // Pinned exactly: it parses every byte a client sends, so a new version
+        // is a reviewed change, not a resolver's choice. Needs Swift 6.2.3+.
+        .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "1.0.0")
     ],
     targets: [
         // Tiny C target that declares the private libSystem SPI used to make this
@@ -17,10 +24,11 @@ let package = Package(
         .target(
             name: "CReminderKit"
         ),
-        // The single self-contained binary: MCP stdio server + EventKit/Contacts engine.
+        // The single self-contained binary: MCP server + EventKit/Contacts engine.
+        // The SDK links in statically, so it is still one binary and one TCC identity.
         .executableTarget(
             name: "Homeport",
-            dependencies: ["CDisclaim", "CReminderKit"],
+            dependencies: ["CDisclaim", "CReminderKit", .product(name: "MCP", package: "swift-sdk")],
             exclude: ["Resources/Info.plist", "Resources/Homeport.entitlements"],
             linkerSettings: [
                 .linkedFramework("EventKit"),
@@ -45,7 +53,7 @@ let package = Package(
         // EventKit access and no TCC grant to exercise.
         .testTarget(
             name: "HomeportTests",
-            dependencies: ["Homeport"],
+            dependencies: ["Homeport", .product(name: "MCP", package: "swift-sdk")],
             path: "Tests/HomeportTests"
         )
     ]
