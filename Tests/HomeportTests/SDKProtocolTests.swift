@@ -212,6 +212,60 @@ final class SDKProtocolTests: XCTestCase {
         XCTAssertEqual(json.object("error")?.int("code"), -32600)
         XCTAssertNil(json["result"])
     }
+
+    // MARK: - Apple Docs on the SDK path
+
+    func testAppleDocsToolsAreListedReadOnlyThroughTheSDK() async throws {
+        let (client, server, _) = try await connect()
+        let listed = try json(try await client.listTools())
+        let tools = try XCTUnwrap(listed["tools"] as? [JSONObject])
+        for name in ["appledocs_search", "appledocs_get"] {
+            let tool = try XCTUnwrap(tools.first { $0.string("name") == name }, name)
+            XCTAssertEqual(tool.object("annotations")?.bool("readOnlyHint"), true, name)
+            XCTAssertEqual(tool.object("annotations")?.bool("openWorldHint"), true, name)
+            XCTAssertNil(tool.object("inputSchema")?.object("properties")?["idempotencyKey"], name)
+        }
+        let search = try XCTUnwrap(tools.first { $0.string("name") == "appledocs_search" })
+        XCTAssertNotNil(search.object("inputSchema")?.object("properties")?["fields"])
+        await client.disconnect()
+        await server.stop()
+    }
+
+    /// The HTTP path end to end: Homeport's scope check, then the SDK, then the
+    /// chokepoint. The call carries an unknown argument, so it stops at the
+    /// chokepoint's argument check before any network request.
+    func testAppleDocsOverHTTPKeepTheirScopeCheckAndReachTheChokepoint() async throws {
+        let caller = TailnetIdentity.Caller(address: "100.64.0.10", userLogin: "you@github")
+        func policy(_ scopes: [String]) -> Auth.Policy {
+            Auth.parsePolicy(["allowedUsers": ["you@github"],
+                              "nodes": ["laptop": ["address": "100.64.0.10", "scopes": scopes]]])
+        }
+        let call: JSONObject = ["jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                "params": ["name": "appledocs_search",
+                                           "arguments": "{\"query\":\"Array\",\"nope\":1}"] as JSONObject]
+        // An unenrolled node and a node with no scopes are refused before the SDK sees anything.
+        let stranger = TailnetIdentity.Caller(address: "100.64.0.99", userLogin: "you@github")
+        XCTAssertThrowsError(try HTTPTransport.gate(call, as: stranger, policy: policy(["read"]))) {
+            XCTAssertTrue($0 is Auth.Denial)
+        }
+        XCTAssertThrowsError(try HTTPTransport.gate(call, as: caller, policy: policy([]))) {
+            XCTAssertTrue($0 is Auth.Denial)
+        }
+        // A read-only node may call it, and the string arguments were read as their object first.
+        let msg = try HTTPTransport.gate(call, as: caller, policy: policy(["read"]))
+        XCTAssertEqual(msg.object("params")?.object("arguments")?.string("query"), "Array")
+
+        let endpoint = HTTPEndpoint(engine: MCPServer())
+        let reply = await MCPProtocol.serveHTTP(endpoint, path: "/mcp", headers: identity,
+                                                body: try JSONSerialization.data(withJSONObject: msg))
+        XCTAssertEqual(reply.status, 200, String(decoding: reply.body, as: UTF8.self))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: reply.body) as? JSONObject)
+        XCTAssertEqual(json.int("id"), 9)
+        let result = try XCTUnwrap(json.object("result"))
+        XCTAssertEqual(result.bool("isError"), true)
+        let text = (result["content"] as? [JSONObject])?.first?.string("text") ?? ""
+        XCTAssertTrue(text.contains("Unknown argument") && text.contains("nope"), text)
+    }
 }
 
 private actor Seen {

@@ -316,6 +316,14 @@ For a long build or run, use `bridge_job` to get a background result.
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
 
+### Apple Developer documentation
+| Tool | Description |
+|---|---|
+| `appledocs_search` | Search Apple Developer documentation live, with an optional framework filter |
+| `appledocs_get` | Read a page as Markdown by URL, path, or framework ID. Cached pages show `fetchedAt` and are fresh for 24 hours. Use `live: true` to fetch directly from Apple. |
+
+If Apple cannot be reached, `appledocs_get` can return an expired copy marked `stale: true`.
+
 ### Diagnostics
 | Tool | Description |
 |---|---|

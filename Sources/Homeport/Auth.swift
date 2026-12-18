@@ -85,6 +85,8 @@ enum Auth {
         "files_list": .read,           "files_search": .read,
         "files_recent": .read,         "files_read": .read,
 
+        "appledocs_search": .read,     "appledocs_get": .read,
+
         // Both are .read for themselves; what they RUN is checked per nested
         // call by `requiredScopes`, so a read-only node can batch reads and
         // nothing else, and starting a job costs the scope of the tool it runs.

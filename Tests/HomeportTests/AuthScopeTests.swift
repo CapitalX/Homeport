@@ -110,7 +110,8 @@ final class AuthScopeTests: XCTestCase {
     func testNewReadFamiliesAreReachableReadOnly() {
         for tool in ["calendar_freebusy", "contacts_me", "contacts_vcard", "notes_attachments", "messages_chats",
                      "maps_search", "maps_geocode", "maps_directions",
-                     "files_list", "files_search", "files_recent", "files_read"] {
+                     "files_list", "files_search", "files_recent", "files_read",
+                     "appledocs_search", "appledocs_get"] {
             XCTAssertTrue(allowed(call(tool), ["read"]), tool)
         }
         for tool in ["notes_update", "voicememos_export"] {

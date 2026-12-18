@@ -41,7 +41,7 @@ final class MCPServer {
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all
             + MessageTools.all + ShortcutsTools.all + MapsTools.all + FilesTools.all
-            + DiagnosticTools.all + BridgeTools.all)
+            + AppleDocsTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool and `fields` on
         // every list tool, and derive the MCP annotations from the scope tables.
         //
@@ -98,8 +98,8 @@ final class MCPServer {
             "readOnlyHint": worst == .read,
             "destructiveHint": worst == .destroy || worst == .message || worst == .run || confirms,
             "idempotentHint": worst == .read,
-            // Maps and sending reach beyond this Mac's own data.
-            "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_") || name == "messages_send"
+            "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_")
+                || name == "messages_send" || name.hasPrefix("appledocs_")
         ]
     }
 
