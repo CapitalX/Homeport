@@ -217,7 +217,8 @@ final class SDKProtocolTests: XCTestCase {
 
     func testAppleDocsToolsAreListedReadOnlyThroughTheSDK() async throws {
         let (client, server, _) = try await connect()
-        let tools = try XCTUnwrap(try json(try await client.listTools())["tools"] as? [JSONObject])
+        let listed = try json(try await client.listTools())
+        let tools = try XCTUnwrap(listed["tools"] as? [JSONObject])
         for name in ["appledocs_search", "appledocs_get"] {
             let tool = try XCTUnwrap(tools.first { $0.string("name") == name }, name)
             XCTAssertEqual(tool.object("annotations")?.bool("readOnlyHint"), true, name)
