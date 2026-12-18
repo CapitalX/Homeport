@@ -30,45 +30,115 @@ Homeport is for people who keep their lives in Apple's apps, use an AI assistant
 - **You want your AI to actually manage your Apple apps, not just read them.** Recurrence and alarm writes, full contact editing with duplicate merging, bulk reminder cleanup. And permissions that don't break after every rebuild.
 - **You're wary of handing an AI your messages and contacts.** Externally authored text is fenced as untrusted, sending is restricted to an allowlist, the audit log records actions but never content, Messages are a heartbeat (who wrote and when, never what) until you say otherwise, and Notes folders can be hidden entirely.
 
-**Probably not for you if** you want a one-click install (you build it and create your own signing certificate), you don't have a Mac to run it on, you want it inside a web app like claude.ai (it deliberately stays on your tailnet), or you only need "what's on my calendar" on a single Mac — a simpler stdio server will do.
+**Probably not for you if** you want a one-click install (you build it and create your own signing certificate, see [Install](#-install)), you don't have a Mac to run it on, you want it inside a web app like claude.ai (it deliberately stays on your tailnet), or you only need "what's on my calendar" on a single Mac — a simpler stdio server will do.
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Install
 
-**Requirements:** macOS 14+, the Swift toolchain from Xcode or its command line tools, and an admin account for initial host setup.
+Homeport is built from source on the Mac whose data it serves. Plan on about fifteen minutes, most of it clicking **Allow** on macOS permission prompts.
+
+**You need**
+
+- macOS 15 or later, on the Mac that holds your Calendar, Reminders, Contacts and Notes.
+- Swift 6.2.3 or later: Xcode 26.2+, or its Command Line Tools (`xcode-select --install`). Check with `swift --version`.
+- An admin account, once, to create the code-signing certificate.
+- For access from other devices: [Tailscale](https://tailscale.com/download) 1.66 or later on this Mac and on each device.
+
+### 1. Get the code
 
 ```bash
 git clone --branch main https://github.com/CapitalX/homeport.git   # main is the released code
 cd homeport
-
-sudo ./deploy/install-signing-identity.sh   # one-time: creates the Homeport signing identity
-./build.sh                                  # compile, bundle, sign
-./deploy/install-bridge.sh                  # load the LaunchAgent
 ```
 
-Grant permissions — this opens real macOS prompts, so approve each one:
+### 2. Create the signing identity (once per Mac)
 
 ```bash
-open -a "/path/to/bin/Homeport.app" --args --grant
-
+sudo ./deploy/install-signing-identity.sh
 ```
 
-**Full Disk Access must be added by hand.** macOS provides no API to grant it — only to reset it. Go to **System Settings → Privacy & Security → Full Disk Access**, click **+**, and add `bin/Homeport.app`. This is required only for Messages and Voice Memos; the other four work without it.
+macOS ties every privacy grant to the app's signature. This creates a local "Homeport" certificate so your grants survive rebuilds. Without it, every rebuild drops every permission.
 
-Register with your client:
+If this Mac will serve your other devices, keep it awake (`sudo pmset -a sleep 0 autorestart 1`) and turn on automatic login: the service runs in your login session, so after a reboot it waits for someone to log in.
+
+### 3. Build
+
+```bash
+./build.sh
+```
+
+This compiles, wraps the binary in `bin/Homeport.app` and signs it. The first build downloads the [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk) and takes a few minutes. Always build with `build.sh`: a plain `swift build` makes a binary that macOS will never prompt for.
+
+### 4. Grant permissions
+
+```bash
+open bin/Homeport.app --args --grant
+```
+
+Approve each prompt that appears. Then add **Full Disk Access** by hand, because macOS has no prompt for it: **System Settings → Privacy & Security → Full Disk Access**, click **+**, and choose `bin/Homeport.app`. Only Messages and Voice Memos need it; everything else works without it.
+
+### 5. Connect your AI client
+
+**On this Mac (stdio).** Your client starts Homeport itself. For Claude Code:
 
 ```bash
 claude mcp add --scope user homeport -- "$PWD/bin/Homeport.app/Contents/MacOS/Homeport"
 ```
 
-Verify:
+For Claude Desktop, add this to `~/Library/Application Support/Claude/claude_desktop_config.json`, with the full path to your checkout, and restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "homeport": {
+      "command": "/Users/<you>/homeport/bin/Homeport.app/Contents/MacOS/Homeport"
+    }
+  }
+}
+```
+
+Any other MCP client works the same way: run that file with no arguments over stdio.
+
+**From your other devices (HTTP over Tailscale).** Install the background service and publish it on your tailnet:
+
+```bash
+SERVE=1 ./deploy/install-bridge.sh            # LaunchAgent + tailscale serve on https:443
+./pipeline/add-device.sh <device-name> read    # enroll each device; add write, message... only as needed
+```
+
+Then on that device:
+
+```bash
+claude mcp add --scope user --transport http homeport https://<your-mac>.<your-tailnet>.ts.net/mcp
+```
+
+Devices are identified by Tailscale, so there is no token to copy. A device you have not enrolled gets nothing. See [Remote access](#-remote-access-over-tailscale) for scopes and `policy.json`.
+
+### 6. Check it
 
 ```bash
 ./deploy/healthcheck.sh
 ```
 
-> 💡 **Want it reachable from your other devices?** See [Remote access](#-remote-access-over-tailscale) below. The default install serves HTTP on a private Unix socket only; nothing is reachable off the Mac except through `tailscale serve`.
+It checks the build, the service, the socket and the permissions, and asks the binary itself for `bridge_ping`. In your client, "what's on my calendar today?" should now work.
+
+### Updating
+
+```bash
+git pull && ./build.sh
+```
+
+`build.sh` restarts the background service for you, and your permissions carry over as long as the signing identity stays the same.
+
+### Removing
+
+```bash
+launchctl bootout gui/$(id -u)/dev.homeport.bridge
+rm ~/Library/LaunchAgents/dev.homeport.bridge.plist
+tailscale serve --https=443 off               # only if you used SERVE=1
+tccutil reset All dev.homeport.bridge          # forget its permissions
+```
 
 ---
 
@@ -518,6 +588,8 @@ Full diagnostics: `./deploy/healthcheck.sh`
 ## 🏗️ Technical Details
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
+
+**The MCP protocol is the official SDK.** Framing, the handshake, version negotiation (every revision through 2026-07-28), and the stdio and Streamable HTTP formats come from the [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk), linked into the same binary. Homeport's own code decides everything else: who may call, which lane a call runs on, its deadline, and what leaves through the single exit point below.
 
 **One lane per domain.** Both transports share a dispatcher. Calendar, Reminders (on its own `EKEventStore`), Contacts, Messages, Voice Memos, Maps and Files each run on their own serial queue, so a slow bulk reminders write never sits in front of a calendar read. Notes handlers, warm-up and Apple Events share a separate reservation that a caller may wait for once. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs. Results are compact JSON (`HOMEPORT_PRETTY_JSON=1` indents them).
 

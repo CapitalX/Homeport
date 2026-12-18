@@ -72,9 +72,21 @@ certificate and all of them stop matching at once. Four consequences, all enforc
 
 Three ordered steps, and the order is load-bearing: `--grant` bootstrap (must precede the re-exec — a disclaimed process has no GUI session and macOS will not prompt it) → `Disclaim.reexecIfNeeded()` (re-exec self via `responsibility_spawnattrs_setdisclaim` so the TCC grant attaches to *this* binary rather than to Claude Desktop/Code) → serve.
 
+### The protocol layer is the MCP Swift SDK
+
+`MCPProtocol.swift` is the only file that imports `MCP` (https://github.com/modelcontextprotocol/swift-sdk, pinned
+exactly in `Package.swift`; it needs Swift 6.2.3+ and macOS 15). The SDK owns JSON-RPC framing, the handshake and
+version negotiation (the `initialize` revisions and stateless 2026-07-28), `ping`, routing and the stdio and Streamable
+HTTP wire formats. Its `tools/list` handler returns `MCPServer.advertisedTools`; its `tools/call` handler hands the
+whole message to `MCPServer.dispatch`, so every guard below still applies and no tool result is built in that file.
+stdio is `StdioSession` around the SDK's `StdioTransport` (it waits until every request read has been answered before
+the process exits). HTTP is `HTTPEndpoint`, the SDK's stateless transport behind `HTTPTransport`, which keeps its own
+screening, identity and scope checks and passes on only the message it authorized, re-serialized. Homeport and the SDK
+both define `Tool`, `Version` and `HTTPRequest`: in a file that imports `MCP`, write the SDK's as `MCP.Tool` and so on.
+
 ### Transport selection
 
-`HOMEPORT_HTTP_SOCKET` decides: unset → `StdioTransport` (local MCP clients spawn it this way), set → `HTTPTransport` on that **Unix socket**, fronted by `tailscale serve --https=443 unix:<path>`. The socket *is* the security boundary: it sits in a `0700` directory owned by this user (checked at start, symlinks refused), is itself `0600`, and every connection's kernel-reported peer must be an allowed uid (`HOMEPORT_PEER_UIDS`, default `0`: tailscaled runs as root), so no other process, same user included, can forge the identity headers. Loopback TCP (`HOMEPORT_HTTP_PORT`) only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, because 127.0.0.1 is open to every local user. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
+`HOMEPORT_HTTP_SOCKET` decides: unset → stdio (local MCP clients spawn it this way), set → `HTTPTransport` on that **Unix socket**, fronted by `tailscale serve --https=443 unix:<path>`. The socket *is* the security boundary: it sits in a `0700` directory owned by this user (checked at start, symlinks refused), is itself `0600`, and every connection's kernel-reported peer must be an allowed uid (`HOMEPORT_PEER_UIDS`, default `0`: tailscaled runs as root), so no other process, same user included, can forge the identity headers. Loopback TCP (`HOMEPORT_HTTP_PORT`) only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, because 127.0.0.1 is open to every local user. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
 
 ### Request lifecycle — the chokepoint
 

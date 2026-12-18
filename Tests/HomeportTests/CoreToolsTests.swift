@@ -36,10 +36,4 @@ final class CoreToolsTests: XCTestCase {
         XCTAssertEqual(Set(export.inputSchema.object("properties")!.keys), ["id", "destination", "filename", "overwrite"])
         XCTAssertEqual(Set(transcript.inputSchema.object("properties")!.keys), ["id", "segments", "maxWords"])
     }
-
-    func testHandshakeOnlyAdvertisesTools() {
-        var response: JSONObject?
-        MCPServer().handle(["jsonrpc": "2.0", "id": 1, "method": "initialize"]) { response = $0 }
-        XCTAssertEqual(Set(response!.object("result")!.object("capabilities")!.keys), ["tools"])
-    }
 }
