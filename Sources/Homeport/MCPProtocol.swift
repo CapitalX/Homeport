@@ -270,14 +270,14 @@ actor StdioSession: TransportWrapper {
             do {
                 for try await data in inner {
                     let message = MCPProtocol.normalizing(data)
-                    await self.track(message)        // before the server can answer it
+                    self.track(message)              // before the server can answer it
                     continuation.yield(message)
                 }
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)
             }
-            await self.endInput()
+            self.endInput()
         }
         return out
     }

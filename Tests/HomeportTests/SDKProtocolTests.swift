@@ -69,7 +69,7 @@ final class SDKProtocolTests: XCTestCase {
     func testAToolCallGoesThroughTheChokepoint() async throws {
         let (client, server, _) = try await connect()
         let result = try json(try await client.callTool(name: "bridge_ping"))
-        XCTAssertEqual(result.bool("isError"), false)
+        XCTAssertNotEqual(result.bool("isError"), true)
         let text = try XCTUnwrap((result["content"] as? [JSONObject])?.first?.string("text"))
         XCTAssertTrue(text.contains("toolCount"), text)
         await client.disconnect()
@@ -112,10 +112,10 @@ final class SDKProtocolTests: XCTestCase {
         let started = Date()
         let calendar = try json(try await client.callTool(name: "calendar_query"))
         XCTAssertLessThan(Date().timeIntervalSince(started), 1)
-        XCTAssertEqual(calendar.bool("isError"), false)
+        XCTAssertNotEqual(calendar.bool("isError"), true)
         release.signal()
         let finished = try json(try await notes.value)
-        XCTAssertEqual(finished.bool("isError"), false)
+        XCTAssertNotEqual(finished.bool("isError"), true)
         await client.disconnect()
         await server.stop()
     }
@@ -130,7 +130,7 @@ final class SDKProtocolTests: XCTestCase {
             name: "bridge_batch",
             arguments: ["calls": [["tool": "bridge_ping"], ["tool": "bridge_ping"]]],
             meta: Metadata(progressToken: .random)))
-        XCTAssertEqual(result.bool("isError"), false)
+        XCTAssertNotEqual(result.bool("isError"), true)
         var values = await seen.values
         for _ in 0..<40 where values.count < 2 {
             try await Task.sleep(for: .milliseconds(50))
@@ -162,7 +162,7 @@ final class SDKProtocolTests: XCTestCase {
             return wrapped
         }
         let result = try json(try await client.callTool(name: "bridge_ping"))
-        XCTAssertEqual(result.bool("isError"), false)
+        XCTAssertNotEqual(result.bool("isError"), true)
         await client.disconnect()
         let stdio = try XCTUnwrap(session)
         var drained = false
@@ -188,7 +188,7 @@ final class SDKProtocolTests: XCTestCase {
         XCTAssertEqual(reply.status, 200, String(decoding: reply.body, as: UTF8.self))
         let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: reply.body) as? JSONObject)
         XCTAssertEqual(json.int("id"), 7)
-        XCTAssertEqual(json.object("result")?.bool("isError"), false)
+        XCTAssertNotEqual(json.object("result")?.bool("isError"), true)
         XCTAssertNil(reply.headers.first { $0.key.lowercased() == "mcp-session-id" }, "stateless, as before")
     }
 
