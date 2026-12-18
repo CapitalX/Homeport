@@ -4,7 +4,7 @@ name: CI
 # only "CI ok" (the last job), which fails closed: a job that should have run but was skipped, failed, cancelled or
 # never started fails it. Work PRs go into `next`; a hotfix PR goes into main; pushes to either run it all again.
 # Nothing here builds a usable binary or ships anything: Homeport ships when the bridge host is rebuilt from main
-# (README, Quick Start), and GitHub Pages publishes main's docs/.
+# (README, Install), and GitHub Pages publishes main's docs/.
 
 on:
   push:
