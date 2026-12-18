@@ -261,12 +261,9 @@ final class HTTPTransport {
                 "error": ["code": -32700, "message": "Parse error: body was not valid JSON."]
             ])
         }
-        // A string `arguments` is read as its object before the scope check, so
-        // the check sees the arguments the tool will.
-        let msg = MCPProtocol.normalized(parsed) ?? parsed
-
+        let msg: JSONObject
         do {
-            try Auth.authorize(msg, as: caller)
+            msg = try Self.gate(parsed, as: caller)
         } catch let denial as Auth.Denial {
             Log.warn("http: \(Auth.nodeName(for: caller) ?? caller.address) denied — \(denial.message)")
             return respond(conn, status: denial.status, json: ["error": denial.message])
@@ -291,6 +288,16 @@ final class HTTPTransport {
             let reply = await MCPProtocol.serveHTTP(endpoint, path: path, headers: headers, body: body)
             respond(conn, status: reply.status, body: reply.body, headers: reply.headers)
         }
+    }
+
+    /// The scope check for one MCP message, on what the SDK will run: a string
+    /// `arguments` is read as its object first, so the check sees the arguments
+    /// the tool will. Returns the message to hand on; throws `Auth.Denial`.
+    static func gate(_ parsed: JSONObject, as caller: TailnetIdentity.Caller,
+                     policy: Auth.Policy = Auth.policy()) throws -> JSONObject {
+        let msg = MCPProtocol.normalized(parsed) ?? parsed
+        try Auth.authorize(msg, as: caller, policy: policy)
+        return msg
     }
 
     /// MCP clients send no Origin at all, so a request without one is fine. One
