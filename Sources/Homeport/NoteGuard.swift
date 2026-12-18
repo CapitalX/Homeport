@@ -12,7 +12,7 @@ import Foundation
 /// that content into a context window by accident.
 ///
 /// Enforced on EVERY transport. `Auth` only runs for HTTP
-/// (`StdioTransport` never calls it), so this deliberately lives at the shared
+/// (stdio never calls it), so this deliberately lives at the shared
 /// chokepoint in `MCPServer.respondTool` (results, replays and errors) and in
 /// front of every id-targeted Apple Event (`requireVisible`). Because the rule
 /// is unconditional it needs no caller identity, which is what makes that

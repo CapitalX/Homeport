@@ -99,30 +99,6 @@ final class CallDispatcherTests: XCTestCase {
         XCTAssertEqual(lane.notes.status.string("state"), "idle")
     }
 
-    func testStdioParsingDoesNotBlockOnNotesAndKeepsRequestIDs() {
-        let entered = expectation(description: "stdio Notes started")
-        let release = DispatchSemaphore(value: 0)
-        let finished = expectation(description: "stdio Notes reply")
-        let server = MCPServer(tools: [tool("notes_folders") { _ in
-            entered.fulfill()
-            _ = release.wait(timeout: .now() + 5)
-            return ["folders": []]
-        }, tool("calendar_query") { _ in ["events": []] }])
-        server.handleRawLine(String(data: JSON.line(message("notes_folders", id: 11)), encoding: .utf8)!) { result in
-            XCTAssertEqual(result.int("id"), 11)
-            finished.fulfill()
-        }
-        wait(for: [entered], timeout: 1)
-        let calendar = expectation(description: "stdio calendar reply")
-        server.handleRawLine(String(data: JSON.line(message("calendar_query", id: 12)), encoding: .utf8)!) { result in
-            XCTAssertEqual(result.int("id"), 12)
-            calendar.fulfill()
-        }
-        wait(for: [calendar], timeout: 0.5)
-        release.signal()
-        wait(for: [finished], timeout: 1)
-    }
-
     func testNotesWriteDoesNotOccupyOtherToolsLane() {
         let lane = dispatcher(read: 1, write: 1)
         let entered = expectation(description: "write reached Notes")

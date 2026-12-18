@@ -192,3 +192,13 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ```
+## MCP Swift SDK and its dependencies
+
+Homeport links the [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk)
+(Apache-2.0, with older contributions under MIT; see its `LICENSE`) as a Swift
+package, along with the packages it depends on, each under its own license:
+[swift-system](https://github.com/apple/swift-system),
+[swift-log](https://github.com/apple/swift-log) and
+[swift-crypto](https://github.com/apple/swift-crypto) (Apache-2.0), and
+[Yams](https://github.com/jpsim/Yams) (MIT). None of their code is copied into
+this repository; Swift Package Manager fetches it at build time.

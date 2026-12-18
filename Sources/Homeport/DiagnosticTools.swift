@@ -94,7 +94,7 @@ enum DiagnosticTools {
                     "idempotencyHours": 6,
                     "batchMaxCalls": BridgeTools.maxBatchCalls,
                     "bulkMaxItems": ReminderTools.bulkMaxItems,
-                    "protocolVersions": MCPServer.supportedProtocolVersions
+                    "protocolVersions": MCPProtocol.protocolVersions
                 ] as JSONObject
             ]
         }
