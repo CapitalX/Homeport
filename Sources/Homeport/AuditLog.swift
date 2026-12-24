@@ -208,12 +208,13 @@ enum AuditLog {
             if action == "delete" { d["confirmed"] = args.bool("confirmDelete") == true }
             return d
 
-        case "messages_query", "messages_chats":
+        case "messages_query", "messages_chats", "messages_picture":
             // Whether text was readable at the time matters after the fact;
             // the search string is content and stays out.
             var d: [String: Any] = ["readMode": Auth.policy().messagesRead.mode.rawValue]
             if args.string("search") != nil { d["searched"] = true }
             if let chat = args.string("chatId") { d["chatId"] = chat }
+            if let id = args.int("id") { d["message"] = id }
             return d
 
         case "voicememos_export":

@@ -84,6 +84,11 @@ enum MessagesStore {
             .appendingPathComponent("Library/Messages/chat.db")
     }
 
+    /// Where Messages keeps the files people sent, received ones and copies of sent ones alike.
+    static func attachmentsFolder(home: URL = FilesPolicy.home) -> URL {
+        home.appendingPathComponent("Library/Messages/Attachments")
+    }
+
     /// Run `body` against one read-only connection to chat.db.
     static func withDatabase<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
         try ensureReadable()
@@ -163,6 +168,7 @@ enum MessagesStore {
 
     /// What a read asks for. Every field is optional; `limit` is clamped to 1...500.
     struct Filter {
+        var rowId: Int?
         var handle: String?
         var sinceDays: Int?
         var since: Date?
@@ -229,6 +235,7 @@ enum MessagesStore {
     static func whereClause(_ f: Filter) -> (sql: String, binds: [String]) {
         var conditions: [String] = ["m.item_type = 0"]  // plain messages, not joins/renames
         var binds: [String] = []
+        if let rowId = f.rowId { conditions.append("m.ROWID = \(rowId)") }
         if let handle = f.handle, !handle.isEmpty {
             binds.append("%\(handle)%")
             conditions.append("(h.id LIKE ?\(binds.count))")
@@ -352,6 +359,7 @@ enum MessagesStore {
         FROM message_attachment_join maj
         JOIN attachment a ON a.ROWID = maj.attachment_id
         WHERE maj.message_id = \(messageId)
+        ORDER BY a.ROWID
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }

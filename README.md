@@ -158,7 +158,7 @@ Search across name, nickname, organization, job title, **email and phone** — p
 Create and append with HTML bodies, across every account and folder. Search returns metadata and snippets; full bodies require an explicit read, so a broad query can't accidentally dump your entire notes database into a context window. Individual folders can be **hidden** from a model altogether (see [Security](#-security-model)).
 
 ### 💬 Messages
-Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
+Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, look at a picture someone sent, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
 
 ### 🎙️ Voice Memos
 Reads the recordings library **read-only**, copying the Core Data store to a temp directory rather than opening it in place. iPhone recordings carry a transcript iOS generated on-device — Homeport parses it out of the QuickTime metadata atom, with word-level timings. Recordings without an embedded transcript return an error; Homeport never generates transcripts. A recording's audio can be exported into one of the configured file roots.
@@ -263,9 +263,12 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 |---|---|
 | `messages_query` | Read history newest-first, with tapbacks, group context and contact names; filter by handle, thread, text or instant; optional attachment paths |
 | `messages_chats` | Conversations by recency with unread counts, last message and who sent it; `awaitingReply` for threads waiting on you |
+| `messages_picture` | A photo, screenshot or sticker from one message, as an image Claude can look at |
 | `messages_send` | Send an iMessage — allowlisted recipients only |
 
-What `messages_query` and `messages_chats` return is set on the Mac, not by the caller. **Heartbeat is the default**: until you change it, a model learns who wrote and when, never what.
+What these reads return is set on the Mac, not by the caller. **Heartbeat is the default**: until you change it, a model learns who wrote and when, never what.
+
+Pictures follow the text: `messages_picture` works for every conversation in `full` mode, only for the people you enrolled in heartbeat mode, and for nobody when reads are off. It opens files in Messages' own attachments folder only, sends a JPEG of at most 2048 px and 750 KB without the original's metadata, and writes nothing to disk. It needs the `read` scope and Full Disk Access, like the rest of the history. A batch or background job returns text only.
 
 ```bash
 ./pipeline/messages-access.sh                  # show the mode

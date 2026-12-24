@@ -75,7 +75,7 @@ enum Auth {
         "voicememos_export": .write,
 
         "messages_query": .read,       "messages_chats": .read,
-        "messages_send": .message,
+        "messages_picture": .read,     "messages_send": .message,
 
         // Running arbitrary code has its own scope and a handler allowlist.
         "shortcuts_list": .read,        "shortcuts_fetch": .read,
@@ -206,7 +206,9 @@ enum Auth {
     ///   whether it carried an attachment, but never what it said. Handles in
     ///   `fullReadHandles` are the exception: their messages come back in full.
     /// - `full`: message text is returned.
-    /// - `off`: `messages_query` and `messages_chats` refuse.
+    /// - `off`: every Messages read refuses.
+    ///
+    /// A picture counts as what a message said: `messages_picture` follows the same rule as its text.
     ///
     /// `local` is reserved for a future local model that may read in full
     /// regardless of mode; it is parsed and reported, nothing acts on it.

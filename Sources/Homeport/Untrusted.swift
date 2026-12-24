@@ -110,6 +110,7 @@ enum Untrusted {
 
         // Conversation names and last messages are other people's text.
         "messages_chats": .untrusted,
+        "messages_picture": .untrusted,
 
         // Imported names, fetched workflows, signer errors and execution output.
         "shortcuts_list": .untrusted,

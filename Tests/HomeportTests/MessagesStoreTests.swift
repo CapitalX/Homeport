@@ -239,6 +239,101 @@ final class MessagesStoreTests: XCTestCase {
         XCTAssertTrue(MessagesStore.attachments(db, messageId: 8).isEmpty)
     }
 
+    // MARK: - Pictures
+
+    /// Message 7 is from +15550000001 and carries a video, two pictures and a
+    /// link out of the attachments folder; message 9, from +15550000002, one picture.
+    private func addPictures() throws {
+        let folder = MessagesStore.attachmentsFolder(home: dir)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try testPicture(80, 40).write(to: folder.appendingPathComponent("one.png"))
+        try testPicture(90, 45, type: "public.jpeg").write(to: folder.appendingPathComponent("two.jpg"))
+        try testPicture().write(to: dir.appendingPathComponent("elsewhere.png"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.png"),
+                                                   withDestinationURL: dir.appendingPathComponent("elsewhere.png"))
+        let base = "~/Library/Messages/Attachments"
+        try exec("""
+            INSERT INTO attachment VALUES
+              (1, '\(base)/clip.mov', 'clip.mov', 'video/quicktime', 9),
+              (2, '\(base)/one.png', 'one.png', 'image/png', 9),
+              (3, '\(base)/two.jpg', 'two.jpg', NULL, 9),
+              (4, '\(base)/link.png', 'link.png', 'image/png', 9),
+              (5, '~/elsewhere.png', 'elsewhere.png', 'image/png', 9),
+              (6, '\(base)/offloaded.heic', 'offloaded.heic', 'image/heic', 9);
+            INSERT INTO message_attachment_join VALUES (7, 1), (7, 2), (7, 3), (7, 4), (7, 5), (7, 6), (9, 2);
+            """)
+    }
+
+    private func picture(_ id: Int, _ number: Int = 1, _ policy: Auth.MessagesRead = .full) throws -> ImageResult {
+        let db = try reader(); defer { sqlite3_close(db) }
+        return try MessageTools.picture(db, messageId: id, number: number, policy: policy, home: dir)
+    }
+
+    private func refusal(_ id: Int, _ number: Int = 1, _ policy: Auth.MessagesRead = .full) -> String {
+        do { let json = try picture(id, number, policy).json; return "no error: \(json)" } catch { return (error as? ToolError)?.message ?? "\(error)" }
+    }
+
+    func testAPictureIsChosenByMessageAndNumber() throws {
+        try addPictures()
+        let first = try picture(7)
+        XCTAssertEqual(first.json.string("name"), "one.png", "the video before it is not a picture")
+        XCTAssertEqual(first.json.int("pictures"), 5)
+        XCTAssertEqual([first.json.int("width"), first.json.int("height")], [80, 40])
+        XCTAssertEqual(try picture(7, 2).json.string("name"), "two.jpg", "a type missing from the database comes from the name")
+        XCTAssertTrue(refusal(7, 6).contains("no number 6"))
+        XCTAssertTrue(refusal(7, .min).contains("no number"))
+        XCTAssertTrue(refusal(8).contains("has no picture"))
+        XCTAssertTrue(refusal(99999).contains("No message"))
+        XCTAssertTrue(refusal(500).contains("No message"), "a group rename is not a message")
+    }
+
+    func testPicturesFollowTheReadPolicyLikeText() throws {
+        try addPictures()
+        let enrolled = Auth.MessagesRead(mode: .heartbeat, fullReadHandles: ["+15550000001"])
+        XCTAssertEqual(try picture(7, 1, enrolled).json.string("name"), "one.png")
+        XCTAssertTrue(refusal(9, 1, enrolled).contains("withheld by policy"), "one enrolled person opens nobody else")
+        XCTAssertTrue(refusal(7, 1, .heartbeat).contains("withheld by policy"))
+        XCTAssertTrue(refusal(7, 1, Auth.MessagesRead(mode: .off, fullReadHandles: ["+15550000001"])).contains("withheld by policy"))
+        XCTAssertEqual(refusal(8, 1, .heartbeat), refusal(7, 1, .heartbeat), "whether there is a picture is withheld too")
+    }
+
+    func testOnlyMessagesOwnFolderIsOpened() throws {
+        try addPictures()
+        XCTAssertTrue(refusal(7, 3).contains("outside Messages' attachments folder"), "a symlink out")
+        XCTAssertTrue(refusal(7, 4).contains("outside Messages' attachments folder"), "a path elsewhere")
+        XCTAssertTrue(refusal(7, 5).contains("is not on this Mac"))
+    }
+
+    func testABatchOrJobKeepsThePolicyAndReturnsNoPicture() throws {
+        try addPictures()
+        let enrolled = Auth.MessagesRead(mode: .heartbeat, fullReadHandles: ["+15550000001"])
+        let tool = Tool(name: "messages_picture", description: "Test", inputSchema: Schema.object(["id": Schema.integer("")])) { args in
+            try self.picture(args.int("id") ?? 0, 1, enrolled)
+        }
+        let server = MCPServer(tools: [tool] + BridgeTools.all)
+        func call(_ name: String, _ args: JSONObject) throws -> [JSONObject] {
+            var out: JSONObject?
+            server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": ["name": name, "arguments": args] as JSONObject]) { out = $0 }
+            return try XCTUnwrap(out?.object("result")?["content"] as? [JSONObject])
+        }
+        XCTAssertEqual(try call("messages_picture", ["id": 7]).last?.string("type"), "image")
+
+        let batch = try call("bridge_batch", ["calls": [["tool": "messages_picture", "arguments": ["id": 7]],
+                                                        ["tool": "messages_picture", "arguments": ["id": 9]]] as [JSONObject]])
+        XCTAssertEqual(batch.count, 1, "no image block")
+        let results = try XCTUnwrap(testPayload(batch[0].string("text") ?? "")?["results"] as? [JSONObject])
+        XCTAssertTrue(results[0].string("result")?.contains("The image was left out") == true)
+        XCTAssertTrue(results[1].string("result")?.contains("withheld by policy") == true)
+
+        let started = testPayload(try call("bridge_job", ["action": "start", "tool": "messages_picture",
+                                                          "arguments": ["id": 9]])[0].string("text") ?? "")
+        let id = try XCTUnwrap(started?.string("jobId"))
+        let job = try call("bridge_job", ["action": "result", "jobId": id, "waitSeconds": 10])
+        XCTAssertEqual(job.count, 1)
+        XCTAssertTrue(job[0].string("text")?.contains("withheld by policy") == true, "\(job)")
+    }
+
     func testWhereClauseBindsEveryTextValueInOrder() {
         let (sql, binds) = MessagesStore.whereClause(.init(handle: "555", search: "hi", chat: "chat1"))
         XCTAssertEqual(binds, ["%555%", "%hi%", "chat1"])
