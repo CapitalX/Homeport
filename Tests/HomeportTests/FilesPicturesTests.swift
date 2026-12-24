@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import ImageIO
 import XCTest
 @testable import Homeport
@@ -140,6 +141,25 @@ final class FilesPicturesTests: XCTestCase {
         XCTAssertEqual((try read("~/" + texted, policy(roots: ["~"])) as? JSONObject)?.string("text"), "meet at noon")
         XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: FilesPolicy.roots(from: ["~"], home: home),
                                           messages: .full, home: home))
+    }
+
+    /// Files attached to notes sit in the Notes store, whatever folder the note is in.
+    func testFilesInNotesFollowTheHiddenFolders() throws {
+        let attached = "Library/Group Containers/group.com.apple.notes/Accounts/A1/Media/B2/1_C3/plan.pdf"
+        let page = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: page))
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: nil, nil))
+        context.beginPDFPage(nil)
+        context.textPosition = CGPoint(x: 72, y: 72)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "secret plan")), context)
+        context.endPDFPage()
+        context.closePDF()
+        try write(page as Data, attached)
+
+        let open = try XCTUnwrap(try read("~/" + attached, policy(roots: ["~"])) as? JSONObject)
+        XCTAssertTrue(open.string("text")?.contains("secret plan") == true, "nothing is hidden: \(open)")
+        let refusal = message { try read("~/" + attached, policy(roots: ["~"], hidden: ["Journal"])) }
+        XCTAssertFalse(refusal.contains("no error"), refusal)
     }
 
     func testAnEnormousPictureIsNotDecoded() throws {
