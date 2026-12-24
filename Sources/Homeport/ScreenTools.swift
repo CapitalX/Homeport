@@ -57,7 +57,7 @@ enum ScreenTools {
             guard CGImageDestinationFinalize(out) else { break }
             if data.length <= limit { return data as Data }
         }
-        throw ToolError("The screenshot could not be encoded under \(limit / 1000) KB.")
+        throw ToolError("The picture could not be encoded under \(limit / 1000) KB.")
     }
 
     /// One display (1-based; the main one when nil), without `hidden` apps.

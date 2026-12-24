@@ -170,7 +170,7 @@ Build and sign a shortcut from an action list, fetch a public iCloud share link,
 Places, addresses and travel times through MapKit: "coffee near the office", "how long to the dentist from here", geocoding both ways. No permission prompt; needs the Mac to be online.
 
 ### 📁 Files
-List, search (Spotlight, by name or content), recent files and the text of plain-text files and PDFs — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
+List, search (Spotlight, by name or content), recent files, the text of plain-text files and PDFs, and pictures Claude can look at — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
 
 ### 🖥️ Screen
 A screenshot of the Mac, returned as an image Claude can look at. Off until you grant **Screen Recording** by hand, and a remote device also needs its own `screen` scope. Messages and Notes are left out of the picture whenever your policy withholds them.
@@ -315,9 +315,11 @@ For a long build or run, use `bridge_job` to get a background result.
 | `files_list` | List a folder inside the configured roots |
 | `files_search` | Spotlight search by name or content, inside the roots |
 | `files_recent` | Recently changed files inside the roots |
-| `files_read` | Text of a plain-text file or PDF, paged |
+| `files_read` | Text of a plain-text file or PDF, paged; a picture (JPEG, PNG, HEIC, GIF, TIFF, WebP) as an image |
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
+
+A picture needs the same `read` scope as any other file and no extra macOS permission. It is sent as a JPEG of at most 2048 px and 750 KB, without the original's metadata, so a photo does not say where it was taken. While your policy withholds Messages or Notes, pictures under `~/Library` are refused even inside a root, because those apps keep theirs there; iCloud Drive and other cloud folders stay readable. A root that contains your Photos library opens its pictures too, so name narrower folders if you don't want that. A batch or background job returns text only.
 
 ### Screen
 | Tool | Description | Scope |
