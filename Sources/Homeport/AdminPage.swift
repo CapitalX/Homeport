@@ -378,9 +378,9 @@ enum AdminPage {
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var trash = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M2.5 4h11M6 4V2.5h4V4M3.75 4l.75 9.5h7l.75-9.5M6.5 7v4M9.5 7v4"/></svg>';
-  var notes = {heartbeat: 'Who wrote, when, and from which number or contact. Never the text.',
-               full: 'Every message in full. Choose this deliberately.',
-               off: 'messages_query and messages_chats refuse.'};
+  var notes = {heartbeat: 'Who wrote, when, and from which number or contact. Never the text or the pictures.',
+               full: 'Every message in full, pictures too. Choose this deliberately.',
+               off: 'Every read refuses.'};
   var folders = [], contacts = [], groups = [], recent = [];
   var state = {hidden: [], hiddenLocal: false, mode: 'heartbeat', handles: [], messagesLocal: false,
                local: {endpoint: '', headerName: '', headerValue: ''}};

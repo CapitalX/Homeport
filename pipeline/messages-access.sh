@@ -5,12 +5,12 @@
 # nothing needs a restart.
 #
 #   ./messages-access.sh                      show the current mode and the enrolled handles
-#   ./messages-access.sh mode full            message text is returned
+#   ./messages-access.sh mode full            message text is returned, and pictures can be opened
 #   ./messages-access.sh mode heartbeat       the default: a model learns THAT someone wrote, when, from which
 #                                             number or address (and which contact, when Contacts
 #                                             knows it), and whether there was an attachment --
-#                                             never what was said
-#   ./messages-access.sh mode off             messages_query and messages_chats refuse
+#                                             never what was said or shown
+#   ./messages-access.sh mode off             messages_query, messages_chats and messages_picture refuse
 #   ./messages-access.sh allow <handle>       in heartbeat mode, this one person's messages come
 #                                             back in full (phone in E.164 form, or an email)
 #   ./messages-access.sh revoke <handle>      back to heartbeat for that person
@@ -44,9 +44,9 @@ def normalize(handle):
 def show():
     mode = section["mode"]
     meaning = {
-        "full": "message text is returned",
-        "heartbeat": "who wrote and when; text withheld except for enrolled handles",
-        "off": "messages_query and messages_chats refuse",
+        "full": "message text is returned, and pictures can be opened",
+        "heartbeat": "who wrote and when; text and pictures withheld except for enrolled handles",
+        "off": "messages_query, messages_chats and messages_picture refuse",
     }.get(mode, "UNKNOWN MODE: the bridge treats this as off")
     print(f"mode: {mode}  ({meaning})")
     handles = section["fullReadHandles"]

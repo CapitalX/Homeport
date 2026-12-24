@@ -14,7 +14,7 @@ final class CoreToolsTests: XCTestCase {
             "contacts_duplicates", "contacts_merge", "contacts_groups", "contacts_me", "contacts_vcard",
             "notes_query", "notes_read", "notes_create", "notes_append", "notes_folders",
             "notes_update", "notes_attachments",
-            "messages_query", "messages_chats", "messages_send",
+            "messages_query", "messages_chats", "messages_picture", "messages_send",
             "voicememos_list", "voicememos_transcript", "voicememos_export",
             "maps_search", "maps_geocode", "maps_directions",
             "files_list", "files_search", "files_recent", "files_read", "screen_capture",

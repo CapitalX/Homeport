@@ -1,8 +1,9 @@
 import Contacts
 import Foundation
+import UniformTypeIdentifiers
 
 enum MessageTools {
-    static let all: [Tool] = [queryTool, chatsTool, sendTool]
+    static let all: [Tool] = [queryTool, chatsTool, pictureTool, sendTool]
 
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -140,7 +141,8 @@ enum MessageTools {
 
         Group threads set `isGroup` and list `participants`, since the `chat` field is otherwise an \
         opaque id. `hasAttachments` marks a message carrying a photo, sticker or file — those often \
-        have empty `text`; `includeAttachments` adds their names, types and paths under `attachments`.
+        have empty `text`; `includeAttachments` adds their names, types and paths under `attachments`, \
+        and messages_picture shows you a photo by the message's `id`.
 
         Tapbacks come back as `reaction` ("liked", "loved", "laughed", "emphasized", "questioned", \
         "disliked", a literal emoji, or "removed-*" when withdrawn) with `reactionTo` giving the id \
@@ -268,6 +270,77 @@ enum MessageTools {
             if let note = modeNote(policy) { out["note"] = note }
             if chats.isEmpty { out["message"] = "No conversations matched." }
             return out
+        }
+    )
+
+    // MARK: - Pictures
+
+    /// Picture `number` (from 1) of one message. A picture is what somebody said,
+    /// so it follows the rule for text: withheld in heartbeat mode unless its
+    /// handle is enrolled, decided before anything about the attachments is looked at.
+    static func picture(_ db: OpaquePointer, messageId: Int, number: Int, policy: Auth.MessagesRead,
+                        home: URL = FilesPolicy.home) throws -> ImageResult {
+        guard let message = try MessagesStore.query(db, .init(rowId: messageId, limit: 1)).first else {
+            throw ToolError("No message with id \(messageId).", hint: "Use the `id` of a messages_query row.")
+        }
+        guard policy.allowsText(from: message.handle) else {
+            throw ToolError("Pictures in this conversation are withheld by policy, like its text.",
+                            hint: "On the Mac, ./pipeline/messages-access.sh allow <handle> enrolls one contact for full read.")
+        }
+        let pictures = MessagesStore.attachments(db, messageId: messageId).filter(isPicture)
+        guard number >= 1, number <= pictures.count else {
+            throw ToolError(pictures.isEmpty ? "Message \(messageId) has no picture."
+                                             : "Message \(messageId) has \(pictures.count) picture(s); there is no number \(number).")
+        }
+        let name = pictures[number - 1].name ?? "The picture"
+        // The path comes from chat.db, not from the caller, but it still may only lead into Messages' own folder.
+        guard let path = pictures[number - 1].path,
+              FileManager.default.fileExists(atPath: FilesPolicy.expand(path, home: home).path) else {
+            throw ToolError("\(name) is not on this Mac.",
+                            hint: "Messages keeps older attachments in iCloud. Open the conversation in Messages on the Mac to download it.")
+        }
+        let url = FilesPolicy.expand(path, home: home).resolvingSymlinksInPath().standardizedFileURL
+        let folder = MessagesStore.attachmentsFolder(home: home).resolvingSymlinksInPath()
+        guard FilesPolicy.isInside(url, root: folder) else {
+            throw ToolError("\(name) is stored outside Messages' attachments folder, so it was not opened.")
+        }
+        let bytes = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        guard bytes <= FilesTools.maxReadBytes else {
+            throw ToolError("\(name) is \(bytes / (1024 * 1024)) MB; pictures over \(FilesTools.maxReadBytes / (1024 * 1024)) MB are not opened.")
+        }
+        guard let result = try Pictures.result(of: url, json: ["id": messageId, "picture": number,
+                                                               "pictures": pictures.count, "name": name]) else {
+            throw ToolError("\(name) could not be opened as a picture.")
+        }
+        return result
+    }
+
+    private static func isPicture(_ file: MessagesStore.Attachment) -> Bool {
+        if let mime = file.mimeType { return mime.hasPrefix("image/") }
+        let type = file.path.flatMap { UTType(filenameExtension: ($0 as NSString).pathExtension) }
+        return type?.conforms(to: .image) ?? false
+    }
+
+    private static let pictureTool = Tool(
+        name: "messages_picture",
+        description: """
+        Look at a photo, screenshot or sticker someone sent or received in Messages, as an image. \
+        Pass the `id` of a messages_query row with `hasAttachments`; when it carries several, \
+        `picture` picks one and the result says how many `pictures` there are. Scaled down to at most \
+        \(ScreenTools.maxSide) pixels; an animation shows its first frame, and videos and other files are \
+        not pictures. Follows the same policy as message text: withheld in heartbeat mode except for \
+        handles the owner enrolled for full read. Call it directly: a batch or job returns only text.
+        """,
+        inputSchema: Schema.object([
+            "id": Schema.integer("The message: `id` from messages_query"),
+            "picture": Schema.integer("Which of its pictures, from 1 (default 1)")
+        ], required: ["id"]),
+        handler: { args in
+            let policy = try readPolicy()
+            guard let id = args.int("id") else { throw ToolError("`id` is required (a message `id` from messages_query).") }
+            return try MessagesStore.withDatabase {
+                try picture($0, messageId: id, number: args.int("picture") ?? 1, policy: policy)
+            }
         }
     )
 
