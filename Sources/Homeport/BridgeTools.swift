@@ -125,6 +125,28 @@ enum BridgeTools {
     )
 }
 
+/// What each MCP task's call needed, so a node that has lost a scope since can't
+/// read or cancel the task either (`Auth.authorize`). The SDK checks the owner.
+enum TaskScopes {
+    private static let lock = NSLock()
+    private static var tasks: [String: (caller: String?, scopes: Set<Auth.Scope>, expires: Date)] = [:]
+
+    static func record(_ taskID: String, caller: String?, scopes: Set<Auth.Scope>) {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        tasks = tasks.filter { $0.value.expires > now }
+        // No task outlives the retention, so an entry is never gone before its task.
+        tasks[taskID] = (caller, scopes, now.addingTimeInterval(JobStore.retention))
+    }
+
+    /// Empty for a task `caller` did not make: the SDK answers that as unknown.
+    static func needed(_ taskID: String, caller: String) -> Set<Auth.Scope> {
+        lock.lock(); defer { lock.unlock() }
+        guard let task = tasks[taskID], task.caller == caller else { return [] }
+        return task.scopes
+    }
+}
+
 /// The jobs `bridge_job` has started: bounded, per owner.
 ///
 /// Queued and running jobs live in memory: a durable record of a write that may
@@ -163,6 +185,8 @@ final class JobStore {
         var cancelRequested = false
         /// Set when a direct call outlived its deadline and became this job.
         var promoted = false
+        /// Runs an MCP task, which keeps its own copy of the result.
+        var forTask = false
 
         func json(withResult: Bool, now: Date = Date()) -> JSONObject {
             var out: JSONObject = [
@@ -243,15 +267,21 @@ final class JobStore {
             throw ToolError("You already have \(Self.maxPendingPerOwner) jobs queued or running. "
                             + "Wait for some to finish (action: list) before starting more.")
         }
+        // Tasks are made for the client, not asked for: their finished jobs give way to new ones.
+        if jobs.count >= Self.maxJobs,
+           let oldest = jobs.values.filter({ $0.forTask && $0.state.isFinished }).min(by: { $0.created < $1.created }) {
+            remove(oldest.id)
+        }
         guard jobs.count < Self.maxJobs else {
             throw ToolError("The job table is full (\(Self.maxJobs)). Finished jobs expire after an hour.")
         }
         return Job(id: String(UUID().uuidString.prefix(12)).lowercased(), tool: tool, owner: owner, created: Date())
     }
 
-    func create(tool: String, owner: String) throws -> (job: Job, queuedAhead: Int) {
+    func create(tool: String, owner: String, forTask: Bool = false) throws -> (job: Job, queuedAhead: Int) {
         lock.lock(); defer { lock.unlock() }
-        let job = try newJob(tool: tool, owner: owner)
+        var job = try newJob(tool: tool, owner: owner)
+        job.forTask = forTask
         jobs[job.id] = job
         return (job, jobs.values.filter { $0.state == .queued && $0.id != job.id }.count)
     }
@@ -370,9 +400,13 @@ final class JobStore {
     private func prune() {
         let cutoff = Date().addingTimeInterval(-Self.retention)
         for (id, job) in jobs where job.state.isFinished && (job.finished ?? job.created) < cutoff {
-            jobs.removeValue(forKey: id)
-            if let directory { try? FileManager.default.removeItem(at: directory.appendingPathComponent(id + ".json")) }
+            remove(id)
         }
+    }
+
+    private func remove(_ id: String) {
+        jobs.removeValue(forKey: id)
+        if let directory { try? FileManager.default.removeItem(at: directory.appendingPathComponent(id + ".json")) }
     }
 
     // MARK: - Finished jobs on disk

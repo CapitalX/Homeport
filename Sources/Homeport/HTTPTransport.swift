@@ -276,7 +276,9 @@ final class HTTPTransport {
 
         let method = msg.string("method") ?? ""
         let toolName = (msg.object("params") ?? [:]).string("name")
-        Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
+        if method != "tasks/get" {   // polled every second while a task runs
+            Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
+        }
 
         // The SDK gets the message Auth checked, re-serialized from that same
         // parse: a body with duplicate keys cannot pass the scope check as one

@@ -352,7 +352,7 @@ final class MCPServer {
         return out
     }
 
-    private static func toolResult(_ reply: JSONObject?) -> (text: String, isError: Bool) {
+    static func toolResult(_ reply: JSONObject?) -> (text: String, isError: Bool) {
         if let error = reply?.object("error") {
             return ("Error: " + (error.string("message") ?? "unknown error"), true)
         }
