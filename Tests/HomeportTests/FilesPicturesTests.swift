@@ -117,19 +117,10 @@ final class FilesPicturesTests: XCTestCase {
     }
 
     func testAnEnormousPictureIsNotDecoded() throws {
-        // A small PNG whose header claims 12000 x 12000 pixels, with the header's checksum made to match.
-        var data = try testPicture()
-        data.replaceSubrange(16..<24, with: [0, 0, 0x2E, 0xE0, 0, 0, 0x2E, 0xE0])
-        var crc: UInt32 = .max
-        for byte in data[12..<29] {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 { crc = crc & 1 == 1 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
-        }
-        crc = ~crc
-        data.replaceSubrange(29..<33, with: [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: crc >> UInt32($0)) })
-        try write(data, "Documents/bomb.png")
-        let refusal = message { try read("~/Documents/bomb.png") }
-        XCTAssertTrue(refusal.contains("megapixels"), refusal)
+        let url = documents.appendingPathComponent("diagram.png")
+        XCTAssertNoThrow(try Pictures.result(of: url, json: [:], maxPixels: 64 * 40))
+        let refusal = message { try Pictures.result(of: url, json: [:], maxPixels: 64 * 40 - 1) as Any }
+        XCTAssertTrue(refusal.contains("64 x 40 pixels, which is too large"), refusal)
     }
 
     // MARK: - Batches, jobs and scopes
