@@ -102,7 +102,7 @@ final class FilesPicturesTests: XCTestCase {
         for closed in [policy(roots: ["~"], messages: "heartbeat"), policy(roots: ["~"], messages: "off"),
                        policy(roots: ["~"], hidden: ["Journal"])] {
             for path in [attachment, note] {
-                XCTAssertTrue(message { try read("~/" + path, closed) }.contains("under ~/Library"), path)
+                XCTAssertTrue(message { try read("~/" + path, closed) }.contains("policy withholds"), path)
             }
             XCTAssertTrue(try read("~/" + cloud, closed) is ImageResult, "iCloud Drive holds ordinary files")
             XCTAssertTrue(try read("~/Documents/diagram.png", closed) is ImageResult)
@@ -112,8 +112,34 @@ final class FilesPicturesTests: XCTestCase {
         // The same folder spelled another way, where the disk ignores case.
         let respelled = "~/library/messages/attachments/ab/photo.png"
         if FileManager.default.fileExists(atPath: home.appendingPathComponent("library").path) {
-            XCTAssertTrue(message { try read(respelled, policy(roots: ["~"], messages: "heartbeat")) }.contains("under ~/Library"))
+            XCTAssertTrue(message { try read(respelled, policy(roots: ["~"], messages: "heartbeat")) }.contains("policy withholds"))
         }
+    }
+
+    /// Texted files of every kind, reached by reading, listing or a Spotlight hit.
+    func testFilesPeopleTextedFollowTheMessagesSetting() throws {
+        let texted = "Library/Messages/Attachments/ab/plan.txt"
+        try write(Data("meet at noon".utf8), texted)
+        try write(Data("a log".utf8), "Library/Logs/app.log")
+        try FileManager.default.createSymbolicLink(at: documents.appendingPathComponent("texts"),
+                                                   withDestinationURL: home.appendingPathComponent("Library/Messages"))
+        let enrolled = Auth.MessagesRead(mode: .heartbeat, fullReadHandles: ["+15550000001"])
+        for messages in [Auth.MessagesRead.heartbeat, enrolled, Auth.MessagesRead(mode: .off, fullReadHandles: [])] {
+            let roots = FilesPolicy.roots(from: ["~"], home: home)
+            // files_list, files_read and a search's `path` all resolve through here.
+            for path in ["~/" + texted, "~/Library/Messages", "~/Library/Messages/Attachments", "~/Documents/texts/Attachments"] {
+                XCTAssertTrue(message { try FilesPolicy.resolve(path, roots: roots, home: home, messages: messages) }
+                    .contains("belongs to Messages"), path)
+            }
+            XCTAssertFalse(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: roots, messages: messages, home: home))
+            XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent("Library/Logs/app.log"), roots: roots, messages: messages, home: home))
+        }
+        // A root that names the folder itself is no way in either.
+        XCTAssertTrue(message { try read("~/" + texted, policy(roots: ["~/Library/Messages"], messages: "heartbeat")) }.contains("belongs to Messages"))
+        XCTAssertEqual((try read("~/Library/Logs/app.log", policy(roots: ["~"], messages: "heartbeat")) as? JSONObject)?.string("text"), "a log")
+        XCTAssertEqual((try read("~/" + texted, policy(roots: ["~"])) as? JSONObject)?.string("text"), "meet at noon")
+        XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: FilesPolicy.roots(from: ["~"], home: home),
+                                          messages: .full, home: home))
     }
 
     func testAnEnormousPictureIsNotDecoded() throws {
