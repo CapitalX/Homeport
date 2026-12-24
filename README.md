@@ -322,7 +322,7 @@ For a long build or run, use `bridge_job` to get a background result.
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
 
-Files people texted you live in `~/Library/Messages`. Even inside a root, that folder is closed to every file tool unless `messagesRead` is `full`: it is not listed, searched or read, and enrolling one person does not open it.
+Files people texted you live in `~/Library/Messages`. Even inside a root, that folder is closed to every file tool unless `messagesRead` is `full`: it is not listed, searched or read, and enrolling one person does not open it. Files attached to notes are closed the same way while any Notes folder is hidden, because the file tools cannot tell which note a file belongs to.
 
 A picture needs the same `read` scope as any other file and no extra macOS permission. It is sent as a JPEG of at most 2048 px and 750 KB, without the original's metadata, so a photo does not say where it was taken. While your policy withholds Messages or Notes, pictures under `~/Library` are refused even inside a root, because those apps keep theirs there; iCloud Drive and other cloud folders stay readable. A root that contains your Photos library opens its pictures too, so name narrower folders if you don't want that. A batch or background job returns text only.
 

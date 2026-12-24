@@ -53,18 +53,26 @@ enum FilesPolicy {
         return false
     }
 
-    /// Files people texted sit in ~/Library/Messages. Their names and contents are what a message
-    /// said, so a root wide enough to include that folder opens it only in `full` mode; which
-    /// person a file came from is not known here, so an enrolled handle does not open it.
-    static func isWithheldMessage(_ url: URL, messages: Auth.MessagesRead, home: URL) -> Bool {
-        messages.mode != .full && isUnder(url, folder: home.appendingPathComponent("Library/Messages"))
+    /// The app `url` belongs to, when the owner's policy withholds what that app holds; nil when
+    /// it may be opened. Files people texted sit in ~/Library/Messages and files attached to notes
+    /// in the Notes containers, so a root wide enough to include those folders is no way around
+    /// `messagesRead` or `hiddenNoteFolders`. Their names count too. Which person or which note a
+    /// file came from is not known here, so one enrolled handle opens nothing and one hidden
+    /// folder closes all of Notes' files.
+    static func withheldApp(_ url: URL, policy: Auth.Policy, home: URL) -> String? {
+        func among(_ folders: String...) -> Bool {
+            folders.contains { isUnder(url, folder: home.appendingPathComponent("Library/" + $0)) }
+        }
+        if policy.messagesRead.mode != .full, among("Messages") { return "Messages" }
+        if !policy.hiddenNotes.folders.isEmpty,
+           among("Group Containers/group.com.apple.notes", "Containers/com.apple.Notes") { return "Notes" }
+        return nil
     }
 
-    /// Whether a Spotlight hit may be shown: really inside a root, and not a withheld message file.
-    static func mayShow(_ url: URL, roots: [URL], messages: Auth.MessagesRead = Auth.policy().messagesRead,
-                        home: URL = home) -> Bool {
+    /// Whether a Spotlight hit may be shown: really inside a root, and not withheld by policy.
+    static func mayShow(_ url: URL, roots: [URL], policy: Auth.Policy = Auth.policy(), home: URL = home) -> Bool {
         let real = url.resolvingSymlinksInPath()
-        return roots.contains { isInside(real, root: $0) } && !isWithheldMessage(real, messages: messages, home: home)
+        return roots.contains { isInside(real, root: $0) } && withheldApp(real, policy: policy, home: home) == nil
     }
 
     /// The real location of `path`, provided it is inside a root. For a path
@@ -72,7 +80,7 @@ enum FilesPolicy {
     /// ancestor is what gets resolved, so a symlink out of a root cannot be
     /// used as a drop point either.
     static func resolve(_ path: String, roots: [URL]? = nil, home: URL = home, mustExist: Bool = true,
-                        messages: Auth.MessagesRead = Auth.policy().messagesRead) throws -> URL {
+                        policy: Auth.Policy = Auth.policy()) throws -> URL {
         let roots = roots ?? self.roots()
         guard !roots.isEmpty else {
             throw ToolError("No file roots are configured, so the file tools are off.",
@@ -98,9 +106,10 @@ enum FilesPolicy {
                             hint: "Roots: " + roots.map(\.path).joined(separator: ", ")
                                 + ". Add a directory to filesRoots in policy.json to allow it.")
         }
-        guard !isWithheldMessage(resolved, messages: messages, home: home) else {
-            throw ToolError("\(path) belongs to Messages, and the owner's policy withholds what messages say.",
-                            hint: "On the Mac, ./pipeline/messages-access.sh mode full opens it.")
+        if let app = withheldApp(resolved, policy: policy, home: home) {
+            throw ToolError("\(path) belongs to \(app), and the owner's policy withholds files kept there.",
+                            hint: app == "Notes" ? "The notes tools cover the notes that may be seen."
+                                                 : "On the Mac, ./pipeline/messages-access.sh mode full opens it.")
         }
         return resolved
     }
@@ -341,7 +350,7 @@ enum FilesTools {
     static func read(_ args: JSONObject, policy: Auth.Policy = Auth.policy(), home: URL = FilesPolicy.home) throws -> Any {
         let path = try requireString(args, "path", "file path")
         let url = try FilesPolicy.resolve(path, roots: FilesPolicy.roots(from: policy.filesRoots, home: home), home: home,
-                                          messages: policy.messagesRead)
+                                          policy: policy)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
             throw ToolError("\(path) is a folder.", hint: "files_list lists it.")

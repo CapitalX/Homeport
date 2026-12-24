@@ -124,23 +124,22 @@ final class FilesPicturesTests: XCTestCase {
         try write(Data("a log".utf8), "Library/Logs/app.log")
         try FileManager.default.createSymbolicLink(at: documents.appendingPathComponent("texts"),
                                                    withDestinationURL: home.appendingPathComponent("Library/Messages"))
-        let enrolled = Auth.MessagesRead(mode: .heartbeat, fullReadHandles: ["+15550000001"])
-        for messages in [Auth.MessagesRead.heartbeat, enrolled, Auth.MessagesRead(mode: .off, fullReadHandles: [])] {
-            let roots = FilesPolicy.roots(from: ["~"], home: home)
+        let roots = FilesPolicy.roots(from: ["~"], home: home)
+        let enrolled = Auth.parsePolicy(["filesRoots": ["~"], "messagesRead": ["mode": "heartbeat", "fullReadHandles": ["+15550000001"]] as JSONObject])
+        for closed in [policy(roots: ["~"], messages: "heartbeat"), enrolled, policy(roots: ["~"], messages: "off")] {
             // files_list, files_read and a search's `path` all resolve through here.
             for path in ["~/" + texted, "~/Library/Messages", "~/Library/Messages/Attachments", "~/Documents/texts/Attachments"] {
-                XCTAssertTrue(message { try FilesPolicy.resolve(path, roots: roots, home: home, messages: messages) }
+                XCTAssertTrue(message { try FilesPolicy.resolve(path, roots: roots, home: home, policy: closed) }
                     .contains("belongs to Messages"), path)
             }
-            XCTAssertFalse(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: roots, messages: messages, home: home))
-            XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent("Library/Logs/app.log"), roots: roots, messages: messages, home: home))
+            XCTAssertFalse(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: roots, policy: closed, home: home))
+            XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent("Library/Logs/app.log"), roots: roots, policy: closed, home: home))
         }
         // A root that names the folder itself is no way in either.
         XCTAssertTrue(message { try read("~/" + texted, policy(roots: ["~/Library/Messages"], messages: "heartbeat")) }.contains("belongs to Messages"))
         XCTAssertEqual((try read("~/Library/Logs/app.log", policy(roots: ["~"], messages: "heartbeat")) as? JSONObject)?.string("text"), "a log")
         XCTAssertEqual((try read("~/" + texted, policy(roots: ["~"])) as? JSONObject)?.string("text"), "meet at noon")
-        XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: FilesPolicy.roots(from: ["~"], home: home),
-                                          messages: .full, home: home))
+        XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent(texted), roots: roots, policy: policy(roots: ["~"]), home: home))
     }
 
     /// Files attached to notes sit in the Notes store, whatever folder the note is in.
@@ -159,7 +158,19 @@ final class FilesPicturesTests: XCTestCase {
         let open = try XCTUnwrap(try read("~/" + attached, policy(roots: ["~"])) as? JSONObject)
         XCTAssertTrue(open.string("text")?.contains("secret plan") == true, "nothing is hidden: \(open)")
         let refusal = message { try read("~/" + attached, policy(roots: ["~"], hidden: ["Journal"])) }
-        XCTAssertFalse(refusal.contains("no error"), refusal)
+        XCTAssertTrue(refusal.contains("belongs to Notes"), refusal)
+
+        // Listing it, a Spotlight hit and Notes' other container are closed the same way.
+        let roots = FilesPolicy.roots(from: ["~"], home: home)
+        let hidden = policy(roots: ["~"], hidden: ["Journal"])
+        let cached = "Library/Containers/com.apple.Notes/Data/tmp/plan.txt"
+        try write(Data("secret plan".utf8), cached)
+        for path in ["~/Library/Group Containers/group.com.apple.notes/Accounts", "~/" + cached] {
+            XCTAssertTrue(message { try FilesPolicy.resolve(path, roots: roots, home: home, policy: hidden) }.contains("belongs to Notes"), path)
+        }
+        XCTAssertFalse(FilesPolicy.mayShow(home.appendingPathComponent(attached), roots: roots, policy: hidden, home: home))
+        XCTAssertTrue(FilesPolicy.mayShow(home.appendingPathComponent(attached), roots: roots, policy: policy(roots: ["~"]), home: home))
+        XCTAssertTrue(try read("~/Documents/diagram.png", hidden) is ImageResult, "other files stay open")
     }
 
     func testAnEnormousPictureIsNotDecoded() throws {
