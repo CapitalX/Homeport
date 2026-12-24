@@ -276,7 +276,7 @@ else
     while IFS='=' read -r cap status; do
         [[ -z "$cap" ]] && continue
         case "$status" in
-            ok*|"not probed"*) ok "$cap: $status" ;;
+            ok*|off*|"not probed"*) ok "$cap: $status" ;;
             *)                 bad "$cap: $status" ;;
         esac
     done < <(printf '%s' "$PING" | python3 -c "

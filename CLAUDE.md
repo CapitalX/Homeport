@@ -19,7 +19,7 @@ swift test --filter UntrustedTests/testEveryRegisteredToolIsClassified   # one t
 BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./pipeline/selftest.sh   # end-to-end — RUN FROM ANOTHER TAILNET NODE (prints its own totals)
 BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/update/delete
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
-./pipeline/add-device.sh <node> [read,write,message,destroy]   # enroll a tailnet device (default: read)
+./pipeline/add-device.sh <node> [read,write,message,screen,destroy]   # enroll a tailnet device (default: read)
 ./pipeline/messages-access.sh [mode full|heartbeat|off | allow <handle> | revoke <handle>]   # how much of Messages a model may read; no restart
 bin/Homeport.app/Contents/MacOS/Homeport policy show|hide-folder|unhide-folder|messages|files-root|local ...   # every policy.json edit, validated; `policy help`
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
@@ -90,7 +90,7 @@ both define `Tool`, `Version` and `HTTPRequest`: in a file that imports `MCP`, w
 
 ### Request lifecycle — the chokepoint
 
-Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That single exit is where every guard is applied: callers pass the *raw* outcome (a result, an idempotency replay, or an error message), and `respondTool` runs `NoteGuard.filter` on results and replays, `NoteGuard.scrubError` on errors, then the audit record and the `Untrusted` envelope on everything. Earlier versions built responses at five exits and the error paths bypassed `NoteGuard` — a real leak, since an untargeted `notes_query` error listed every folder name. **Add a new exit and it inherits the guards by construction — do not build a `content` block anywhere else.**
+Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That single exit is where every guard is applied: callers pass the *raw* outcome (a result, an idempotency replay, or an error message), and `respondTool` runs `NoteGuard.filter` on results and replays, `NoteGuard.scrubError` on errors, then the audit record and the `Untrusted` envelope on everything. Earlier versions built responses at five exits and the error paths bypassed `NoteGuard` — a real leak, since an untargeted `notes_query` error listed every folder name. **Add a new exit and it inherits the guards by construction — do not build a `content` block anywhere else.** A picture is no exception: the handler returns an `ImageResult`, and `respondTool` appends the image block after the fenced text and `Untrusted.imageNotice`. Batches and jobs carry text only and say the image was left out.
 
 Order inside `handleToolCall`: strip `idempotencyKey` and `fields` → idempotency replay (cache slot per caller; same key with another tool or other arguments is an error) → unknown-argument rejection → handler → `respondTool`. Inside `respondTool`: `NoteGuard.filter` (results, replays) or `NoteGuard.scrubError` (errors) → record idempotency (fresh successes only) → `Projection.apply` (`fields`, after the guard so it can never widen it) → audit → envelope. A `ToolError` may carry a `hint`; it is rendered on a `Hint:` line only when the guard left the message intact. `MCPServer.init` injects `idempotencyKey` into every mutating schema, `fields` into every `Projection.tools` schema, and derives MCP annotations from `Auth` for every tool.
 
@@ -130,6 +130,7 @@ tracked by the same watchdog. Ping reports `warm` and `notesLane` without waitin
 | `NoteGuard` | `NoteGuard.swift` | may this Notes folder be *seen at all* (`hiddenNoteFolders`: left out of listings, "not found" on every read and write, never named in an error; `requireVisible` runs before any id-targeted Apple Event and `NoteFolders` drops hidden folders from the tree). The former `readBlockedNoteFolders` (write-only) is folded in and read as hidden. | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
 | `Admin` | `Admin.swift`, `AdminPage.swift` | the settings page at `/admin`: same identity headers, plus the `admin` scope (`Auth.authorizeAdmin`); POSTs need a same-origin `Origin` and JSON. Not a tool, so no model has a route to it. Writes go through `PolicyFile`, like the `policy` subcommand; audited by shape only | HTTP only |
+| `ScreenTools.hiddenApps` | `ScreenTools.swift` | which apps are left out of a screenshot, so it is no way around `messagesRead` or `hiddenNoteFolders`. The macOS Screen Recording grant is the on switch (never requested by `--grant`); over HTTP the `screen` scope comes on top | every transport; a guardrail, not a boundary |
 | recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
 

@@ -1,4 +1,5 @@
 import Contacts
+import CoreGraphics
 import CReminderKit
 import EventKit
 import Foundation
@@ -59,6 +60,7 @@ enum DiagnosticTools {
             capabilities["shortcuts"] = FileManager.default.isExecutableFile(atPath: "/usr/bin/shortcuts")
                 ? "ok (shortcuts CLI available)" : "unavailable (shortcuts CLI missing)"
             capabilities["maps"] = "ok (no grant needed; requires network)"
+            capabilities["screen"] = CGPreflightScreenCaptureAccess() ? "ok" : "off (Screen Recording not granted)"
             // Groups/sections/tags/subtasks: ReminderKit for writes (a class check, no store opened),
             // the Reminders database (Full Disk Access) for reads.
             let structureDB = (try? FileManager.default.contentsOfDirectory(atPath: RemindersDatabase.storesDirectory.path)) != nil
@@ -138,6 +140,6 @@ enum Version {
     /// The response-shape version, separate from the release version. Raise it
     /// in the pull request that changes a response SHAPE in a way a client could
     /// notice: a new field, a renamed key, a different truncation contract.
-    static let payload = 13
+    static let payload = 14
     static var toolCount: Int { MCPServer.registeredToolCount }
 }
