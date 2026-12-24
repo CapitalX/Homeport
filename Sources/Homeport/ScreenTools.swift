@@ -31,12 +31,14 @@ enum ScreenTools {
     static let maxBytes = 750_000
 
     /// Apps left out of the picture because policy already withholds what they
-    /// show: Messages (and the banners that quote it) unless its read mode is
-    /// `full`, and Notes while any folder is hidden.
+    /// show: Messages unless its read mode is `full`, Notes while any folder is
+    /// hidden, and with either one the two places that repeat them:
+    /// Notification Center (banners and widgets) and iPhone Mirroring.
     static func hiddenApps(messages: Auth.MessagesRead, notes: Auth.HiddenNotes) -> Set<String> {
         var out = Set<String>()
-        if messages.mode != .full { out.formUnion(["com.apple.MobileSMS", "com.apple.notificationcenterui"]) }
+        if messages.mode != .full { out.insert("com.apple.MobileSMS") }
         if !notes.folders.isEmpty { out.insert("com.apple.Notes") }
+        if !out.isEmpty { out.formUnion(["com.apple.notificationcenterui", "com.apple.ScreenContinuity"]) }
         return out
     }
 

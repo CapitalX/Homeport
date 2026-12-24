@@ -66,14 +66,15 @@ final class ScreenToolsTests: XCTestCase {
     // MARK: - What is left out of the picture
 
     func testAppsThatPolicyWithholdsAreLeftOut() {
+        let repeats: Set<String> = ["com.apple.notificationcenterui", "com.apple.ScreenContinuity"]
         XCTAssertEqual(ScreenTools.hiddenApps(messages: .full, notes: .none), [])
         for mode in [Auth.MessagesRead.Mode.heartbeat, .off] {
             let messages = Auth.MessagesRead(mode: mode, fullReadHandles: ["+15550000001"])
             XCTAssertEqual(ScreenTools.hiddenApps(messages: messages, notes: .none),
-                           ["com.apple.MobileSMS", "com.apple.notificationcenterui"], "one readable person does not open the app")
+                           repeats.union(["com.apple.MobileSMS"]), "one readable person does not open the app")
         }
         let notes = Auth.HiddenNotes(folders: ["Journal"])
-        XCTAssertEqual(ScreenTools.hiddenApps(messages: .full, notes: notes), ["com.apple.Notes"])
+        XCTAssertEqual(ScreenTools.hiddenApps(messages: .full, notes: notes), repeats.union(["com.apple.Notes"]))
     }
 
     // MARK: - The image block
