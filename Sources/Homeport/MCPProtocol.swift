@@ -26,7 +26,14 @@ enum MCPProtocol {
     /// with empty lists for clients that ask anyway.
     static func makeServer(engine: MCPServer) async throws -> Server {
         let server = Server(name: "homeport", version: Version.current, capabilities: [.tools])
-        let tools = try decode(ListTools.Result.self, from: ["tools": engine.advertisedTools])
+        await server.serveTasks(with: makeTasks())
+        let advertised = engine.advertisedTools.map { tool -> JSONObject in
+            guard slowTools.contains(tool.string("name") ?? "") else { return tool }
+            var out = tool
+            out["execution"] = ["taskSupport": "optional"]
+            return out
+        }
+        let tools = try decode(ListTools.Result.self, from: ["tools": advertised])
         let noResources = try decode(ListResources.Result.self, from: ["resources": [Any]()])
         let noTemplates = try decode(ListResourceTemplates.Result.self, from: ["resourceTemplates": [Any]()])
         await server.setHandler(for: ListTools.self) { _, _ in tools }
@@ -42,25 +49,96 @@ enum MCPProtocol {
 
     /// One `tools/call`, through `MCPServer.dispatch` exactly as the old
     /// transports sent it: same message, same caller, same progress sink.
+    ///
+    /// `runAsTask` runs the work inline, as always, unless the tool is one of
+    /// `slowTools` and the client takes tasks. A task's work is a background job:
+    /// the job budget, cancel and stored result are `bridge_job`'s, and a client
+    /// that lost the task's id still finds the job there.
     static func call(_ engine: MCPServer, _ params: CallTool.Parameters,
                      _ context: Server.HandlerContext) async throws -> CallTool.Result {
         let (caller, shortcuts) = try caller(of: context)
+        return try await context.runAsTask { task in
+            try await run(engine, params, caller: caller, shortcuts: shortcuts, task)
+        }
+    }
+
+    private static func run(_ engine: MCPServer, _ params: CallTool.Parameters, caller: String?,
+                            shortcuts: ShortcutAccess.Context?, _ task: TaskContext) async throws -> CallTool.Result {
+        var call = try jsonObject(params)
+        let owner = Self.owner(caller, shortcuts)
+        var job: String?
+        if let id = task.taskID {
+            TaskScopes.record(id, caller: caller, scopes: Auth.requiredScopes(
+                forTool: params.name, arguments: MCPServer.arguments(in: call)))
+            // A full job table must not fail a call that would have worked: it then keeps the direct deadline.
+            job = (try? JobStore.shared.create(tool: params.name, owner: owner, forTask: true))?.job.id
+            // The engine reports progress only for a token; a task shows it in its status either way.
+            var meta = call.object("_meta") ?? [:]
+            if meta["progressToken"] == nil { meta["progressToken"] = id }
+            call["_meta"] = meta
+            await task.setStatusMessage(job.map { "Working (background job \($0))" } ?? "Working")
+        }
         let msg: JSONObject = [
             "jsonrpc": "2.0",
-            "id": String(describing: context.requestID),
+            "id": String(describing: task.handlerContext.requestID),
             "method": "tools/call",
-            "params": try jsonObject(params)
+            "params": call
         ]
-        let progress = ProgressRelay(context)
-        let reply: JSONObject? = await withCheckedContinuation { continuation in
-            let once = Once()
-            engine.dispatch(msg, caller: caller, shortcutContext: shortcuts,
-                            notify: { progress.send($0) }) { reply in
-                if once.claim() { continuation.resume(returning: reply) }
+        let jobID = job
+        let progress = ProgressRelay(task)
+        let reply: JSONObject? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let once = Once()
+                engine.dispatch(msg, caller: caller, shortcutContext: shortcuts, job: jobID,
+                                notify: { progress.send($0) },
+                                beforeStart: { jobID.map { JobStore.shared.markRunning($0) } ?? true }) { reply in
+                    if once.claim() { continuation.resume(returning: reply) }
+                }
             }
+        } onCancel: {
+            // `tasks/cancel`, or the task expired. An ordinary call has no job and runs on, as before.
+            if let jobID { _ = try? JobStore.shared.cancel(jobID, owner: owner) }
         }
         await progress.finish()
+        if let jobID {
+            guard let reply else { throw CancellationError() }   // cancelled before its turn came
+            let (text, isError) = MCPServer.toolResult(reply)
+            JobStore.shared.finish(jobID, text: text, isError: isError)
+        }
         return try result(from: reply)
+    }
+
+    // MARK: - Tasks
+
+    /// The tools that may run as tasks: the ones whose work can outlast a direct
+    /// call's deadline. Not every tool, because at 2026-07-28 the server decides
+    /// and a client waits out a poll interval for each task's result.
+    static let slowTools: Set<String> = [
+        "bridge_batch", "reminders_bulk_create", "reminders_bulk_update", "reminders_bulk_delete",
+        "shortcuts_run", "shortcuts_build"
+    ]
+
+    /// The limits and the owner are the job store's: a task is visible only to the
+    /// caller that made it (same node, same bearer token), like its job. No status
+    /// notifications: every device shares the one HTTP server, and clients poll.
+    private static func makeTasks() -> TaskManager {
+        TaskManager(
+            configuration: [
+                .defaultTimeToLive(.seconds(JobStore.retention)),
+                .maximumTimeToLive(.seconds(JobStore.retention)),
+                .maximumActiveTasks(JobStore.maxJobs),
+                .maximumActiveTasksPerPrincipal(JobStore.maxPendingPerOwner),
+                .sendsStatusNotifications(false)
+            ],
+            principal: PrincipalResolver { context in
+                guard let who = try? Self.caller(of: context) else { return nil }
+                return Self.owner(who.0, who.1)
+            })
+    }
+
+    /// The slot `bridge_job` files this caller's jobs under.
+    private static func owner(_ caller: String?, _ shortcuts: ShortcutAccess.Context?) -> String {
+        ShortcutAccess.with(shortcuts ?? .localOrNode(caller)) { BridgeTools.owner(caller) }
     }
 
     /// Who is calling. stdio carries no HTTP request: that is the local user, as
@@ -340,17 +418,21 @@ actor StdioSession: TransportWrapper {
     }
 }
 
-/// Orders progress reports and sends them through the SDK before the result.
+/// Orders progress reports and sends them through the SDK before the result. A
+/// task also shows the latest one as its status, which is what clients display.
 private final class ProgressRelay: @unchecked Sendable {
     private let continuation: AsyncStream<(Double, Double?, String?)>.Continuation
     private let task: Task<Void, Never>
 
-    init(_ context: Server.HandlerContext) {
+    init(_ call: TaskContext) {
         let (stream, continuation) = AsyncStream<(Double, Double?, String?)>.makeStream()
         self.continuation = continuation
         task = Task {
-            for await report in stream {
-                try? await context.reportProgress(report.0, total: report.1, message: report.2)
+            for await (done, total, message) in stream {
+                try? await call.reportProgress(done, total: total, message: message)
+                guard call.isTask else { continue }
+                await call.setStatusMessage("\(Int(done))" + (total.map { " of \(Int($0))" } ?? "") + " done"
+                                            + (message.map { " (\($0))" } ?? ""))
             }
         }
     }

@@ -350,6 +350,8 @@ A screenshot shows whatever is open. The Messages app is left out unless `messag
 
 A direct read that outlives its 15-second deadline is **promoted** to a job instead of being thrown away: the timeout reply names the `jobId`, the work keeps running on its lane, and `bridge_job result` returns what it produced. Over HTTP, finished jobs are also written to `~/Library/Application Support/homeport/jobs/` so a watchdog restart does not lose a long batch's answer. On stdio, a call that carries a `progressToken` receives `notifications/progress` lines from bulk tools and batches.
 
+**MCP tasks.** For a client that supports MCP tasks, `bridge_batch`, the `reminders_bulk_*` tools, `shortcuts_run` and `shortcuts_build` run as tasks: the call answers at once, the client shows progress such as `3 of 25 done`, and the work gets 20 minutes instead of the direct deadline. Over HTTP the work goes on if the connection drops, and the client reads the result when it is back, for up to an hour. Over stdio the server ends with its client, and so do its tasks. A task is a background job, so `bridge_job list` shows it too. Only the device that started a task can read or cancel it, and only while it still holds the scopes the call needed. Other clients get the direct answer, as before. In Codex, tasks need its `mcp_2026_07_28` feature, which is off by default in 0.180.0.
+
 A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
 `idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
 of the tool it runs, so a read-only node can batch reads and nothing else. Each nested call uses its domain's lane;

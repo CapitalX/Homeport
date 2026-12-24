@@ -419,9 +419,21 @@ enum Auth {
             return
         default: break
         }
-        guard method == "tools/call" else { return }
-
         let params = msg.object("params") ?? [:]
+        guard method == "tools/call" else {
+            // `tasks/get`, `tasks/result`, `tasks/cancel` name one task, `subscriptions/listen` a list. Reading a
+            // task gives its call's result, so it needs the scopes the call needed, now and not only back then.
+            let ids = [params.string("taskId")].compactMap { $0 }
+                + (params.object("notifications")?.stringArray("taskIds") ?? [])
+            let missing = ids.reduce(into: Set<Scope>()) { $0.formUnion(TaskScopes.needed($1, caller: entry.node)) }
+                .subtracting(scopes).map(\.rawValue).sorted()
+            guard missing.isEmpty else {
+                throw Denial(status: 403, message: "Node '\(entry.node)' lacks a scope this task's call needs: "
+                             + missing.joined(separator: ", ") + ".")
+            }
+            return
+        }
+
         let name = params.string("name") ?? ""
         let missing = requiredScopes(forTool: name, arguments: params.object("arguments") ?? [:])
             .subtracting(scopes).map(\.rawValue).sorted()
