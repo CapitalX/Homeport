@@ -36,7 +36,7 @@ final class FilesPicturesTests: XCTestCase {
     }
 
     private func message(_ body: () throws -> Any) -> String {
-        do { return "no error: \(try body())" } catch { return (error as? ToolError)?.message ?? "\(error)" }
+        do { let value = try body(); return "no error: \(value)" } catch { return (error as? ToolError)?.message ?? "\(error)" }
     }
 
     // MARK: - What comes back
@@ -45,7 +45,7 @@ final class FilesPicturesTests: XCTestCase {
         // Stored on its side (orientation 6), with a location, as a phone does.
         try write(try testPicture(3000, 1500, type: "public.jpeg", properties: [
             kCGImagePropertyOrientation: 6,
-            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 1.5, kCGImagePropertyGPSLatitudeRef: "N"]
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 1.5, kCGImagePropertyGPSLatitudeRef: "N"] as [CFString: Any]
         ]), "Documents/photo.jpg")
         let photo = try XCTUnwrap(try read("~/Documents/photo.jpg") as? ImageResult)
         XCTAssertEqual(photo.mimeType, "image/jpeg")
@@ -150,7 +150,7 @@ final class FilesPicturesTests: XCTestCase {
 
         let batch = try call("bridge_batch", ["calls": [
             ["tool": "files_read", "arguments": ["path": "~/Documents/diagram.png"]],
-            ["tool": "files_read", "arguments": ["path": "~/Secrets/private.png"]]]])
+            ["tool": "files_read", "arguments": ["path": "~/Secrets/private.png"]]] as [JSONObject]])
         XCTAssertEqual(batch.count, 1, "no image block")
         let results = try XCTUnwrap(testPayload(batch[0].string("text") ?? "")?["results"] as? [JSONObject])
         XCTAssertTrue(results[0].string("result")?.contains("The image was left out") == true)
