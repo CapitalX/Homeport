@@ -111,7 +111,7 @@ final class ScreenToolsTests: XCTestCase {
 
     func testOneAppNeedsTheSameScopeAndIsAudited() {
         XCTAssertEqual(Auth.requiredScopes(forTool: "bridge_batch", arguments: [
-            "calls": [["tool": "screen_capture", "arguments": ["app": "Safari"]]]]), [.read, .screen])
+            "calls": [["tool": "screen_capture", "arguments": ["app": "Safari"]]] as [JSONObject]]), [.read, .screen])
         XCTAssertEqual(AuditLog.detail(tool: "screen_capture", args: ["app": "Safari"])["app"] as? String, "Safari")
     }
 
