@@ -77,6 +77,44 @@ final class ScreenToolsTests: XCTestCase {
         XCTAssertEqual(ScreenTools.hiddenApps(messages: .full, notes: notes), repeats.union(["com.apple.Notes"]))
     }
 
+    // MARK: - One app
+
+    func testAnAppIsFoundByNameOrIdentifierAndAWithheldOneIsRefused() throws {
+        let open = [(name: "Safari", bundle: "com.apple.Safari"), (name: "Nachrichten", bundle: "com.apple.MobileSMS"),
+                    (name: "Preview", bundle: "com.apple.Preview")]
+        func find(_ wanted: String, _ hidden: Set<String>) throws -> String {
+            try ScreenTools.bundle(for: wanted, among: open, hidden: hidden)
+        }
+        func refusal(_ wanted: String, _ hidden: Set<String>) -> ToolError? {
+            do { _ = try find(wanted, hidden); return nil } catch { return error as? ToolError }
+        }
+        XCTAssertEqual(try find("safari", []), "com.apple.Safari")
+        XCTAssertEqual(try find("COM.APPLE.PREVIEW", []), "com.apple.Preview")
+        XCTAssertEqual(try find("Nachrichten", []), "com.apple.MobileSMS")
+
+        // Refused by identifier, so the name the system language gives it does not matter.
+        let hidden = ScreenTools.hiddenApps(messages: .heartbeat, notes: .none)
+        for name in ["Nachrichten", "nachrichten", "com.apple.mobilesms"] {
+            XCTAssertTrue(refusal(name, hidden)?.message.contains("withheld") == true, name)
+        }
+        let missing = try XCTUnwrap(refusal("Mail", hidden))
+        XCTAssertTrue(missing.message.contains("no window on screen"))
+        XCTAssertEqual(missing.hint, "Open now: Preview, Safari.", "a withheld app is not offered")
+    }
+
+    func testAnAppAndADisplayAreNotCombined() throws {
+        let tool = try XCTUnwrap(ScreenTools.all.first)
+        XCTAssertThrowsError(try tool.handler(["app": "Safari", "display": 1])) {
+            XCTAssertTrue(($0 as? ToolError)?.message.contains("not both") == true)
+        }
+    }
+
+    func testOneAppNeedsTheSameScopeAndIsAudited() {
+        XCTAssertEqual(Auth.requiredScopes(forTool: "bridge_batch", arguments: [
+            "calls": [["tool": "screen_capture", "arguments": ["app": "Safari"]]] as [JSONObject]]), [.read, .screen])
+        XCTAssertEqual(AuditLog.detail(tool: "screen_capture", args: ["app": "Safari"])["app"] as? String, "Safari")
+    }
+
     // MARK: - The image block
 
     func testThePictureFollowsItsFencedTextAndAWarning() throws {
