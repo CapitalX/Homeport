@@ -270,7 +270,7 @@ final class MessagesStoreTests: XCTestCase {
     }
 
     private func refusal(_ id: Int, _ number: Int = 1, _ policy: Auth.MessagesRead = .full) -> String {
-        do { return "no error: \(try picture(id, number, policy).json)" } catch { return (error as? ToolError)?.message ?? "\(error)" }
+        do { let json = try picture(id, number, policy).json; return "no error: \(json)" } catch { return (error as? ToolError)?.message ?? "\(error)" }
     }
 
     func testAPictureIsChosenByMessageAndNumber() throws {
@@ -320,7 +320,7 @@ final class MessagesStoreTests: XCTestCase {
         XCTAssertEqual(try call("messages_picture", ["id": 7]).last?.string("type"), "image")
 
         let batch = try call("bridge_batch", ["calls": [["tool": "messages_picture", "arguments": ["id": 7]],
-                                                        ["tool": "messages_picture", "arguments": ["id": 9]]]])
+                                                        ["tool": "messages_picture", "arguments": ["id": 9]]] as [JSONObject]])
         XCTAssertEqual(batch.count, 1, "no image block")
         let results = try XCTUnwrap(testPayload(batch[0].string("text") ?? "")?["results"] as? [JSONObject])
         XCTAssertTrue(results[0].string("result")?.contains("The image was left out") == true)
