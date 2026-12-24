@@ -217,7 +217,7 @@ subset of that schema), so reading and acting share one mental model.
 
 `PolicyFile` is the only code that writes policy.json (the `policy` subcommand and `/admin` both use it); it keeps keys it does not know, writes atomically at 0600, and `Auth.parsePolicy` stays the only reader. `localModel` (`endpoint`, `headerName`, `headerValue`) and the two `local` flags are saved and reported, never acted on.
 
-`FilesPolicy` is the boundary for `files_*` and `voicememos_export`: resolve every path through `FilesPolicy.resolve` (tilde, `..`, symlinks, non-existent destinations via their nearest existing ancestor) and never touch the filesystem from a path a caller supplied directly.
+`FilesPolicy` is the boundary for `files_*` and `voicememos_export`: resolve every path through `FilesPolicy.resolve` (tilde, `..`, symlinks, non-existent destinations via their nearest existing ancestor) and never touch the filesystem from a path a caller supplied directly. A picture also has to pass `FilesTools.isWithheldPicture`: a root that reaches into `~/Library` is no way around `messagesRead` or `hiddenNoteFolders`. Picture files are decoded only by `Pictures.result`, which drops their metadata.
 
 Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_RAW` (suppress the untrusted envelope for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_PRETTY_JSON=1` (indented results; compact is the default), `HOMEPORT_STRUCTURED_CONTENT=1` (also return `structuredContent`; off because it doubles payloads and the fence only guards the text block, so an untrusted result is wrapped as `{untrusted, data}`).
 
