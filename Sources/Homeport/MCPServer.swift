@@ -41,7 +41,7 @@ final class MCPServer {
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all
             + MessageTools.all + ShortcutsTools.all + MapsTools.all + FilesTools.all
-            + DiagnosticTools.all + BridgeTools.all)
+            + ScreenTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool and `fields` on
         // every list tool, and derive the MCP annotations from the scope tables.
         //
@@ -54,7 +54,7 @@ final class MCPServer {
         let all = raw.map { tool -> Tool in
             var schema = tool.inputSchema
             var props = schema.object("properties") ?? [:]
-            if Auth.requiredScope(forTool: tool.name) != .read || Auth.actionScopes[tool.name] != nil {
+            if !Auth.requiredScope(forTool: tool.name).isReadOnly || Auth.actionScopes[tool.name] != nil {
                 props["idempotencyKey"] = Schema.string(
                     "Optional. Replaying the same key returns the ORIGINAL result with replayed:true "
                     + "instead of writing again, so a timed-out call can be retried safely. "
@@ -83,7 +83,7 @@ final class MCPServer {
     static func annotations(for name: String, schema: JSONObject) -> JSONObject {
         func rank(_ s: Auth.Scope) -> Int {
             switch s {
-            case .read: return 0; case .write: return 1; case .message, .run: return 2; case .destroy: return 3
+            case .read, .screen: return 0; case .write: return 1; case .message, .run: return 2; case .destroy: return 3
             case .admin: return 4   // never on a tool; see CoreToolsTests
             }
         }
@@ -95,9 +95,9 @@ final class MCPServer {
             .joined(separator: " ")
         return [
             "title": title,
-            "readOnlyHint": worst == .read,
+            "readOnlyHint": worst.isReadOnly,
             "destructiveHint": worst == .destroy || worst == .message || worst == .run || confirms,
-            "idempotentHint": worst == .read,
+            "idempotentHint": worst.isReadOnly,
             // Maps and sending reach beyond this Mac's own data.
             "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_") || name == "messages_send"
         ]
@@ -140,7 +140,7 @@ final class MCPServer {
                 let params = msg.object("params") ?? [:]
                 let name = params.string("name") ?? ""
                 let args = Self.arguments(in: params)
-                let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
+                let mutating = !Auth.requiredScopes(forTool: name, arguments: args).allSatisfy(\.isReadOnly)
                 var message = notesMessage ?? "TIMEOUT: Call exceeded its deadline. Try again in a moment."
                 if didStart && mutating {
                     message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
@@ -239,7 +239,7 @@ final class MCPServer {
             fields = args.stringArray("fields")
             args.removeValue(forKey: "fields")
         }
-        let mutating = Auth.requiredScope(forTool: name, arguments: args) != .read
+        let mutating = !Auth.requiredScope(forTool: name, arguments: args).isReadOnly
 
         // Recheck before replay as well as execution: revoked callers cannot read cached output.
         if name == "shortcuts_run" {
@@ -357,8 +357,13 @@ final class MCPServer {
             return ("Error: " + (error.string("message") ?? "unknown error"), true)
         }
         guard let result = reply?.object("result") else { return ("Error: no response", true) }
-        return ((result["content"] as? [JSONObject])?.first?.string("text") ?? "",
-                result.bool("isError") ?? false)
+        let content = result["content"] as? [JSONObject] ?? []
+        var text = content.first?.string("text") ?? ""
+        // Batches and jobs carry text (and jobs are kept on disk), so say the picture is gone.
+        if content.contains(where: { $0.string("type") == "image" }) {
+            text += "\n[The image was left out: a batch or job returns text only. Call the tool directly to see it.]"
+        }
+        return (text, result.bool("isError") ?? false)
     }
 
     private func batch(_ args: JSONObject, caller: String?) throws -> Any {
@@ -472,7 +477,7 @@ final class MCPServer {
 
     /// What a tool call produced, before any guard has seen it.
     private enum ToolOutcome {
-        /// A fresh handler result.
+        /// A fresh handler result; an `ImageResult` carries a picture beside its JSON.
         case result(Any)
         /// A stored result served for a repeated `idempotencyKey`.
         case replayed(Any)
@@ -508,9 +513,11 @@ final class MCPServer {
         let text: String
         let isError: Bool
         var structured: Any?
+        var picture: ImageResult?
         switch outcome {
         case .result(let raw):
-            var value = NoteGuard.filter(tool: tool, args: args, value: raw)
+            picture = raw as? ImageResult
+            var value = NoteGuard.filter(tool: tool, args: args, value: picture?.json ?? raw)
             if let idempotencyKey {
                 Idempotency.record(key: idempotencyKey, tool: tool, caller: caller, args: args,
                                    result: value)
@@ -550,10 +557,12 @@ final class MCPServer {
                         outcome: isError ? "error" : "ok",
                         ms: Int(Date().timeIntervalSince(started) * 1000),
                         detail: AuditLog.detail(tool: tool, args: args))
-        var result: JSONObject = [
-            "content": [["type": "text", "text": Untrusted.envelope(tool: tool, text: text)]],
-            "isError": isError
-        ]
+        var content: [JSONObject] = [["type": "text", "text": Untrusted.envelope(tool: tool, text: text)]]
+        if let picture {
+            if let notice = Untrusted.imageNotice(tool: tool) { content.append(["type": "text", "text": notice]) }
+            content.append(["type": "image", "data": picture.image.base64EncodedString(), "mimeType": picture.mimeType])
+        }
+        var result: JSONObject = ["content": content, "isError": isError]
         if Self.structuredContent, let structured = structured as? JSONObject {
             if case .trusted = Untrusted.trust(forTool: tool) {
                 result["structuredContent"] = structured

@@ -249,7 +249,7 @@ final class CallDispatcher {
     }
 
     func budget(tool: String, arguments: JSONObject = [:]) -> TimeInterval {
-        Auth.requiredScopes(forTool: tool, arguments: arguments) == [.read] ? readBudget : writeBudget
+        Auth.requiredScopes(forTool: tool, arguments: arguments).allSatisfy(\.isReadOnly) ? readBudget : writeBudget
     }
 
     /// `unavailable` builds the reply for a call that missed its deadline:

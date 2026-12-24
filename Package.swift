@@ -44,6 +44,8 @@ let package = Package(
                 .linkedFramework("CoreLocation"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("PDFKit"),
+                // Screenshots; this one needs the Screen Recording grant.
+                .linkedFramework("ScreenCaptureKit"),
                 .linkedLibrary("sqlite3")
             ]
         ),

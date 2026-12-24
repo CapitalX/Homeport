@@ -22,8 +22,12 @@ enum Auth {
         case write    // create/update, and deleting one item
         case message  // send an iMessage (outward-facing, so it stands alone)
         case run      // execute an allowlisted shortcut; never implied by write
+        case screen   // see this Mac's screen, which can show anything; never implied by read
         case destroy  // delete or merge a whole calendar, list or contact; bulk deletes
         case admin    // the /admin settings page: edit policy.json itself. Never granted by a tool.
+
+        /// Changes nothing: gets the read deadline, and needs no idempotencyKey.
+        var isReadOnly: Bool { self == .read || self == .screen }
     }
 
     /// What `add-device.sh` grants when no scopes are given. Read-only: every
@@ -84,6 +88,9 @@ enum Auth {
         // Read-only inside policy.json's filesRoots (FilesPolicy fails closed).
         "files_list": .read,           "files_search": .read,
         "files_recent": .read,         "files_read": .read,
+
+        // A picture of whatever is open, so it has its own scope.
+        "screen_capture": .screen,
 
         // Both are .read for themselves; what they RUN is checked per nested
         // call by `requiredScopes`, so a read-only node can batch reads and

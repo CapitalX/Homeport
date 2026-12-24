@@ -278,7 +278,7 @@ else
         # Policy the owner chose, not a grant: every value is healthy.
         case "$cap" in files|hiddenNoteFolders|localModel|messagesRead) ok "$cap: $status"; continue ;; esac
         case "$status" in
-            ok*|"not probed"*) ok "$cap: $status" ;;
+            ok*|off*|"not probed"*) ok "$cap: $status" ;;
             *)                 bad "$cap: $status" ;;
         esac
     done < <(printf '%s' "$PING" | python3 -c "

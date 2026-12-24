@@ -172,6 +172,9 @@ Places, addresses and travel times through MapKit: "coffee near the office", "ho
 ### 📁 Files
 List, search (Spotlight, by name or content), recent files and the text of plain-text files and PDFs — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
 
+### 🖥️ Screen
+A screenshot of the Mac, returned as an image Claude can look at. Off until you grant **Screen Recording** by hand, and a remote device also needs its own `screen` scope. Messages and Notes are left out of the picture whenever your policy withholds them.
+
 ## 🛠️ Available Tools
 
 `bridge_ping` reports the live tool count as `toolCount`. Every tool is schema-validated; unknown arguments are rejected with the accepted list rather than silently ignored. Every list tool takes `fields` (the keys to return per row, `id` always kept), every mutating tool takes `idempotencyKey`, and `tools/list` carries MCP annotations (`readOnlyHint`, `destructiveHint`) derived from the same scope tables the server enforces. Date arguments accept ISO 8601 with an offset, `2026-03-01T09:00` / `2026-03-01 09:00` in the server's zone (reported by `bridge_ping` as `timeZone`), or a bare `2026-03-01`.
@@ -316,6 +319,17 @@ For a long build or run, use `bridge_job` to get a background result.
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
 
+### Screen
+| Tool | Description | Scope |
+|---|---|---|
+| `screen_capture` | Screenshot of one display, returned as a JPEG image (longest side 2048 px, under 1 MB) | `screen` |
+
+To turn it on: **System Settings → Privacy & Security → Screen & System Audio Recording**, click **+**, choose `bin/Homeport.app`, and restart the bridge (`launchctl kickstart -k gui/$(id -u)/dev.homeport.bridge`). `--grant` does not ask for it. macOS may ask you to confirm it again from time to time. Then enroll the device with `./pipeline/add-device.sh <node-name> read,screen`.
+
+A screenshot shows whatever is open. The Messages app is left out unless `messagesRead` is `full`, the Notes app while any folder is hidden, and with either one notification banners, widgets and iPhone Mirroring too, since they repeat what those apps show; anything else on screen, a browser or an open file included, is in it. Local stdio clients have no scopes, so for them the macOS permission is the only switch. A batch or background job returns text only, so call the tool directly.
+
+**Seeing it through the Messages API.** Claude gets images from a remote MCP server only when the request sends the beta header `mcp-client-2026-11-21`, as its only `mcp-client` header, on a model newer than Claude 4.7 ([MCP connector docs](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)). The connector only reaches publicly exposed servers, so it cannot reach a tailnet-only Homeport directly. MCP clients on your own devices, such as Claude Code, need no header.
+
 ### Diagnostics
 | Tool | Description |
 |---|---|
@@ -430,6 +444,7 @@ Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no 
 | `write` | create and update, and delete one item (a reminder, an event) |
 | `message` | send iMessages, only to `allowedRecipients` |
 | `run` | run shortcuts authorized for this caller in `shortcuts.json` |
+| `screen` | take screenshots of this Mac; anything open on it can be in the picture |
 | `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
 | `admin` | open the settings page at `/admin` and change this policy file; your own devices only |
 

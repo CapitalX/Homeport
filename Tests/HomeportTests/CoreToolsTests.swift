@@ -17,14 +17,14 @@ final class CoreToolsTests: XCTestCase {
             "messages_query", "messages_chats", "messages_send",
             "voicememos_list", "voicememos_transcript", "voicememos_export",
             "maps_search", "maps_geocode", "maps_directions",
-            "files_list", "files_search", "files_recent", "files_read",
+            "files_list", "files_search", "files_recent", "files_read", "screen_capture",
             "shortcuts_list", "shortcuts_fetch", "shortcuts_build", "shortcuts_run",
             "bridge_ping", "bridge_batch", "bridge_job"
         ]
         XCTAssertEqual(Set(MCPServer.registeredToolNames), expected)
         XCTAssertEqual(Set(Auth.toolScopes.keys), expected)
         XCTAssertEqual(Set(Untrusted.toolTrust.keys), expected)
-        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "run", "destroy", "admin"])
+        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "run", "screen", "destroy", "admin"])
         XCTAssertFalse(Auth.toolScopes.values.contains(.admin), "no tool may require admin: the settings page is not a tool")
     }
 
