@@ -275,6 +275,8 @@ else
     note "$PING"
     while IFS='=' read -r cap status; do
         [[ -z "$cap" ]] && continue
+        # Policy the owner chose, not a grant: every value is healthy.
+        case "$cap" in files|hiddenNoteFolders|localModel|messagesRead) ok "$cap: $status"; continue ;; esac
         case "$status" in
             ok*|"not probed"*) ok "$cap: $status" ;;
             *)                 bad "$cap: $status" ;;
