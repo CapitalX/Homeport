@@ -36,11 +36,43 @@ enum FilesPolicy {
         return a.count >= r.count && Array(a.prefix(r.count)) == r
     }
 
+    /// Whether `url` is `folder` or inside it, however the path spells it: `~/library` names
+    /// the same folder, so a rule that REFUSES compares folders on disk, not their names.
+    static func isUnder(_ url: URL, folder: URL) -> Bool {
+        func identity(_ url: URL) -> [NSNumber]? {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let volume = attrs[.systemNumber] as? NSNumber, let file = attrs[.systemFileNumber] as? NSNumber else { return nil }
+            return [volume, file]
+        }
+        guard let wanted = identity(folder) else { return false }
+        var at = url
+        while at.pathComponents.count > 1 {
+            if identity(at) == wanted { return true }
+            at.deleteLastPathComponent()
+        }
+        return false
+    }
+
+    /// Files people texted sit in ~/Library/Messages. Their names and contents are what a message
+    /// said, so a root wide enough to include that folder opens it only in `full` mode; which
+    /// person a file came from is not known here, so an enrolled handle does not open it.
+    static func isWithheldMessage(_ url: URL, messages: Auth.MessagesRead, home: URL) -> Bool {
+        messages.mode != .full && isUnder(url, folder: home.appendingPathComponent("Library/Messages"))
+    }
+
+    /// Whether a Spotlight hit may be shown: really inside a root, and not a withheld message file.
+    static func mayShow(_ url: URL, roots: [URL], messages: Auth.MessagesRead = Auth.policy().messagesRead,
+                        home: URL = home) -> Bool {
+        let real = url.resolvingSymlinksInPath()
+        return roots.contains { isInside(real, root: $0) } && !isWithheldMessage(real, messages: messages, home: home)
+    }
+
     /// The real location of `path`, provided it is inside a root. For a path
     /// that does not exist yet (an export destination) the nearest existing
     /// ancestor is what gets resolved, so a symlink out of a root cannot be
     /// used as a drop point either.
-    static func resolve(_ path: String, roots: [URL]? = nil, home: URL = home, mustExist: Bool = true) throws -> URL {
+    static func resolve(_ path: String, roots: [URL]? = nil, home: URL = home, mustExist: Bool = true,
+                        messages: Auth.MessagesRead = Auth.policy().messagesRead) throws -> URL {
         let roots = roots ?? self.roots()
         guard !roots.isEmpty else {
             throw ToolError("No file roots are configured, so the file tools are off.",
@@ -65,6 +97,10 @@ enum FilesPolicy {
             throw ToolError("\(path) is outside the configured file roots, so it is not readable here.",
                             hint: "Roots: " + roots.map(\.path).joined(separator: ", ")
                                 + ". Add a directory to filesRoots in policy.json to allow it.")
+        }
+        guard !isWithheldMessage(resolved, messages: messages, home: home) else {
+            throw ToolError("\(path) belongs to Messages, and the owner's policy withholds what messages say.",
+                            hint: "On the Mac, ./pipeline/messages-access.sh mode full opens it.")
         }
         return resolved
     }
@@ -205,7 +241,7 @@ enum FilesTools {
                                                        modifiedAfterDays: args.int("modifiedWithinDays")),
                                      scopes: scopes, limit: limit)
                 // Spotlight follows its own view of the tree; the roots are the boundary.
-                .filter { url in roots.contains { FilesPolicy.isInside(url.resolvingSymlinksInPath(), root: $0) } }
+                .filter { FilesPolicy.mayShow($0, roots: roots) }
             var out: JSONObject = ["count": hits.count, "files": hits.map(entry)]
             if hits.count >= limit {
                 out["truncated"] = true
@@ -241,7 +277,7 @@ enum FilesTools {
                          "kMDItemContentTypeTree != \"public.folder\""]
             if let kind = args.string("kind"), let type = kinds[kind] { parts.append("kMDItemContentTypeTree == \(mdQuote(type))") }
             let hits = try spotlight(query: parts.joined(separator: " && "), scopes: scopes, limit: limit * 4)
-                .filter { url in roots.contains { FilesPolicy.isInside(url.resolvingSymlinksInPath(), root: $0) } }
+                .filter { FilesPolicy.mayShow($0, roots: roots) }
                 .map(entry)
                 .sorted { ($0.string("modified") ?? "") > ($1.string("modified") ?? "") }
                 .prefix(limit)
@@ -278,26 +314,11 @@ enum FilesTools {
     /// Messages and Notes keep their pictures, and macOS keeps copies of them, under ~/Library. A root
     /// wide enough to reach in there must not be a way around `messagesRead` or `hiddenNoteFolders`,
     /// so while either withholds something only the cloud folders in ~/Library are open to pictures.
-    /// Folders are compared by identity, because `~/library` names the same one.
     static func isWithheldPicture(_ url: URL, policy: Auth.Policy, home: URL) -> Bool {
         guard !ScreenTools.hiddenApps(messages: policy.messagesRead, notes: policy.hiddenNotes).isEmpty else { return false }
-        func identity(_ folder: URL) -> [NSNumber]? {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: folder.path),
-                  let volume = attrs[.systemNumber] as? NSNumber, let file = attrs[.systemFileNumber] as? NSNumber else { return nil }
-            return [volume, file]
-        }
         let library = home.appendingPathComponent("Library")
-        guard let libraryIdentity = identity(library) else { return false }
-        let cloud = ["Mobile Documents", "CloudStorage"].compactMap { identity(library.appendingPathComponent($0)) }
-        var folder = url.deletingLastPathComponent()
-        while folder.pathComponents.count > 1 {
-            if let here = identity(folder) {
-                if cloud.contains(here) { return false }
-                if here == libraryIdentity { return true }
-            }
-            folder.deleteLastPathComponent()
-        }
-        return false
+        return FilesPolicy.isUnder(url, folder: library)
+            && !["Mobile Documents", "CloudStorage"].contains { FilesPolicy.isUnder(url, folder: library.appendingPathComponent($0)) }
     }
 
     /// The picture at `url`, or nil when it is something else. Text stays text whatever its name
@@ -319,7 +340,8 @@ enum FilesTools {
     /// `files_read`, with the policy and home folder it runs under.
     static func read(_ args: JSONObject, policy: Auth.Policy = Auth.policy(), home: URL = FilesPolicy.home) throws -> Any {
         let path = try requireString(args, "path", "file path")
-        let url = try FilesPolicy.resolve(path, roots: FilesPolicy.roots(from: policy.filesRoots, home: home), home: home)
+        let url = try FilesPolicy.resolve(path, roots: FilesPolicy.roots(from: policy.filesRoots, home: home), home: home,
+                                          messages: policy.messagesRead)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
             throw ToolError("\(path) is a folder.", hint: "files_list lists it.")
