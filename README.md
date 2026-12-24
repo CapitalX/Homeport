@@ -328,7 +328,7 @@ To turn it on: **System Settings → Privacy & Security → Screen & System Audi
 
 A screenshot shows whatever is open. The Messages app and notification banners are left out unless `messagesRead` is `full`, and the Notes app while any folder is hidden; anything else on screen, a browser or an open file included, is in it. Local stdio clients have no scopes, so for them the macOS permission is the only switch. A batch or background job returns text only, so call the tool directly.
 
-**Seeing it through the Messages API.** Claude gets images from a remote MCP server only when the request sends the beta header `mcp-client-2026-11-21`, as its only `mcp-client` header, on a model newer than Claude 4.7 ([MCP connector docs](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)). The connector runs on Anthropic's servers, so it can only reach a server on the public internet, which a tailnet-only Homeport is not. MCP clients on your own devices need no header.
+**Seeing it through the Messages API.** Claude gets images from a remote MCP server only when the request sends the beta header `mcp-client-2026-11-21`, as its only `mcp-client` header, on a model newer than Claude 4.7 ([MCP connector docs](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)). The connector only reaches publicly exposed servers, so it cannot reach a tailnet-only Homeport directly. MCP clients on your own devices, such as Claude Code, need no header.
 
 ### Diagnostics
 | Tool | Description |

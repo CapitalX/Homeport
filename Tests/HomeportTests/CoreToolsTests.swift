@@ -17,7 +17,7 @@ final class CoreToolsTests: XCTestCase {
             "messages_query", "messages_chats", "messages_send",
             "voicememos_list", "voicememos_transcript", "voicememos_export",
             "maps_search", "maps_geocode", "maps_directions",
-            "files_list", "files_search", "files_recent", "files_read",
+            "files_list", "files_search", "files_recent", "files_read", "screen_capture",
             "shortcuts_list", "shortcuts_fetch", "shortcuts_build", "shortcuts_run",
             "bridge_ping", "bridge_batch", "bridge_job"
         ]
