@@ -230,6 +230,10 @@ enum AuditLog {
             if let path = args.string("path") { d["path"] = path }
             return d
 
+        case "screen_capture":
+            // Which app was looked at; without one it was a whole display.
+            return args.string("app").map { ["app": $0] } ?? [:]
+
         case "bridge_batch":
             // Each nested call writes its own line; this one says what the
             // batch was made of. Tool names only, never their arguments.
