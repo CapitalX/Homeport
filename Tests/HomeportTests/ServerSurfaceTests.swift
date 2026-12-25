@@ -62,17 +62,8 @@ final class ServerSurfaceTests: XCTestCase {
         XCTAssertEqual(read.string("title"), "Calendar Query")
     }
 
-    func testToolsListCarriesAnnotations() throws {
-        var out: JSONObject?
-        MCPServer().handle(["jsonrpc": "2.0", "id": 1, "method": "tools/list"]) { out = $0 }
-        let tools = try XCTUnwrap(out?.object("result")?["tools"] as? [JSONObject])
-        XCTAssertTrue(tools.allSatisfy { $0.object("annotations") != nil })
-    }
-
-    func testProtocolVersionIsNegotiatedNotEchoed() {
-        XCTAssertEqual(MCPServer.negotiatedProtocolVersion("2025-03-26"), "2025-03-26")
-        XCTAssertEqual(MCPServer.negotiatedProtocolVersion("2099-01-01"), MCPServer.supportedProtocolVersions[0])
-        XCTAssertEqual(MCPServer.negotiatedProtocolVersion(nil), MCPServer.supportedProtocolVersions[0])
+    func testAdvertisedToolsCarryAnnotations() {
+        XCTAssertTrue(MCPServer().advertisedTools.allSatisfy { $0.object("annotations") != nil })
     }
 
     func testPingReportsLimitsAndTimeZone() throws {

@@ -16,8 +16,9 @@ enum MapsTools {
 
     static let waitSeconds: TimeInterval = 12
 
-    /// Run an asynchronous MapKit call and wait for it, bounded.
-    static func waitFor<T>(_ what: String, _ start: (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
+    /// Run an asynchronous framework call and wait for it, bounded.
+    static func waitFor<T>(_ what: String, hint: String = "Is the Mac online?",
+                           _ start: (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
         let done = DispatchSemaphore(value: 0)
         let box = ResultBox<T>()
         start { result in
@@ -25,7 +26,7 @@ enum MapsTools {
             done.signal()
         }
         guard done.wait(timeout: .now() + waitSeconds) == .success else {
-            throw ToolError("\(what) did not answer within \(Int(waitSeconds)) s. Is the Mac online?")
+            throw ToolError("\(what) did not answer within \(Int(waitSeconds)) s. \(hint)")
         }
         return try box.get()
     }

@@ -30,45 +30,115 @@ Homeport is for people who keep their lives in Apple's apps, use an AI assistant
 - **You want your AI to actually manage your Apple apps, not just read them.** Recurrence and alarm writes, full contact editing with duplicate merging, bulk reminder cleanup. And permissions that don't break after every rebuild.
 - **You're wary of handing an AI your messages and contacts.** Externally authored text is fenced as untrusted, sending is restricted to an allowlist, the audit log records actions but never content, Messages are a heartbeat (who wrote and when, never what) until you say otherwise, and Notes folders can be hidden entirely.
 
-**Probably not for you if** you want a one-click install (you build it and create your own signing certificate), you don't have a Mac to run it on, you want it inside a web app like claude.ai (it deliberately stays on your tailnet), or you only need "what's on my calendar" on a single Mac — a simpler stdio server will do.
+**Probably not for you if** you want a one-click install (you build it and create your own signing certificate, see [Install](#-install)), you don't have a Mac to run it on, you want it inside a web app like claude.ai (it deliberately stays on your tailnet), or you only need "what's on my calendar" on a single Mac — a simpler stdio server will do.
 
 ---
 
-## 🚀 Quick Start
+## 🚀 Install
 
-**Requirements:** macOS 14+, the Swift toolchain from Xcode or its command line tools, and an admin account for initial host setup.
+Homeport is built from source on the Mac whose data it serves. Plan on about fifteen minutes, most of it clicking **Allow** on macOS permission prompts.
+
+**You need**
+
+- macOS 15 or later, on the Mac that holds your Calendar, Reminders, Contacts and Notes.
+- Swift 6.2.3 or later: Xcode 26.2+, or its Command Line Tools (`xcode-select --install`). Check with `swift --version`.
+- An admin account, once, to create the code-signing certificate.
+- For access from other devices: [Tailscale](https://tailscale.com/download) 1.66 or later on this Mac and on each device.
+
+### 1. Get the code
 
 ```bash
 git clone --branch main https://github.com/CapitalX/homeport.git   # main is the released code
 cd homeport
-
-sudo ./deploy/install-signing-identity.sh   # one-time: creates the Homeport signing identity
-./build.sh                                  # compile, bundle, sign
-./deploy/install-bridge.sh                  # load the LaunchAgent
 ```
 
-Grant permissions — this opens real macOS prompts, so approve each one:
+### 2. Create the signing identity (once per Mac)
 
 ```bash
-open -a "/path/to/bin/Homeport.app" --args --grant
-
+sudo ./deploy/install-signing-identity.sh
 ```
 
-**Full Disk Access must be added by hand.** macOS provides no API to grant it — only to reset it. Go to **System Settings → Privacy & Security → Full Disk Access**, click **+**, and add `bin/Homeport.app`. This is required only for Messages and Voice Memos; the other four work without it.
+macOS ties every privacy grant to the app's signature. This creates a local "Homeport" certificate so your grants survive rebuilds. Without it, every rebuild drops every permission.
 
-Register with your client:
+If this Mac will serve your other devices, keep it awake (`sudo pmset -a sleep 0 autorestart 1`) and turn on automatic login: the service runs in your login session, so after a reboot it waits for someone to log in.
+
+### 3. Build
+
+```bash
+./build.sh
+```
+
+This compiles, wraps the binary in `bin/Homeport.app` and signs it. The first build downloads the [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk) and takes a few minutes. Always build with `build.sh`: a plain `swift build` makes a binary that macOS will never prompt for.
+
+### 4. Grant permissions
+
+```bash
+open bin/Homeport.app --args --grant
+```
+
+Approve each prompt that appears. Then add **Full Disk Access** by hand, because macOS has no prompt for it: **System Settings → Privacy & Security → Full Disk Access**, click **+**, and choose `bin/Homeport.app`. Only Messages and Voice Memos need it; everything else works without it.
+
+### 5. Connect your AI client
+
+**On this Mac (stdio).** Your client starts Homeport itself. For Claude Code:
 
 ```bash
 claude mcp add --scope user homeport -- "$PWD/bin/Homeport.app/Contents/MacOS/Homeport"
 ```
 
-Verify:
+For Claude Desktop, add this to `~/Library/Application Support/Claude/claude_desktop_config.json`, with the full path to your checkout, and restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "homeport": {
+      "command": "/Users/<you>/homeport/bin/Homeport.app/Contents/MacOS/Homeport"
+    }
+  }
+}
+```
+
+Any other MCP client works the same way: run that file with no arguments over stdio.
+
+**From your other devices (HTTP over Tailscale).** Install the background service and publish it on your tailnet:
+
+```bash
+SERVE=1 ./deploy/install-bridge.sh            # LaunchAgent + tailscale serve on https:443
+./pipeline/add-device.sh <device-name> read    # enroll each device; add write, message... only as needed
+```
+
+Then on that device:
+
+```bash
+claude mcp add --scope user --transport http homeport https://<your-mac>.<your-tailnet>.ts.net/mcp
+```
+
+Devices are identified by Tailscale, so there is no token to copy. A device you have not enrolled gets nothing. See [Remote access](#-remote-access-over-tailscale) for scopes and `policy.json`.
+
+### 6. Check it
 
 ```bash
 ./deploy/healthcheck.sh
 ```
 
-> 💡 **Want it reachable from your other devices?** See [Remote access](#-remote-access-over-tailscale) below. The default install serves HTTP on a private Unix socket only; nothing is reachable off the Mac except through `tailscale serve`.
+It checks the build, the service, the socket and the permissions, and asks the binary itself for `bridge_ping`. In your client, "what's on my calendar today?" should now work.
+
+### Updating
+
+```bash
+git pull && ./build.sh
+```
+
+`build.sh` restarts the background service for you, and your permissions carry over as long as the signing identity stays the same.
+
+### Removing
+
+```bash
+launchctl bootout gui/$(id -u)/dev.homeport.bridge
+rm ~/Library/LaunchAgents/dev.homeport.bridge.plist
+tailscale serve --https=443 off               # only if you used SERVE=1
+tccutil reset All dev.homeport.bridge          # forget its permissions
+```
 
 ---
 
@@ -88,7 +158,7 @@ Search across name, nickname, organization, job title, **email and phone** — p
 Create and append with HTML bodies, across every account and folder. Search returns metadata and snippets; full bodies require an explicit read, so a broad query can't accidentally dump your entire notes database into a context window. Individual folders can be **hidden** from a model altogether (see [Security](#-security-model)).
 
 ### 💬 Messages
-Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
+Read iMessage and SMS history — decoding tapbacks, group chat names, participants and attachments properly rather than surfacing Apple's raw pseudo-text — list conversations with unread counts and who spoke last, look at a picture someone sent, and search by text, instant or thread. Every sender is tied to a contact name when Contacts knows the handle. **You decide how much a model may read**: `full`, `heartbeat` (it learns that someone wrote, when, and who — never what), or `off`, with a per-person exception list, all switched from `pipeline/messages-access.sh` without a restart. Sending is supported but deliberately gated behind an explicit recipient allowlist.
 
 ### 🎙️ Voice Memos
 Reads the recordings library **read-only**, copying the Core Data store to a temp directory rather than opening it in place. iPhone recordings carry a transcript iOS generated on-device — Homeport parses it out of the QuickTime metadata atom, with word-level timings. Recordings without an embedded transcript return an error; Homeport never generates transcripts. A recording's audio can be exported into one of the configured file roots.
@@ -100,7 +170,10 @@ Build and sign a shortcut from an action list, fetch a public iCloud share link,
 Places, addresses and travel times through MapKit: "coffee near the office", "how long to the dentist from here", geocoding both ways. No permission prompt; needs the Mac to be online.
 
 ### 📁 Files
-List, search (Spotlight, by name or content), recent files and the text of plain-text files and PDFs — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
+List, search (Spotlight, by name or content), recent files, the text of plain-text files and PDFs, and pictures Claude can look at — **only inside directories you name** in `policy.json` (`filesRoots`). Nothing configured means the file tools are off; symlinks cannot lead out of a root.
+
+### 🖥️ Screen
+A screenshot of the Mac, or of a single app's window, returned as an image Claude can look at. Off until you grant **Screen Recording** by hand, and a remote device also needs its own `screen` scope. Messages and Notes are left out of the picture whenever your policy withholds them.
 
 ## 🛠️ Available Tools
 
@@ -190,9 +263,12 @@ No parser runtime or external dependency is added; SQLite and zlib run inside Ho
 |---|---|
 | `messages_query` | Read history newest-first, with tapbacks, group context and contact names; filter by handle, thread, text or instant; optional attachment paths |
 | `messages_chats` | Conversations by recency with unread counts, last message and who sent it; `awaitingReply` for threads waiting on you |
+| `messages_picture` | A photo, screenshot or sticker from one message, as an image Claude can look at |
 | `messages_send` | Send an iMessage — allowlisted recipients only |
 
-What `messages_query` and `messages_chats` return is set on the Mac, not by the caller. **Heartbeat is the default**: until you change it, a model learns who wrote and when, never what.
+What these reads return is set on the Mac, not by the caller. **Heartbeat is the default**: until you change it, a model learns who wrote and when, never what.
+
+Pictures follow the text: `messages_picture` works for every conversation in `full` mode, only for the people you enrolled in heartbeat mode, and for nobody when reads are off. It opens files in Messages' own attachments folder only, sends a JPEG of at most 2048 px and 750 KB without the original's metadata, and writes nothing to disk. It needs the `read` scope and Full Disk Access, like the rest of the history. A batch or background job returns text only.
 
 ```bash
 ./pipeline/messages-access.sh                  # show the mode
@@ -242,9 +318,24 @@ For a long build or run, use `bridge_job` to get a background result.
 | `files_list` | List a folder inside the configured roots |
 | `files_search` | Spotlight search by name or content, inside the roots |
 | `files_recent` | Recently changed files inside the roots |
-| `files_read` | Text of a plain-text file or PDF, paged |
+| `files_read` | Text of a plain-text file or PDF, paged; a picture (JPEG, PNG, HEIC, GIF, TIFF, WebP) as an image |
 
 File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are off without it. Paths are resolved (tilde, `..`, symlinks) and must land inside a root; Spotlight hits are checked the same way.
+
+Files people texted you live in `~/Library/Messages`. Even inside a root, that folder is closed to every file tool unless `messagesRead` is `full`: it is not listed, searched or read, and enrolling one person does not open it. Files attached to notes are closed the same way while any Notes folder is hidden, because the file tools cannot tell which note a file belongs to.
+
+A picture needs the same `read` scope as any other file and no extra macOS permission. It is sent as a JPEG of at most 2048 px and 750 KB, without the original's metadata, so a photo does not say where it was taken. While your policy withholds Messages or Notes, pictures under `~/Library` are refused even inside a root, because those apps keep theirs there; iCloud Drive and other cloud folders stay readable. A root that contains your Photos library opens its pictures too, so name narrower folders if you don't want that. A batch or background job returns text only.
+
+### Screen
+| Tool | Description | Scope |
+|---|---|---|
+| `screen_capture` | Screenshot of one display, or with `app` of that app's frontmost window alone, returned as a JPEG image (longest side 2048 px, under 1 MB) | `screen` |
+
+To turn it on: **System Settings → Privacy & Security → Screen & System Audio Recording**, click **+**, choose `bin/Homeport.app`, and restart the bridge (`launchctl kickstart -k gui/$(id -u)/dev.homeport.bridge`). `--grant` does not ask for it. macOS may ask you to confirm it again from time to time. Then enroll the device with `./pipeline/add-device.sh <node-name> read,screen`.
+
+A screenshot shows whatever is open. The Messages app is left out unless `messagesRead` is `full`, the Notes app while any folder is hidden, and with either one notification banners, widgets and iPhone Mirroring too, since they repeat what those apps show; anything else on screen, a browser or an open file included, is in it. With `app` the picture holds one window and nothing around it, so less of your screen is shared; an app your policy withholds is refused by name. The window is captured whole, even where another one covers it. Local stdio clients have no scopes, so for them the macOS permission is the only switch. A batch or background job returns text only, so call the tool directly.
+
+**Seeing it through the Messages API.** Claude gets images from a remote MCP server only when the request sends the beta header `mcp-client-2026-11-21`, as its only `mcp-client` header, on a model newer than Claude 4.7 ([MCP connector docs](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)). The connector only reaches publicly exposed servers, so it cannot reach a tailnet-only Homeport directly. MCP clients on your own devices, such as Claude Code, need no header.
 
 ### Diagnostics
 | Tool | Description |
@@ -258,6 +349,8 @@ File tools need `"filesRoots": ["~/Documents", ...]` in `policy.json` and are of
 | `bridge_job` | Start a tool in the background; poll `status` (with `progress` and an optional `waitSeconds` long-poll), read `result`, `list`, `cancel` (a running bulk tool or batch stops at its next item) |
 
 A direct read that outlives its 15-second deadline is **promoted** to a job instead of being thrown away: the timeout reply names the `jobId`, the work keeps running on its lane, and `bridge_job result` returns what it produced. Over HTTP, finished jobs are also written to `~/Library/Application Support/homeport/jobs/` so a watchdog restart does not lose a long batch's answer. On stdio, a call that carries a `progressToken` receives `notifications/progress` lines from bulk tools and batches.
+
+**MCP tasks.** For a client that supports MCP tasks, `bridge_batch`, the `reminders_bulk_*` tools, `shortcuts_run` and `shortcuts_build` run as tasks: the call answers at once, the client shows progress such as `3 of 25 done`, and the work gets 20 minutes instead of the direct deadline. Over HTTP the work goes on if the connection drops, and the client reads the result when it is back, for up to an hour. Over stdio the server ends with its client, and so do its tasks. A task is a background job, so `bridge_job list` shows it too. Only the device that started a task can read or cancel it, and only while it still holds the scopes the call needed. Other clients get the direct answer, as before. In Codex, tasks need its `mcp_2026_07_28` feature, which is off by default in 0.180.0.
 
 A nested call is exactly a direct call: the same argument check, the same guards, its own audit line and its own
 `idempotencyKey`. Over the tailnet a batch needs the scope of every tool in it, and starting a job needs the scope
@@ -360,6 +453,7 @@ Enroll a device with `./pipeline/add-device.sh <node-name> read,write`. With no 
 | `write` | create and update, and delete one item (a reminder, an event) |
 | `message` | send iMessages, only to `allowedRecipients` |
 | `run` | run shortcuts authorized for this caller in `shortcuts.json` |
+| `screen` | take screenshots of this Mac; anything open on it can be in the picture |
 | `destroy` | delete or merge a whole calendar, reminder list or contact; bulk-delete reminders |
 | `admin` | open the settings page at `/admin` and change this policy file; your own devices only |
 
@@ -518,6 +612,8 @@ Full diagnostics: `./deploy/healthcheck.sh`
 ## 🏗️ Technical Details
 
 **Single binary.** `Package.swift` builds one executable target that is both MCP server and framework engine. Splitting them would fragment the TCC identity — the whole problem this project exists to solve.
+
+**The MCP protocol is the official SDK.** Framing, the handshake, version negotiation (every revision through 2026-07-28), and the stdio and Streamable HTTP formats come from the [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk), linked into the same binary. Homeport's own code decides everything else: who may call, which lane a call runs on, its deadline, and what leaves through the single exit point below.
 
 **One lane per domain.** Both transports share a dispatcher. Calendar, Reminders (on its own `EKEventStore`), Contacts, Messages, Voice Memos, Maps and Files each run on their own serial queue, so a slow bulk reminders write never sits in front of a calendar read. Notes handlers, warm-up and Apple Events share a separate reservation that a caller may wait for once. Health checks bypass application queues. Stdio responses may arrive out of order and retain their request IDs. Results are compact JSON (`HOMEPORT_PRETTY_JSON=1` indents them).
 

@@ -14,17 +14,17 @@ final class CoreToolsTests: XCTestCase {
             "contacts_duplicates", "contacts_merge", "contacts_groups", "contacts_me", "contacts_vcard",
             "notes_query", "notes_read", "notes_create", "notes_append", "notes_folders",
             "notes_update", "notes_attachments",
-            "messages_query", "messages_chats", "messages_send",
+            "messages_query", "messages_chats", "messages_picture", "messages_send",
             "voicememos_list", "voicememos_transcript", "voicememos_export",
             "maps_search", "maps_geocode", "maps_directions",
-            "files_list", "files_search", "files_recent", "files_read",
+            "files_list", "files_search", "files_recent", "files_read", "screen_capture",
             "shortcuts_list", "shortcuts_fetch", "shortcuts_build", "shortcuts_run",
             "bridge_ping", "bridge_batch", "bridge_job"
         ]
         XCTAssertEqual(Set(MCPServer.registeredToolNames), expected)
         XCTAssertEqual(Set(Auth.toolScopes.keys), expected)
         XCTAssertEqual(Set(Untrusted.toolTrust.keys), expected)
-        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "run", "destroy", "admin"])
+        XCTAssertEqual(Set(Auth.Scope.allCases.map(\.rawValue)), ["read", "write", "message", "run", "screen", "destroy", "admin"])
         XCTAssertFalse(Auth.toolScopes.values.contains(.admin), "no tool may require admin: the settings page is not a tool")
     }
 
@@ -35,11 +35,5 @@ final class CoreToolsTests: XCTestCase {
         let export = try XCTUnwrap(VoiceMemoTools.all.first { $0.name == "voicememos_export" })
         XCTAssertEqual(Set(export.inputSchema.object("properties")!.keys), ["id", "destination", "filename", "overwrite"])
         XCTAssertEqual(Set(transcript.inputSchema.object("properties")!.keys), ["id", "segments", "maxWords"])
-    }
-
-    func testHandshakeOnlyAdvertisesTools() {
-        var response: JSONObject?
-        MCPServer().handle(["jsonrpc": "2.0", "id": 1, "method": "initialize"]) { response = $0 }
-        XCTAssertEqual(Set(response!.object("result")!.object("capabilities")!.keys), ["tools"])
     }
 }

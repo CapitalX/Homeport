@@ -14,9 +14,13 @@ import Network
 /// `127.0.0.1` is open to every local user, and any of them could forge the
 /// identity headers (see `TailnetIdentity`).
 ///
-/// A deliberate subset of the spec — every response here is immediate and small,
-/// so there is no server-initiated stream to offer:
-///   POST   /mcp  → dispatch, reply application/json
+/// Everything about the connection is decided here: the socket, size limits,
+/// Origin, Content-Type, the caller's identity and its scopes. A POST that
+/// passes goes to the MCP Swift SDK's stateless Streamable HTTP transport
+/// (`HTTPEndpoint`), which answers it: application/json, or an event stream
+/// when the call reports progress and the client accepts one. No session and
+/// no server-initiated stream:
+///   POST   /mcp  → the SDK; tools/call into the shared chokepoint
 ///   GET    /mcp  → 405 (the spec permits declining to offer SSE)
 ///   DELETE /mcp  → 204
 ///   /admin…      → the settings page and its two JSON calls (`Admin`), for
@@ -26,6 +30,7 @@ import Network
 final class HTTPTransport {
 
     private let server: MCPServer
+    private let endpoint: HTTPEndpoint
     private let listener: Listener
     private enum Listener {
         case tcp(NWListener, NWEndpoint.Port)
@@ -37,6 +42,7 @@ final class HTTPTransport {
     /// a directory or path someone else could control.
     init(socketPath: String, allowedUIDs: Set<uid_t>, server: MCPServer) throws {
         self.server = server
+        self.endpoint = HTTPEndpoint(engine: server)
         let l = UnixSocketListener(path: socketPath, allowedUIDs: allowedUIDs)
         try l.bind()
         self.listener = .unix(l)
@@ -46,6 +52,7 @@ final class HTTPTransport {
     init?(port rawPort: UInt16, server: MCPServer) {
         guard let p = NWEndpoint.Port(rawValue: rawPort) else { return nil }
         self.server = server
+        self.endpoint = HTTPEndpoint(engine: server)
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -248,14 +255,15 @@ final class HTTPTransport {
         case .post(let c): caller = c
         }
 
-        guard let body = String(data: req.body, encoding: .utf8),
-              let data = body.data(using: .utf8),
-              let msg = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
+        guard let parsed = (try? JSONSerialization.jsonObject(with: req.body)) as? JSONObject else {
             return respond(conn, status: 400, json: [
                 "jsonrpc": "2.0", "id": NSNull(),
                 "error": ["code": -32700, "message": "Parse error: body was not valid JSON."]
             ])
         }
+        // A string `arguments` is read as its object before the scope check, so
+        // the check sees the arguments the tool will.
+        let msg = MCPProtocol.normalized(parsed) ?? parsed
 
         do {
             try Auth.authorize(msg, as: caller)
@@ -268,13 +276,22 @@ final class HTTPTransport {
 
         let method = msg.string("method") ?? ""
         let toolName = (msg.object("params") ?? [:]).string("name")
-        Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
+        if method != "tasks/get" {   // polled every second while a task runs
+            Log.info("http: \(Auth.nodeName(for: caller) ?? caller.address) (\(caller.label)) → \(method)\(toolName.map { " \($0)" } ?? "")")
+        }
 
-        let who = Auth.nodeName(for: caller) ?? caller.address
-        server.dispatch(msg, caller: who, shortcutContext: ShortcutAccess.Context(
-            node: who, authorization: req.headers["authorization"])) { [self] reply in
-            // Notifications produce no reply; 202 is the spec's answer for those.
-            respond(conn, status: reply == nil ? 202 : 200, json: reply)
+        // The SDK gets the message Auth checked, re-serialized from that same
+        // parse: a body with duplicate keys cannot pass the scope check as one
+        // call and then run as another under a different parser.
+        guard let body = try? JSONSerialization.data(withJSONObject: msg) else {
+            return respond(conn, status: 400, json: ["error": "The request could not be re-encoded."])
+        }
+        let endpoint = self.endpoint
+        let path = req.head.path
+        let headers = req.head.headers
+        Task { [self] in
+            let reply = await MCPProtocol.serveHTTP(endpoint, path: path, headers: headers, body: body)
+            respond(conn, status: reply.status, body: reply.body, headers: reply.headers)
         }
     }
 
@@ -294,10 +311,24 @@ final class HTTPTransport {
         respond(conn, status: status, body: json.map(JSON.line), contentType: json == nil ? nil : "application/json")
     }
 
-    private func respond(_ conn: HTTPConn, status: Int, body: Data?, contentType: String?) {
+    /// A response the SDK built: its own headers, with framing set here.
+    private func respond(_ conn: HTTPConn, status: Int, body: Data, headers: [String: String]) {
+        let framing: Set<String> = ["content-length", "connection", "transfer-encoding", "content-type"]
+        let extra = headers.filter { name, value in
+            !framing.contains(name.lowercased())
+                && !(name + value).contains(where: { $0 == "\r" || $0 == "\n" })
+        }
+        let type = headers.first { $0.key.lowercased() == "content-type" }?.value
+        respond(conn, status: status, body: body.isEmpty ? nil : body,
+                contentType: body.isEmpty ? nil : (type ?? "application/json"), extraHeaders: extra)
+    }
+
+    private func respond(_ conn: HTTPConn, status: Int, body: Data?, contentType: String?,
+                         extraHeaders: [String: String] = [:]) {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
         let bodyData = body ?? Data()
         if let contentType { head += "Content-Type: \(contentType)\r\n" }
+        for (name, value) in extraHeaders.sorted(by: { $0.key < $1.key }) { head += "\(name): \(value)\r\n" }
         // The settings page is the one HTML this server serves: never framed,
         // never scripted from elsewhere.
         if contentType?.hasPrefix("text/html") == true {
@@ -323,10 +354,13 @@ final class HTTPTransport {
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
+        case 406: return "Not Acceptable"
         case 408: return "Request Timeout"
         case 413: return "Content Too Large"
         case 415: return "Unsupported Media Type"
         case 431: return "Request Header Fields Too Large"
+        case 500: return "Internal Server Error"
+        case 503: return "Service Unavailable"
         default:  return "Error"
         }
     }

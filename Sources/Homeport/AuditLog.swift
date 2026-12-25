@@ -208,12 +208,13 @@ enum AuditLog {
             if action == "delete" { d["confirmed"] = args.bool("confirmDelete") == true }
             return d
 
-        case "messages_query", "messages_chats":
+        case "messages_query", "messages_chats", "messages_picture":
             // Whether text was readable at the time matters after the fact;
             // the search string is content and stays out.
             var d: [String: Any] = ["readMode": Auth.policy().messagesRead.mode.rawValue]
             if args.string("search") != nil { d["searched"] = true }
             if let chat = args.string("chatId") { d["chatId"] = chat }
+            if let id = args.int("id") { d["message"] = id }
             return d
 
         case "voicememos_export":
@@ -228,6 +229,10 @@ enum AuditLog {
             var d: [String: Any] = [:]
             if let path = args.string("path") { d["path"] = path }
             return d
+
+        case "screen_capture":
+            // Which app was looked at; without one it was a whole display.
+            return args.string("app").map { ["app": $0] } ?? [:]
 
         case "bridge_batch":
             // Each nested call writes its own line; this one says what the

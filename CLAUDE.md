@@ -19,7 +19,7 @@ swift test --filter UntrustedTests/testEveryRegisteredToolIsClassified   # one t
 BRIDGE_ENDPOINT=https://<bridge-host>.<tailnet>.ts.net/mcp ./pipeline/selftest.sh   # end-to-end — RUN FROM ANOTHER TAILNET NODE (prints its own totals)
 BRIDGE_ENDPOINT=... ./pipeline/selftest.sh --write   # also exercises create/update/delete
 ./deploy/install-bridge.sh    # (re)install the LaunchAgent pointing at bin/…/Homeport
-./pipeline/add-device.sh <node> [read,write,message,destroy]   # enroll a tailnet device (default: read)
+./pipeline/add-device.sh <node> [read,write,message,screen,destroy]   # enroll a tailnet device (default: read)
 ./pipeline/messages-access.sh [mode full|heartbeat|off | allow <handle> | revoke <handle>]   # how much of Messages a model may read; no restart
 bin/Homeport.app/Contents/MacOS/Homeport policy show|hide-folder|unhide-folder|messages|files-root|local ...   # every policy.json edit, validated; `policy help`
 ./scripts/privacy-sweep.sh    # the pre-publication sweep below; also the pre-push hook and a CI job
@@ -72,13 +72,25 @@ certificate and all of them stop matching at once. Four consequences, all enforc
 
 Three ordered steps, and the order is load-bearing: `--grant` bootstrap (must precede the re-exec — a disclaimed process has no GUI session and macOS will not prompt it) → `Disclaim.reexecIfNeeded()` (re-exec self via `responsibility_spawnattrs_setdisclaim` so the TCC grant attaches to *this* binary rather than to Claude Desktop/Code) → serve.
 
+### The protocol layer is the MCP Swift SDK
+
+`MCPProtocol.swift` is the only file that imports `MCP` (https://github.com/modelcontextprotocol/swift-sdk, pinned
+exactly in `Package.swift`; it needs Swift 6.2.3+ and macOS 15). The SDK owns JSON-RPC framing, the handshake and
+version negotiation (the `initialize` revisions and stateless 2026-07-28), `ping`, routing and the stdio and Streamable
+HTTP wire formats. Its `tools/list` handler returns `MCPServer.advertisedTools`; its `tools/call` handler hands the
+whole message to `MCPServer.dispatch`, so every guard below still applies and no tool result is built in that file.
+stdio is `StdioSession` around the SDK's `StdioTransport` (it waits until every request read has been answered before
+the process exits). HTTP is `HTTPEndpoint`, the SDK's stateless transport behind `HTTPTransport`, which keeps its own
+screening, identity and scope checks and passes on only the message it authorized, re-serialized. Homeport and the SDK
+both define `Tool`, `Version` and `HTTPRequest`: in a file that imports `MCP`, write the SDK's as `MCP.Tool` and so on.
+
 ### Transport selection
 
-`HOMEPORT_HTTP_SOCKET` decides: unset → `StdioTransport` (local MCP clients spawn it this way), set → `HTTPTransport` on that **Unix socket**, fronted by `tailscale serve --https=443 unix:<path>`. The socket *is* the security boundary: it sits in a `0700` directory owned by this user (checked at start, symlinks refused), is itself `0600`, and every connection's kernel-reported peer must be an allowed uid (`HOMEPORT_PEER_UIDS`, default `0`: tailscaled runs as root), so no other process, same user included, can forge the identity headers. Loopback TCP (`HOMEPORT_HTTP_PORT`) only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, because 127.0.0.1 is open to every local user. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
+`HOMEPORT_HTTP_SOCKET` decides: unset → stdio (local MCP clients spawn it this way), set → `HTTPTransport` on that **Unix socket**, fronted by `tailscale serve --https=443 unix:<path>`. The socket *is* the security boundary: it sits in a `0700` directory owned by this user (checked at start, symlinks refused), is itself `0600`, and every connection's kernel-reported peer must be an allowed uid (`HOMEPORT_PEER_UIDS`, default `0`: tailscaled runs as root), so no other process, same user included, can forge the identity headers. Loopback TCP (`HOMEPORT_HTTP_PORT`) only starts with `HOMEPORT_ALLOW_INSECURE_TCP=1`, because 127.0.0.1 is open to every local user. Transport is an env var and not a flag because the disclaim re-exec propagates the environment explicitly. The listener must be created after the re-exec.
 
 ### Request lifecycle — the chokepoint
 
-Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That single exit is where every guard is applied: callers pass the *raw* outcome (a result, an idempotency replay, or an error message), and `respondTool` runs `NoteGuard.filter` on results and replays, `NoteGuard.scrubError` on errors, then the audit record and the `Untrusted` envelope on everything. Earlier versions built responses at five exits and the error paths bypassed `NoteGuard` — a real leak, since an untargeted `notes_query` error listed every folder name. **Add a new exit and it inherits the guards by construction — do not build a `content` block anywhere else.**
+Everything funnels through `MCPServer.handleToolCall` → `respondTool`. That single exit is where every guard is applied: callers pass the *raw* outcome (a result, an idempotency replay, or an error message), and `respondTool` runs `NoteGuard.filter` on results and replays, `NoteGuard.scrubError` on errors, then the audit record and the `Untrusted` envelope on everything. Earlier versions built responses at five exits and the error paths bypassed `NoteGuard` — a real leak, since an untargeted `notes_query` error listed every folder name. **Add a new exit and it inherits the guards by construction — do not build a `content` block anywhere else.** A picture is no exception: the handler returns an `ImageResult`, and `respondTool` appends the image block after the fenced text and `Untrusted.imageNotice`. Batches and jobs carry text only and say the image was left out.
 
 Order inside `handleToolCall`: strip `idempotencyKey` and `fields` → idempotency replay (cache slot per caller; same key with another tool or other arguments is an error) → unknown-argument rejection → handler → `respondTool`. Inside `respondTool`: `NoteGuard.filter` (results, replays) or `NoteGuard.scrubError` (errors) → record idempotency (fresh successes only) → `Projection.apply` (`fields`, after the guard so it can never widen it) → audit → envelope. A `ToolError` may carry a `hint`; it is rendered on a `Hint:` line only when the guard left the message intact. `MCPServer.init` injects `idempotencyKey` into every mutating schema, `fields` into every `Projection.tools` schema, and derives MCP annotations from `Auth` for every tool.
 
@@ -97,6 +109,8 @@ may run a batch. A job timeout, like a direct timeout, does not cancel running w
 the guarded idempotency cache, while the job retains the timeout result and reconciliation guidance.
 
 **Slow reads become jobs.** A direct read that has started and misses its deadline is adopted by `JobStore` (`CallDeadline.adoptLate`): the timeout reply names the `jobId` and the late result lands there. Nested calls, jobs and writes are never promoted (a write's reply already says to check and replay). `bridge_job cancel` on a running job sets a flag that `CallDeadline.check()` turns into `CANCELLED:` at the next bulk item or batch child; `Progress.report` from those loops feeds `bridge_job status` and, on stdio with a `progressToken`, `notifications/progress`. Finished jobs persist under `~/Library/Application Support/homeport/jobs/` when the bridge runs as a service (never on stdio, never in tests).
+
+**MCP tasks are jobs.** `MCPProtocol.call` runs `slowTools` as SDK tasks for clients that take them, at both task revisions; everything else, and every other client, runs inline as before. A task's work is a `JobStore` job (budget, cancel, progress, stored result), and the SDK's `TaskManager` is only its wire form. Its principal is the job owner slot, so a foreign task id is an unknown one, and `Auth.authorize` asks for the original call's scopes again on every `tasks/*` request (`TaskScopes`). Like a job's, a stored task result is not re-filtered on read; both live an hour. Add a tool to `slowTools` only if it can outlast a direct deadline: at 2026-07-28 each task costs the client a poll interval.
 
 **Outstanding work is observable.** `MCPServer.handle` wraps every `tools/call` except `bridge_ping` in
 `BridgeLoad.track`. Each call owns a token until the underlying work returns, even after its reply times out.
@@ -118,6 +132,7 @@ tracked by the same watchdog. Ping reports `warm` and `notesLane` without waitin
 | `NoteGuard` | `NoteGuard.swift` | may this Notes folder be *seen at all* (`hiddenNoteFolders`: left out of listings, "not found" on every read and write, never named in an error; `requireVisible` runs before any id-targeted Apple Event and `NoteFolders` drops hidden folders from the tree). The former `readBlockedNoteFolders` (write-only) is folded in and read as hidden. | every transport; a guardrail, not a boundary |
 | `Untrusted` | `Untrusted.swift` | is this payload attacker-authored (nonce-fenced envelope) | defense in depth |
 | `Admin` | `Admin.swift`, `AdminPage.swift` | the settings page at `/admin`: same identity headers, plus the `admin` scope (`Auth.authorizeAdmin`); POSTs need a same-origin `Origin` and JSON. Not a tool, so no model has a route to it. Writes go through `PolicyFile`, like the `policy` subcommand; audited by shape only | HTTP only |
+| `ScreenTools.hiddenApps` | `ScreenTools.swift` | which apps are left out of a screenshot, so it is no way around `messagesRead` or `hiddenNoteFolders`. The macOS Screen Recording grant is the on switch (never requested by `--grant`); over HTTP the `screen` scope comes on top | every transport; a guardrail, not a boundary |
 | recipient allowlist | `Auth.Policy.allowedRecipients` | may `messages_send` deliver here | the real boundary for sending |
 | `AuditLog` | `AuditLog.swift` | who did what to which record — **never content** | — |
 
@@ -193,7 +208,7 @@ subset of that schema), so reading and acting share one mental model.
 
 | Path | What |
 |---|---|
-| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `hiddenNoteFolders` (a list, or `{folders, local}`; `readBlockedNoteFolders` is read as an alias), `allowedRecipients`, `messagesRead` (`mode` heartbeat/full/off + `fullReadHandles` + `local`), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; no `messagesRead` ⇒ heartbeat; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. The `local` flags are parsed and reported, never acted on: reserved for a future local model. Re-read within two seconds of a change (`Auth.policyRecheck`). |
+| `~/Library/Application Support/homeport/policy.json` | allowed users, enrolled nodes + scopes, `hiddenNoteFolders` (a list, or `{folders, local}`; `readBlockedNoteFolders` is read as an alias), `allowedRecipients`, `messagesRead` (`mode` heartbeat/full/off + `fullReadHandles` + `local`; text and pictures alike), `filesRoots`. Policy, not credentials. Missing/malformed ⇒ reject everything; no `messagesRead` ⇒ heartbeat; an unknown `messagesRead.mode` ⇒ off; no `filesRoots` ⇒ file tools off. The `local` flags are parsed and reported, never acted on: reserved for a future local model. Re-read within two seconds of a change (`Auth.policyRecheck`). |
 | `~/Library/Application Support/homeport/jobs/` | finished `bridge_job` results, one JSON file each, kept an hour (HTTP service only) |
 | login keychain, service `dev.homeport.bridge.local-model` | the local model's bearer token (`Keychain`). The only secret Homeport stores; never in policy.json, and nothing reads it yet |
 | `~/Library/Logs/homeport-audit.log` | one JSON object per line, rotated at 5 MB × 5 |
@@ -204,7 +219,7 @@ subset of that schema), so reading and acting share one mental model.
 
 `PolicyFile` is the only code that writes policy.json (the `policy` subcommand and `/admin` both use it); it keeps keys it does not know, writes atomically at 0600, and `Auth.parsePolicy` stays the only reader. `localModel` (`endpoint`, `headerName`, `headerValue`) and the two `local` flags are saved and reported, never acted on.
 
-`FilesPolicy` is the boundary for `files_*` and `voicememos_export`: resolve every path through `FilesPolicy.resolve` (tilde, `..`, symlinks, non-existent destinations via their nearest existing ancestor) and never touch the filesystem from a path a caller supplied directly.
+`FilesPolicy` is the boundary for `files_*` and `voicememos_export`: resolve every path through `FilesPolicy.resolve` (tilde, `..`, symlinks, non-existent destinations via their nearest existing ancestor) and never touch the filesystem from a path a caller supplied directly. `resolve` and `FilesPolicy.mayShow` (for Spotlight hits) also keep Messages' and Notes' own folders closed (`withheldApp`) unless `messagesRead` is `full` and no Notes folder is hidden, respectively. A picture also has to pass `FilesTools.isWithheldPicture`: a root that reaches into `~/Library` is no way around `messagesRead` or `hiddenNoteFolders`. Picture files are decoded only by `Pictures.result`, which drops their metadata.
 
 Environment: `HOMEPORT_HTTP_SOCKET` (+ `HOMEPORT_PEER_UIDS`), `HOMEPORT_HTTP_PORT` (only with `HOMEPORT_ALLOW_INSECURE_TCP=1`), `HOMEPORT_RAW` (suppress the untrusted envelope for scripted callers), `HOMEPORT_NO_DISCLAIM`, `HOMEPORT_PRETTY_JSON=1` (indented results; compact is the default), `HOMEPORT_STRUCTURED_CONTENT=1` (also return `structuredContent`; off because it doubles payloads and the fence only guards the text block, so an untrusted result is wrapped as `{untrusted, data}`).
 

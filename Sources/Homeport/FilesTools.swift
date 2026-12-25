@@ -36,11 +36,51 @@ enum FilesPolicy {
         return a.count >= r.count && Array(a.prefix(r.count)) == r
     }
 
+    /// Whether `url` is `folder` or inside it, however the path spells it: `~/library` names
+    /// the same folder, so a rule that REFUSES compares folders on disk, not their names.
+    static func isUnder(_ url: URL, folder: URL) -> Bool {
+        func identity(_ url: URL) -> [NSNumber]? {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let volume = attrs[.systemNumber] as? NSNumber, let file = attrs[.systemFileNumber] as? NSNumber else { return nil }
+            return [volume, file]
+        }
+        guard let wanted = identity(folder) else { return false }
+        var at = url
+        while at.pathComponents.count > 1 {
+            if identity(at) == wanted { return true }
+            at.deleteLastPathComponent()
+        }
+        return false
+    }
+
+    /// The app `url` belongs to, when the owner's policy withholds what that app holds; nil when
+    /// it may be opened. Files people texted sit in ~/Library/Messages and files attached to notes
+    /// in the Notes containers, so a root wide enough to include those folders is no way around
+    /// `messagesRead` or `hiddenNoteFolders`. Their names count too. Which person or which note a
+    /// file came from is not known here, so one enrolled handle opens nothing and one hidden
+    /// folder closes all of Notes' files.
+    static func withheldApp(_ url: URL, policy: Auth.Policy, home: URL) -> String? {
+        func among(_ folders: String...) -> Bool {
+            folders.contains { isUnder(url, folder: home.appendingPathComponent("Library/" + $0)) }
+        }
+        if policy.messagesRead.mode != .full, among("Messages") { return "Messages" }
+        if !policy.hiddenNotes.folders.isEmpty,
+           among("Group Containers/group.com.apple.notes", "Containers/com.apple.Notes") { return "Notes" }
+        return nil
+    }
+
+    /// Whether a Spotlight hit may be shown: really inside a root, and not withheld by policy.
+    static func mayShow(_ url: URL, roots: [URL], policy: Auth.Policy = Auth.policy(), home: URL = home) -> Bool {
+        let real = url.resolvingSymlinksInPath()
+        return roots.contains { isInside(real, root: $0) } && withheldApp(real, policy: policy, home: home) == nil
+    }
+
     /// The real location of `path`, provided it is inside a root. For a path
     /// that does not exist yet (an export destination) the nearest existing
     /// ancestor is what gets resolved, so a symlink out of a root cannot be
     /// used as a drop point either.
-    static func resolve(_ path: String, roots: [URL]? = nil, home: URL = home, mustExist: Bool = true) throws -> URL {
+    static func resolve(_ path: String, roots: [URL]? = nil, home: URL = home, mustExist: Bool = true,
+                        policy: Auth.Policy = Auth.policy()) throws -> URL {
         let roots = roots ?? self.roots()
         guard !roots.isEmpty else {
             throw ToolError("No file roots are configured, so the file tools are off.",
@@ -66,12 +106,17 @@ enum FilesPolicy {
                             hint: "Roots: " + roots.map(\.path).joined(separator: ", ")
                                 + ". Add a directory to filesRoots in policy.json to allow it.")
         }
+        if let app = withheldApp(resolved, policy: policy, home: home) {
+            throw ToolError("\(path) belongs to \(app), and the owner's policy withholds files kept there.",
+                            hint: app == "Notes" ? "The notes tools cover the notes that may be seen."
+                                                 : "On the Mac, ./pipeline/messages-access.sh mode full opens it.")
+        }
         return resolved
     }
 }
 
 /// Files on this Mac, inside the configured roots: list, search (Spotlight),
-/// recent, and read text out of plain-text files and PDFs. Read-only.
+/// recent, and read the text of plain-text files and PDFs or look at a picture. Read-only.
 enum FilesTools {
     static let all: [Tool] = [listTool, searchTool, recentTool, readTool]
 
@@ -126,7 +171,7 @@ enum FilesTools {
             }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
-                throw ToolError("\(url.path) is a file, not a folder.", hint: "files_read returns its text.")
+                throw ToolError("\(url.path) is a file, not a folder.", hint: "files_read opens it.")
             }
             let options: FileManager.DirectoryEnumerationOptions = args.bool("includeHidden") == true ? [] : [.skipsHiddenFiles]
             let children = try FileManager.default.contentsOfDirectory(
@@ -205,7 +250,7 @@ enum FilesTools {
                                                        modifiedAfterDays: args.int("modifiedWithinDays")),
                                      scopes: scopes, limit: limit)
                 // Spotlight follows its own view of the tree; the roots are the boundary.
-                .filter { url in roots.contains { FilesPolicy.isInside(url.resolvingSymlinksInPath(), root: $0) } }
+                .filter { FilesPolicy.mayShow($0, roots: roots) }
             var out: JSONObject = ["count": hits.count, "files": hits.map(entry)]
             if hits.count >= limit {
                 out["truncated"] = true
@@ -241,7 +286,7 @@ enum FilesTools {
                          "kMDItemContentTypeTree != \"public.folder\""]
             if let kind = args.string("kind"), let type = kinds[kind] { parts.append("kMDItemContentTypeTree == \(mdQuote(type))") }
             let hits = try spotlight(query: parts.joined(separator: " && "), scopes: scopes, limit: limit * 4)
-                .filter { url in roots.contains { FilesPolicy.isInside(url.resolvingSymlinksInPath(), root: $0) } }
+                .filter { FilesPolicy.mayShow($0, roots: roots) }
                 .map(entry)
                 .sorted { ($0.string("modified") ?? "") > ($1.string("modified") ?? "") }
                 .prefix(limit)
@@ -269,45 +314,78 @@ enum FilesTools {
         let data = try Data(contentsOf: url)
         // A NUL byte in the first chunk means binary; say so instead of returning noise.
         guard !data.prefix(8192).contains(0) else {
-            throw ToolError("\(url.lastPathComponent) is not a text file.",
-                            hint: "files_read handles plain text and PDFs. files_list shows the type.")
+            throw ToolError("\(url.lastPathComponent) is not a text file or a picture.",
+                            hint: "files_read handles plain text, PDFs and pictures. files_list shows the type.")
         }
         return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+    }
+
+    /// Messages and Notes keep their pictures, and macOS keeps copies of them, under ~/Library. A root
+    /// wide enough to reach in there must not be a way around `messagesRead` or `hiddenNoteFolders`,
+    /// so while either withholds something only the cloud folders in ~/Library are open to pictures.
+    static func isWithheldPicture(_ url: URL, policy: Auth.Policy, home: URL) -> Bool {
+        guard !ScreenTools.hiddenApps(messages: policy.messagesRead, notes: policy.hiddenNotes).isEmpty else { return false }
+        let library = home.appendingPathComponent("Library")
+        return FilesPolicy.isUnder(url, folder: library)
+            && !["Mobile Documents", "CloudStorage"].contains { FilesPolicy.isUnder(url, folder: library.appendingPathComponent($0)) }
+    }
+
+    /// The picture at `url`, or nil when it is something else. Text stays text whatever its name
+    /// (an SVG), and a PDF keeps going to PDFKit.
+    private static func openPicture(_ url: URL, policy: Auth.Policy, home: URL) throws -> ImageResult? {
+        guard url.pathExtension.lowercased() != "pdf" else { return nil }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        // Over the size limit is nil too: `text(of:)` says so for every kind of file.
+        guard let start = try file.read(upToCount: 8192), start.contains(0), try file.seekToEnd() <= UInt64(maxReadBytes),
+              let picture = try Pictures.result(of: url, json: ["path": url.path, "name": url.lastPathComponent]) else { return nil }
+        guard !isWithheldPicture(url, policy: policy, home: home) else {
+            throw ToolError("Pictures under ~/Library are not returned while the owner's policy withholds Messages or Notes, "
+                            + "because those apps keep theirs there.")
+        }
+        return picture
+    }
+
+    /// `files_read`, with the policy and home folder it runs under.
+    static func read(_ args: JSONObject, policy: Auth.Policy = Auth.policy(), home: URL = FilesPolicy.home) throws -> Any {
+        let path = try requireString(args, "path", "file path")
+        let url = try FilesPolicy.resolve(path, roots: FilesPolicy.roots(from: policy.filesRoots, home: home), home: home,
+                                          policy: policy)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            throw ToolError("\(path) is a folder.", hint: "files_list lists it.")
+        }
+        if let picture = try openPicture(url, policy: policy, home: home) { return picture }
+        let whole = try text(of: url)
+        let max = Swift.max(1, args.int("maxCharacters") ?? 20_000)
+        let offset = Swift.max(0, args.int("offset") ?? 0)
+        let slice = String(whole.dropFirst(offset).prefix(max))
+        var out: JSONObject = ["path": url.path, "name": url.lastPathComponent,
+                               "totalCharacters": whole.count, "offset": offset, "text": slice]
+        if offset + slice.count < whole.count {
+            out["truncated"] = true
+            out["nextOffset"] = offset + slice.count
+            out["message"] = "Showing characters \(offset)-\(offset + slice.count) of \(whole.count). "
+                + "Re-call with offset: \(offset + slice.count) for the next part."
+        }
+        return out
     }
 
     private static let readTool = Tool(
         name: "files_read",
         description: """
-        Read the text of one file inside the configured roots: plain text of any kind (code, \
-        Markdown, CSV, JSON) or the text layer of a PDF. Returns `text`, `totalCharacters`, and \
-        `truncated` when `maxCharacters` (default 20000) cut it; page through with `offset`. Binary \
-        files are refused rather than dumped.
+        Read one file inside the configured roots. Plain text of any kind (code, Markdown, CSV, \
+        JSON) and the text layer of a PDF come back as `text` with `totalCharacters`, and \
+        `truncated` when `maxCharacters` (default 20000) cut it; page through with `offset`. A \
+        picture (JPEG, PNG, HEIC, GIF, TIFF, WebP) comes back as an image you can look at, scaled \
+        down to at most \(ScreenTools.maxSide) pixels, with its `width` and `height`; call it directly for that, \
+        because a batch or job returns only text. Other binary files are refused rather than dumped.
         """,
         inputSchema: Schema.object([
             "path": Schema.string("The file, absolute or ~-relative"),
-            "maxCharacters": Schema.integer("Return at most this many characters (default 20000)"),
-            "offset": Schema.integer("Start this many characters in (default 0)")
+            "maxCharacters": Schema.integer("Text only: return at most this many characters (default 20000)"),
+            "offset": Schema.integer("Text only: start this many characters in (default 0)")
         ], required: ["path"]),
-        handler: { args in
-            let path = try requireString(args, "path", "file path")
-            let url = try FilesPolicy.resolve(path)
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
-                throw ToolError("\(path) is a folder.", hint: "files_list lists it.")
-            }
-            let whole = try text(of: url)
-            let max = Swift.max(1, args.int("maxCharacters") ?? 20_000)
-            let offset = Swift.max(0, args.int("offset") ?? 0)
-            let slice = String(whole.dropFirst(offset).prefix(max))
-            var out: JSONObject = ["path": url.path, "name": url.lastPathComponent,
-                                   "totalCharacters": whole.count, "offset": offset, "text": slice]
-            if offset + slice.count < whole.count {
-                out["truncated"] = true
-                out["nextOffset"] = offset + slice.count
-                out["message"] = "Showing characters \(offset)-\(offset + slice.count) of \(whole.count). "
-                    + "Re-call with offset: \(offset + slice.count) for the next part."
-            }
-            return out
-        }
+        handler: { try FilesTools.read($0) }
     )
 }

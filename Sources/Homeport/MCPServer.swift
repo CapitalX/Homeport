@@ -1,21 +1,18 @@
 import Foundation
 
 /// Where a JSON-RPC response goes. Passed down the dispatch chain rather than
-/// stored on the server: `MCPServer` is shared across transports, and a stdio
-/// reply and an HTTP reply for two different callers must not race for one
-/// mutable field.
+/// stored on the server: `MCPServer` is shared across transports, and replies
+/// for two different callers must not race for one mutable field.
 typealias Responder = (JSONObject) -> Void
 
-/// Minimal, dependency-free MCP server (JSON-RPC 2.0). Transport-agnostic: see
-/// `StdioTransport` and `HTTPTransport` for the two ways in.
+/// Homeport's tool engine: the registry and the `tools/call` chokepoint.
 ///
-/// Transports enter through dispatch(), which owns lane selection and deadlines.
-/// handle() is synchronous within a lane; shared caches protect their own state.
+/// The MCP protocol itself (framing, handshake, version negotiation, ping,
+/// stdio and Streamable HTTP) is the official MCP Swift SDK, wired up in
+/// `MCPProtocol`. Every `tools/call` the SDK receives comes here, through
+/// dispatch(), which owns lane selection and deadlines. handle() is synchronous
+/// within a lane; shared caches protect their own state.
 final class MCPServer {
-    /// Newest first. The handshake answers with the client's version when it is
-    /// one of these, otherwise with the newest; echoing an unknown version
-    /// would claim features this server does not have.
-    static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
     private let tools: [Tool]
     private let toolIndex: [String: Tool]
     private let dispatcher: CallDispatcher
@@ -29,6 +26,10 @@ final class MCPServer {
     /// would drift, and the drift is exactly what the test exists to catch.
     static private(set) var registeredToolNames: [String] = []
 
+    /// What `tools/list` advertises: every schema, with the injected arguments
+    /// and the derived annotations. `MCPProtocol` hands it to the SDK as is.
+    var advertisedTools: [JSONObject] { tools.map { $0.advertised } }
+
     /// Set by the server when `HOMEPORT_STRUCTURED_CONTENT=1`: results also
     /// carry `structuredContent`. Off by default because it doubles every
     /// payload, and the untrusted fence only guards the text block; the
@@ -40,7 +41,7 @@ final class MCPServer {
         let raw = override ?? (ReminderTools.all + CalendarTools.all + ContactTools.all
             + NotesTools.all + VoiceMemoTools.all
             + MessageTools.all + ShortcutsTools.all + MapsTools.all + FilesTools.all
-            + DiagnosticTools.all + BridgeTools.all)
+            + ScreenTools.all + DiagnosticTools.all + BridgeTools.all)
         // Advertise `idempotencyKey` on every mutating tool and `fields` on
         // every list tool, and derive the MCP annotations from the scope tables.
         //
@@ -53,7 +54,7 @@ final class MCPServer {
         let all = raw.map { tool -> Tool in
             var schema = tool.inputSchema
             var props = schema.object("properties") ?? [:]
-            if Auth.requiredScope(forTool: tool.name) != .read || Auth.actionScopes[tool.name] != nil {
+            if !Auth.requiredScope(forTool: tool.name).isReadOnly || Auth.actionScopes[tool.name] != nil {
                 props["idempotencyKey"] = Schema.string(
                     "Optional. Replaying the same key returns the ORIGINAL result with replayed:true "
                     + "instead of writing again, so a timed-out call can be retried safely. "
@@ -82,7 +83,7 @@ final class MCPServer {
     static func annotations(for name: String, schema: JSONObject) -> JSONObject {
         func rank(_ s: Auth.Scope) -> Int {
             switch s {
-            case .read: return 0; case .write: return 1; case .message, .run: return 2; case .destroy: return 3
+            case .read, .screen: return 0; case .write: return 1; case .message, .run: return 2; case .destroy: return 3
             case .admin: return 4   // never on a tool; see CoreToolsTests
             }
         }
@@ -94,31 +95,12 @@ final class MCPServer {
             .joined(separator: " ")
         return [
             "title": title,
-            "readOnlyHint": worst == .read,
+            "readOnlyHint": worst.isReadOnly,
             "destructiveHint": worst == .destroy || worst == .message || worst == .run || confirms,
-            "idempotentHint": worst == .read,
+            "idempotentHint": worst.isReadOnly,
             // Maps and sending reach beyond this Mac's own data.
             "openWorldHint": name.hasPrefix("maps_") || name.hasPrefix("shortcuts_") || name == "messages_send"
         ]
-    }
-
-    /// Parse one raw JSON-RPC line and dispatch it. Shared by every transport so
-    /// the parse-error behavior stays identical across them. `send` also
-    /// carries progress notifications for a call that asked for them.
-    func handleRawLine(_ raw: String, respondWith send: @escaping Responder,
-                       completed: @escaping () -> Void = {}) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { completed(); return }
-        guard let data = trimmed.data(using: .utf8),
-              let msg = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
-            emitParseError(trimmed, respondWith: send)
-            completed()
-            return
-        }
-        dispatch(msg, notify: send) { reply in
-            if let reply { send(reply) }
-            completed()
-        }
     }
 
     /// Some clients double-encode arguments; budgets and handlers must agree.
@@ -158,7 +140,7 @@ final class MCPServer {
                 let params = msg.object("params") ?? [:]
                 let name = params.string("name") ?? ""
                 let args = Self.arguments(in: params)
-                let mutating = Auth.requiredScopes(forTool: name, arguments: args) != [.read]
+                let mutating = !Auth.requiredScopes(forTool: name, arguments: args).allSatisfy(\.isReadOnly)
                 var message = notesMessage ?? "TIMEOUT: Call exceeded its deadline. Try again in a moment."
                 if didStart && mutating {
                     message += " The write may still complete. Check its result before retrying; reuse the same idempotencyKey if supplied."
@@ -202,18 +184,6 @@ final class MCPServer {
         let hasId = id != nil && !(id is NSNull)
 
         switch method {
-        case "initialize":
-            respond(id, result: initializeResult(msg), send)
-
-        case "notifications/initialized", "notifications/cancelled", "initialized":
-            return // notifications: no response
-
-        case "ping":
-            respond(id, result: JSONObject(), send)
-
-        case "tools/list":
-            respond(id, result: ["tools": tools.map { $0.advertised }], send)
-
         case "tools/call":
             let params = msg.object("params") ?? [:]
             // Keep tracking actual work even after its transport deadline.
@@ -239,40 +209,13 @@ final class MCPServer {
             }
             if let reply { send(reply) }
 
-        case "resources/list":
-            respond(id, result: ["resources": [Any]()], send)
-
-        case "resources/templates/list":
-            respond(id, result: ["resourceTemplates": [Any]()], send)
-
         default:
+            // Everything else is the SDK's (see `MCPProtocol`); a message that
+            // reaches the engine directly gets the JSON-RPC answer for it.
             if hasId {
                 respondError(id, code: -32601, message: "Method not found: \(method)", send)
             }
         }
-    }
-
-    static func negotiatedProtocolVersion(_ requested: String?) -> String {
-        if let requested, supportedProtocolVersions.contains(requested) { return requested }
-        return supportedProtocolVersions[0]
-    }
-
-    private func initializeResult(_ msg: JSONObject) -> JSONObject {
-        let params = msg.object("params") ?? [:]
-        return [
-            "protocolVersion": Self.negotiatedProtocolVersion(params.string("protocolVersion")),
-            "capabilities": [
-                "tools": JSONObject()
-            ],
-            // One source of truth. This used to be a hardcoded "1.0.0" while
-            // `bridge_ping` reported `Version.current` -- so a client that read
-            // the handshake and a client that pinged disagreed about which
-            // server they were talking to.
-            "serverInfo": [
-                "name": "homeport",
-                "version": Version.current
-            ]
-        ]
     }
 
     private func handleToolCall(_ id: Any?, params: JSONObject, caller: String?,
@@ -296,7 +239,7 @@ final class MCPServer {
             fields = args.stringArray("fields")
             args.removeValue(forKey: "fields")
         }
-        let mutating = Auth.requiredScope(forTool: name, arguments: args) != .read
+        let mutating = !Auth.requiredScope(forTool: name, arguments: args).isReadOnly
 
         // Recheck before replay as well as execution: revoked callers cannot read cached output.
         if name == "shortcuts_run" {
@@ -409,13 +352,18 @@ final class MCPServer {
         return out
     }
 
-    private static func toolResult(_ reply: JSONObject?) -> (text: String, isError: Bool) {
+    static func toolResult(_ reply: JSONObject?) -> (text: String, isError: Bool) {
         if let error = reply?.object("error") {
             return ("Error: " + (error.string("message") ?? "unknown error"), true)
         }
         guard let result = reply?.object("result") else { return ("Error: no response", true) }
-        return ((result["content"] as? [JSONObject])?.first?.string("text") ?? "",
-                result.bool("isError") ?? false)
+        let content = result["content"] as? [JSONObject] ?? []
+        var text = content.first?.string("text") ?? ""
+        // Batches and jobs carry text (and jobs are kept on disk), so say the picture is gone.
+        if content.contains(where: { $0.string("type") == "image" }) {
+            text += "\n[The image was left out: a batch or job returns text only. Call the tool directly to see it.]"
+        }
+        return (text, result.bool("isError") ?? false)
     }
 
     private func batch(_ args: JSONObject, caller: String?) throws -> Any {
@@ -529,7 +477,7 @@ final class MCPServer {
 
     /// What a tool call produced, before any guard has seen it.
     private enum ToolOutcome {
-        /// A fresh handler result.
+        /// A fresh handler result; an `ImageResult` carries a picture beside its JSON.
         case result(Any)
         /// A stored result served for a repeated `idempotencyKey`.
         case replayed(Any)
@@ -565,9 +513,11 @@ final class MCPServer {
         let text: String
         let isError: Bool
         var structured: Any?
+        var picture: ImageResult?
         switch outcome {
         case .result(let raw):
-            var value = NoteGuard.filter(tool: tool, args: args, value: raw)
+            picture = raw as? ImageResult
+            var value = NoteGuard.filter(tool: tool, args: args, value: picture?.json ?? raw)
             if let idempotencyKey {
                 Idempotency.record(key: idempotencyKey, tool: tool, caller: caller, args: args,
                                    result: value)
@@ -607,10 +557,12 @@ final class MCPServer {
                         outcome: isError ? "error" : "ok",
                         ms: Int(Date().timeIntervalSince(started) * 1000),
                         detail: AuditLog.detail(tool: tool, args: args))
-        var result: JSONObject = [
-            "content": [["type": "text", "text": Untrusted.envelope(tool: tool, text: text)]],
-            "isError": isError
-        ]
+        var content: [JSONObject] = [["type": "text", "text": Untrusted.envelope(tool: tool, text: text)]]
+        if let picture {
+            if let notice = Untrusted.imageNotice(tool: tool) { content.append(["type": "text", "text": notice]) }
+            content.append(["type": "image", "data": picture.image.base64EncodedString(), "mimeType": picture.mimeType])
+        }
+        var result: JSONObject = ["content": content, "isError": isError]
         if Self.structuredContent, let structured = structured as? JSONObject {
             if case .trusted = Untrusted.trust(forTool: tool) {
                 result["structuredContent"] = structured
@@ -634,32 +586,5 @@ final class MCPServer {
         ]
         msg["id"] = (id == nil || id is NSNull) ? NSNull() : id!
         send(msg)
-    }
-
-    /// A line that failed to parse as JSON used to be dropped silently, which
-    /// made a malformed request (e.g. an unescaped quote in a title/notes value
-    /// that broke the client's JSON) look like a hang or a mysteriously missing
-    /// field. Instead, surface an explicit JSON-RPC parse error, correlating it
-    /// to the request id when we can still recover it from the raw text.
-    private func emitParseError(_ raw: String, respondWith send: Responder) {
-        Log.warn("JSON parse error; request content withheld")
-        respondError(recoverId(raw), code: -32700, message:
-            "Parse error: message was not valid JSON. A likely cause is an argument value " +
-            "containing an unescaped control character or double-quote that truncated the JSON. " +
-            "Re-send with proper JSON string escaping.", send)
-    }
-
-    /// Best-effort extraction of `"id": <number|string>` from an unparseable
-    /// line so the error can still be correlated by the client.
-    private func recoverId(_ raw: String) -> Any? {
-        guard let keyRange = raw.range(of: #""id"\s*:\s*"#, options: .regularExpression) else { return nil }
-        let rest = raw[keyRange.upperBound...]
-        if let num = rest.range(of: #"^-?\d+"#, options: .regularExpression) {
-            return Int(rest[num])
-        }
-        if let str = rest.range(of: #"^"([^"\\]*)""#, options: .regularExpression) {
-            return String(rest[str].dropFirst().dropLast())
-        }
-        return nil
     }
 }

@@ -250,7 +250,7 @@ final class ShortcutAccessTests: XCTestCase {
             XCTAssertFalse(text.contains(hash))
             AuditLog.record(tool: "shortcuts_run", caller: "example-node", transport: "http",
                             outcome: "error", ms: 0, to: file)
-            let logged = try String(contentsOf: file)
+            let logged = try String(contentsOf: file, encoding: .utf8)
             XCTAssertFalse(logged.contains(fixtureToken))
             XCTAssertFalse(logged.contains(hash))
         }
